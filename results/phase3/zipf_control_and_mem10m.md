@@ -7,7 +7,7 @@
 
 ## 1. Memory Scaling Sweep (`N = 50,000 .. 10,000,000`, `64 B` values)
 
-Fixed process baselines dominate total `B/key` at small `N` (`50k–200k`). Marginal `B/key` (`ΔRSS / ΔN`) isolates true per-key scaling up to the PRD `1e7` target:
+Fixed process baselines dominate total `B/key` at small `N` (`50k–200k`). Marginal `B/key` (`ΔRSS / ΔN`) isolates true per-key scaling up to the PRD `1e7` target. This sweep is a single sample per `N` on one key shape (`org:0000:user:000000:session:00000000`) and is descriptive rather than a multi-shape/multi-sample gate (`AGENTS.md` §8.10):
 
 | `N` | `expanse-kv` Total (`B/key`) | `Valkey 8` Total (`B/key`) | `Dragonfly` Total (`B/key`) |
 | :---: | :---: | :---: | :---: |
@@ -40,6 +40,11 @@ Both `expanse_routed` (`16379` repeated 8x) and `valkey_routed` (8 shards) run t
 
 | Comparison | Ratio | BCa 95% CI (`n=20`) | 4-Block `t` 95% CI |
 | :--- | :---: | :---: | :---: |
-| `expanse_routed / valkey_routed` (apples-to-apples routed client) | `1.25x` | `[1.24, 1.26]` | `[1.21, 1.29]` |
-| `expanse_routed / expanse_direct` (routed client overhead factor) | `0.90x` | `[0.88, 0.95]` | `[0.83, 0.97]` |
+| `expanse_routed / valkey_routed` (same-client routed ratio) | `1.25x` | `[1.24, 1.26]` | `[1.21, 1.29]` |
+| `expanse_routed / expanse_direct` (client-overhead check: **`INTERMEDIATE`**, straddles `0.90x`) | `0.90x` | `[0.88, 0.95]` | `[0.83, 0.97]` |
 | `expanse_direct / valkey_routed` (unrouted vs routed) | `1.39x` | `[1.32, 1.43]` | `[1.29, 1.49]` |
+
+> **Host-load & diagnostic disclosures (`AGENTS.md` §8.11):**
+> - Per-arm `top -bn2` delta snapshots in `zipf_control_and_mem10m.json` recorded co-resident background activity (`10–25%` of a core from CI runner / network services) during blocks 0–3, and two of 20 `expanse_direct` replicates in block 2 dropped to `9.6 Mops/s` (association observed, cause not established; `expanse_direct` is disclosed with this foreign-load caveat).
+> - Under the locked pre-registration rule, the 4-block `t` interval for `expanse_routed / expanse_direct` (`[0.83, 0.97]`) straddles `0.90`, yielding verdict **`INTERMEDIATE`**.
+> - Direct-arm batch latency has no bounded-channel wait; compare end-to-end latency only between the two routed arms (`expanse_routed` `346.24 us` vs `valkey_routed` `419.85 us`).
