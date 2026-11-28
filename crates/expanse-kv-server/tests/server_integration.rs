@@ -815,3 +815,145 @@ fn peer_review_batch1_regressions_scan_count_aof_snap_buffer_and_crlf() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn peer_review_batch2_exec_isolation_and_absolute_aof_ttl() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-batch2-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let aof_path = tmp_dir.join("ttl.aof");
+
+    let rt = build_rt();
+    rt.block_on(async {
+        // 1. P1 #8 (MULTI/EXEC isolation) + P1 #11 (absolute AOF TTL rewrite)
+        {
+            let cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut w_client = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(
+                send_and_recv(&mut w_client, &[b"SET", b"a", b"0"]).await,
+                b"+OK\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut w_client, &[b"SET", b"b", b"0"]).await,
+                b"+OK\r\n"
+            );
+            // Set a short relative PX TTL that must be logged as absolute PXAT.
+            assert_eq!(
+                send_and_recv(
+                    &mut w_client,
+                    &[b"SET", b"ephemeral", b"gone", b"PX", b"120"]
+                )
+                .await,
+                b"+OK\r\n"
+            );
+
+            // Spawn concurrent MGET reader while MULTI/EXEC updates a & b together.
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let r_stop = std::sync::Arc::clone(&stop);
+            let reader_task = tokio::spawn(async move {
+                let mut r_client = TcpStream::connect(addr).await.unwrap();
+                let mut torn = 0usize;
+                while !r_stop.load(Ordering::Acquire) {
+                    let raw = send_and_recv(&mut r_client, &[b"MGET", b"a", b"b"]).await;
+                    let ParseStatus::Complete {
+                        frame: RespFrame::Array(items),
+                        ..
+                    } = parse_frame(&raw).unwrap()
+                    else {
+                        panic!("unexpected MGET reply");
+                    };
+                    if items[0] != items[1] {
+                        torn += 1;
+                    }
+                }
+                torn
+            });
+
+            for i in 1..=200u32 {
+                let val = i.to_string();
+                assert_eq!(send_and_recv(&mut w_client, &[b"MULTI"]).await, b"+OK\r\n");
+                assert_eq!(
+                    send_and_recv(&mut w_client, &[b"SET", b"a", val.as_bytes()]).await,
+                    b"+QUEUED\r\n"
+                );
+                assert_eq!(
+                    send_and_recv(&mut w_client, &[b"SET", b"b", val.as_bytes()]).await,
+                    b"+QUEUED\r\n"
+                );
+                let exec_raw = send_and_recv(&mut w_client, &[b"EXEC"]).await;
+                assert!(exec_raw.starts_with(b"*2\r\n"));
+            }
+            stop.store(true, Ordering::Release);
+            let torn = reader_task.await.unwrap();
+            assert_eq!(
+                torn, 0,
+                "concurrent MGET must never see partial MULTI/EXEC state"
+            );
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        // Verify the AOF on disk rewrote relative `PX` into absolute `PXAT` (no `$2\r\nPX\r\n`).
+        let aof_bytes = std::fs::read(&aof_path).unwrap();
+        assert!(
+            aof_bytes.windows(4).any(|w| w == b"PXAT"),
+            "AOF must rewrite relative PX to absolute PXAT"
+        );
+        assert!(
+            !aof_bytes.windows(8).any(|w| w == b"$2\r\nPX\r\n"),
+            "AOF must not log relative PX verbatim"
+        );
+
+        // Append an already-expired absolute PXAT entry to verify expired keys do not resurrect on replay.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&aof_path)
+                .unwrap();
+            f.write_all(
+                b"*5\r\n$3\r\nSET\r\n$7\r\nexpired\r\n$4\r\ngone\r\n$4\r\nPXAT\r\n$4\r\n1000\r\n",
+            )
+            .unwrap();
+        }
+        {
+            let cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(
+                send_and_recv(&mut client, &[b"GET", b"expired"]).await,
+                b"$-1\r\n",
+                "expired absolute-TTL key must not resurrect after AOF restart"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"GET", b"a"]).await,
+                b"$3\r\n200\r\n"
+            );
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        }
+    });
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}

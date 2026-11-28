@@ -2,8 +2,8 @@
 //! `HELLO`), and AOF persistence integration (`docs/PRD.md` §4.2, §7 Phase 3).
 
 use std::path::PathBuf;
-use std::sync::Mutex;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Mutex, RwLock};
 
 use expanse_kv_core::resp::{
     encode_array_header, encode_bulk_string, encode_integer, encode_null, encode_null_bulk,
@@ -43,6 +43,12 @@ pub struct ServerState {
     pub aof_fsync: FsyncPolicy,
     /// Optional snapshot path.
     pub snapshot_path: Option<PathBuf>,
+    /// Count of active exclusive operations (`EXEC`, `BGREWRITEAOF`). Zero in
+    /// the common case so single-key reads/writes skip taking `tx_gate`.
+    pub tx_active: AtomicUsize,
+    /// Reader-writer gate providing linearizable isolation for `MULTI`/`EXEC`
+    /// and `BGREWRITEAOF` against concurrent commands.
+    pub tx_gate: RwLock<()>,
 }
 
 impl ServerState {
@@ -60,6 +66,8 @@ impl ServerState {
             aof: None,
             aof_fsync: config.fsync_policy,
             snapshot_path: None,
+            tx_active: AtomicUsize::new(0),
+            tx_gate: RwLock::new(()),
         };
 
         let has_existing_aof = config.aof_path.as_ref().is_some_and(|p| p.exists());
@@ -162,7 +170,20 @@ impl ServerState {
             aof,
             aof_fsync: config.fsync_policy,
             snapshot_path: config.snapshot_path.clone(),
+            tx_active: AtomicUsize::new(0),
+            tx_gate: RwLock::new(()),
         })
+    }
+
+    /// Periodically flushes and fsyncs buffered AOF writes when
+    /// `FsyncPolicy::EverySec` is configured.
+    pub fn sync_aof_if_dirty(&self) {
+        if self.aof_fsync == FsyncPolicy::EverySec
+            && let Some(aof_mutex) = &self.aof
+            && let Ok(mut guard) = aof_mutex.lock()
+        {
+            let _sync_res = guard.sync_if_dirty();
+        }
     }
 
     /// Saves a CRC64-checksummed binary snapshot atomically to `self.snapshot_path`.
@@ -262,72 +283,85 @@ impl ServerState {
         let Some(aof_mutex) = &self.aof else {
             return Err("ERR AOF not configured (--aof)".to_string());
         };
-        let mut guard = aof_mutex
-            .lock()
-            .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
-        let target_path = guard.path().to_path_buf();
-        let now_ms = self.engine.now_ms();
-        let _written = rewrite_aof_atomic(&target_path, |sink| {
-            let mut cursor: Option<Vec<u8>> = None;
-            loop {
-                let page = self.engine.scan(cursor.as_deref(), b"", 256);
-                for key in page.items {
-                    let Some(ktype) = self.engine.key_type(&key) else {
-                        continue;
-                    };
-                    let pttl = self.engine.pttl(&key);
-                    match ktype {
-                        KeyType::String => {
-                            if let Ok(Some(val)) = self.engine.get(&key) {
-                                sink.write_command(&[b"SET", &key, &val])?;
+        // Hold exclusive tx_gate so concurrent writes cannot race between scan and reopen.
+        self.tx_active.fetch_add(1, Ordering::SeqCst);
+        let _tx_guard = self.tx_gate.write().expect("tx gate poisoned");
+        let res = (|| -> Result<(), String> {
+            let mut guard = aof_mutex
+                .lock()
+                .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+            let target_path = guard.path().to_path_buf();
+            let now_ms = self.engine.now_ms();
+            let _written = rewrite_aof_atomic(&target_path, |sink| {
+                let mut cursor: Option<Vec<u8>> = None;
+                loop {
+                    let page = self.engine.scan(cursor.as_deref(), b"", 256);
+                    for key in page.items {
+                        let Some(ktype) = self.engine.key_type(&key) else {
+                            continue;
+                        };
+                        let pttl = self.engine.pttl(&key);
+                        match ktype {
+                            KeyType::String => {
+                                if let Ok(Some(val)) = self.engine.get(&key) {
+                                    sink.write_command(&[b"SET", &key, &val])?;
+                                }
+                            }
+                            KeyType::Hash => {
+                                let mut hcur: Option<Vec<u8>> = None;
+                                while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
+                                    for (f, v) in hp.items {
+                                        sink.write_command(&[b"HSET", &key, &f, &v])?;
+                                    }
+                                    hcur = hp.next_cursor;
+                                    if hcur.is_none() {
+                                        break;
+                                    }
+                                }
+                            }
+                            KeyType::ZSet => {
+                                if let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) {
+                                    for (m, s) in items {
+                                        let s_str = format_score(s);
+                                        sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
+                                    }
+                                }
+                            }
+                            KeyType::Bitmap => {
+                                if let Ok(bits) = self.engine.bitmap_set_offsets(&key) {
+                                    for off in bits {
+                                        let off_s = off.to_string();
+                                        sink.write_command(&[
+                                            b"SETBIT",
+                                            &key,
+                                            off_s.as_bytes(),
+                                            b"1",
+                                        ])?;
+                                    }
+                                }
                             }
                         }
-                        KeyType::Hash => {
-                            let mut hcur: Option<Vec<u8>> = None;
-                            while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
-                                for (f, v) in hp.items {
-                                    sink.write_command(&[b"HSET", &key, &f, &v])?;
-                                }
-                                hcur = hp.next_cursor;
-                                if hcur.is_none() {
-                                    break;
-                                }
-                            }
-                        }
-                        KeyType::ZSet => {
-                            if let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) {
-                                for (m, s) in items {
-                                    let s_str = format_score(s);
-                                    sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
-                                }
-                            }
-                        }
-                        KeyType::Bitmap => {
-                            if let Ok(bits) = self.engine.bitmap_set_offsets(&key) {
-                                for off in bits {
-                                    let off_s = off.to_string();
-                                    sink.write_command(&[b"SETBIT", &key, off_s.as_bytes(), b"1"])?;
-                                }
-                            }
+                        if pttl > 0 {
+                            let exp_s = now_ms.saturating_add(pttl as u64).to_string();
+                            sink.write_command(&[b"PEXPIREAT", &key, exp_s.as_bytes()])?;
                         }
                     }
-                    if pttl > 0 {
-                        let exp_s = now_ms.saturating_add(pttl as u64).to_string();
-                        sink.write_command(&[b"PEXPIREAT", &key, exp_s.as_bytes()])?;
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break;
                     }
                 }
-                cursor = page.next_cursor;
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
+                Ok(())
+            })
+            .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
 
-        *guard = AofWriter::open(&target_path, self.aof_fsync)
-            .map_err(|e| format!("ERR failed to reopen rewritten AOF: {e}"))?;
-        Ok(())
+            *guard = AofWriter::open(&target_path, self.aof_fsync)
+                .map_err(|e| format!("ERR failed to reopen rewritten AOF: {e}"))?;
+            Ok(())
+        })();
+        drop(_tx_guard);
+        self.tx_active.fetch_sub(1, Ordering::Release);
+        res
     }
 
     /// Flushes and fsyncs the AOF file during graceful shutdown.
@@ -434,11 +468,16 @@ impl ServerState {
                 }
                 conn.in_multi = false;
                 let queued = std::mem::take(&mut conn.queued);
+                self.tx_active.fetch_add(1, Ordering::SeqCst);
+                let _tx_guard = self.tx_gate.write().expect("tx gate poisoned");
                 encode_array_header(queued.len(), out);
                 for qcmd in &queued {
                     let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
-                    self.dispatch_direct(&refs, conn, reader, out, true);
+                    // Pass log_aof=true via dispatch_in_tx (skip nested tx_gate read lock).
+                    self.dispatch_direct_inner(&refs, conn, reader, out, true, true);
                 }
+                drop(_tx_guard);
+                self.tx_active.fetch_sub(1, Ordering::Release);
                 return;
             }
             _ => {}
@@ -450,17 +489,30 @@ impl ServerState {
             return;
         }
 
-        self.dispatch_direct(args, conn, reader, out, true);
+        if self.tx_active.load(Ordering::Acquire) != 0 {
+            let _rg = self.tx_gate.read().expect("tx gate poisoned");
+            self.dispatch_direct(args, conn, reader, out, true);
+        } else {
+            self.dispatch_direct(args, conn, reader, out, true);
+        }
     }
 
     fn append_aof(&self, args: &[&[u8]]) -> Result<(), String> {
         if let Some(aof_mutex) = &self.aof {
+            let rewritten = rewrite_relative_ttl_for_aof(args, self.engine.now_ms());
             let mut guard = aof_mutex
                 .lock()
                 .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
-            guard
-                .append(args)
-                .map_err(|e| format!("ERR AOF append failed: {e}"))?;
+            if let Some(ref owned) = rewritten {
+                let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+                guard
+                    .append(&refs)
+                    .map_err(|e| format!("ERR AOF append failed: {e}"))?;
+            } else {
+                guard
+                    .append(args)
+                    .map_err(|e| format!("ERR AOF append failed: {e}"))?;
+            }
             self.metrics
                 .aof_appends_total
                 .fetch_add(1, Ordering::Relaxed);
@@ -475,6 +527,18 @@ impl ServerState {
         reader: &mut EngineReader<'_>,
         out: &mut Vec<u8>,
         log_aof: bool,
+    ) {
+        self.dispatch_direct_inner(args, conn, reader, out, log_aof, false);
+    }
+
+    fn dispatch_direct_inner(
+        &self,
+        args: &[&[u8]],
+        conn: &mut ConnState,
+        reader: &mut EngineReader<'_>,
+        out: &mut Vec<u8>,
+        log_aof: bool,
+        in_tx: bool,
     ) {
         if args.is_empty() {
             return;
@@ -628,6 +692,11 @@ impl ServerState {
                 if args.len() < 2 {
                     self.err_arity("mget", out);
                 } else {
+                    let _rg = if !in_tx {
+                        Some(self.tx_gate.read().expect("tx gate poisoned"))
+                    } else {
+                        None
+                    };
                     let keys: Vec<&[u8]> = args[1..].to_vec();
                     let vals = self.engine.mget(&keys);
                     encode_array_header(vals.len(), out);
@@ -643,6 +712,11 @@ impl ServerState {
                 if args.len() < 3 || ((args.len() - 1) & 1) != 0 {
                     self.err_arity("mset", out);
                 } else {
+                    let _wg = if !in_tx {
+                        Some(self.tx_gate.write().expect("tx gate poisoned"))
+                    } else {
+                        None
+                    };
                     let mut pairs = Vec::with_capacity((args.len() - 1) / 2);
                     let mut i = 1;
                     while i + 1 < args.len() {
@@ -1899,6 +1973,88 @@ fn parse_lex_bound(raw: &[u8]) -> Option<LexBound<'_>> {
         b"-" | b"+" => Some(LexBound::Unbounded),
         [b'[', rest @ ..] => Some(LexBound::Inclusive(rest)),
         [b'(', rest @ ..] => Some(LexBound::Exclusive(rest)),
+        _ => None,
+    }
+}
+
+/// Rewrites relative TTL commands (`EXPIRE`, `PEXPIRE`, `SET ... EX/PX`) into
+/// absolute millisecond deadlines (`PEXPIREAT`, `SET ... PXAT`) before logging
+/// to the AOF so expired keys never resurrect after a server restart.
+fn rewrite_relative_ttl_for_aof(args: &[&[u8]], now_ms: u64) -> Option<Vec<Vec<u8>>> {
+    if args.len() < 3 {
+        return None;
+    }
+    let mut cmd_buf = [0u8; 24];
+    let cmd = uppercase_stack(args[0], &mut cmd_buf);
+    match cmd {
+        b"EXPIRE" if args.len() == 3 => {
+            let secs = parse_i64(args[2])?;
+            let abs_ms = if secs <= 0 {
+                0
+            } else {
+                now_ms.saturating_add((secs as u64).saturating_mul(1000))
+            };
+            Some(vec![
+                b"PEXPIREAT".to_vec(),
+                args[1].to_vec(),
+                abs_ms.to_string().into_bytes(),
+            ])
+        }
+        b"PEXPIRE" if args.len() == 3 => {
+            let ms = parse_i64(args[2])?;
+            let abs_ms = if ms <= 0 {
+                0
+            } else {
+                now_ms.saturating_add(ms as u64)
+            };
+            Some(vec![
+                b"PEXPIREAT".to_vec(),
+                args[1].to_vec(),
+                abs_ms.to_string().into_bytes(),
+            ])
+        }
+        b"SET" if args.len() > 3 => {
+            let mut changed = false;
+            let mut out: Vec<Vec<u8>> = Vec::with_capacity(args.len());
+            out.push(args[0].to_vec());
+            out.push(args[1].to_vec());
+            out.push(args[2].to_vec());
+            let mut i = 3usize;
+            while i < args.len() {
+                let opt = ascii_upper(args[i]);
+                if opt.as_slice() == b"EX" && i + 1 < args.len() {
+                    if let Some(secs) = parse_i64(args[i + 1]) {
+                        let abs_ms = if secs <= 0 {
+                            0
+                        } else {
+                            now_ms.saturating_add((secs as u64).saturating_mul(1000))
+                        };
+                        out.push(b"PXAT".to_vec());
+                        out.push(abs_ms.to_string().into_bytes());
+                        changed = true;
+                        i += 2;
+                        continue;
+                    }
+                } else if opt.as_slice() == b"PX"
+                    && i + 1 < args.len()
+                    && let Some(ms) = parse_i64(args[i + 1])
+                {
+                    let abs_ms = if ms <= 0 {
+                        0
+                    } else {
+                        now_ms.saturating_add(ms as u64)
+                    };
+                    out.push(b"PXAT".to_vec());
+                    out.push(abs_ms.to_string().into_bytes());
+                    changed = true;
+                    i += 2;
+                    continue;
+                }
+                out.push(args[i].to_vec());
+                i += 1;
+            }
+            if changed { Some(out) } else { None }
+        }
         _ => None,
     }
 }
