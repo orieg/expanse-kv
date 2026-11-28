@@ -26,21 +26,34 @@ and TLS 1.3), indexed by the
   [`results/phase3/fair_comparative_prereg.md`](results/phase3/fair_comparative_prereg.md),
   full report in
   [`results/phase3/fair_comparative.md`](results/phase3/fair_comparative.md))*:
-  - **Memory density (`workload: populate_1m_set`):** `172.3 B/key` (`164.4 MiB`)
-    vs 8-shard `Valkey 8.1.12` `272.3 B/key` (`259.7 MiB`) and 8-core
-    `Dragonfly v2.1` (`io_uring`) `203.5 B/key` (`194.1 MiB`); lowest RSS
-    across every cell of the `N = 50k..1M` and `16 B..256 B` memory sweep
-    (`G6 PASS`).
+  - **Memory density (`workload: populate_1m_set` & `10M` sweep):** At `N = 1M`
+    (`64 B`), fixed process baselines dominate total RSS: `expanse-kv` `172.3 B/key`
+    (`164.4 MiB`) vs 8-shard `Valkey 8.1.12` `272.3 B/key` (`259.7 MiB`) and
+    8-core `Dragonfly v2.1` (`io_uring`) `203.5 B/key` (`194.1 MiB`) (`G6 PASS`).
+    Across the extended `50k..10M` (`64 B`, single-sample descriptive sweep on
+    prefix-structured keys, `8149223`,
+    [`results/phase3/zipf_control_and_mem10m.md`](results/phase3/zipf_control_and_mem10m.md)),
+    marginal RSS (`1M -> 10M`) is `159.7 B/key` (`expanse-kv`), `165.4 B/key`
+    (`Valkey 8`), and `132.5 B/key` (`Dragonfly`), so Dragonfly overtakes
+    `expanse-kv` between `1M` and `5M` keys (`139.6` vs `161.0` vs `176.0 B/key`
+    at `10M`).
   - **Prefix scan (`workload: prefix_scan`):** `9.587 ms` `[9.368, 9.838]` vs
     8-shard `Valkey` `28.779 ms` `[28.612, 28.946]` (`3.00x` `[2.92, 3.07]`,
     `G4 PASS`) and 8-core `Dragonfly` `93.847 ms` `[93.387, 94.561]` (`9.79x`
     `[9.54, 9.99]`, `G5 PASS`).
-  - **95/5 Zipfian `s=0.99` equal-pipeline routed (`workload: rw95_zipf_c32_p16`):**
-    `12.215 Mops/s` `[12.067, 12.392]` (`p99 46.58 us` `[46.17, 46.98]`) vs
-    8-shard `Valkey` (32 sockets, `P=16`, hot shard `17.8%`) `8.467 Mops/s`
-    `[8.370, 8.591]` (`1.44x` `[1.42, 1.46]`; pre-registered `>= 1.50x` gate
-    `G2 FAIL`) and `Dragonfly` `5.522 Mops/s` `[5.483, 5.569]` (`2.21x`
-    `[2.18, 2.24]`, `G3 PASS`).
+  - **95/5 Zipfian `s=0.99` (`workload: rw95_zipf_c32_p16`):** Direct
+    `expanse-kv` `12.215 Mops/s` `[12.067, 12.392]` vs `Dragonfly` `5.522 Mops/s`
+    `[5.483, 5.569]` (`2.21x` `[2.18, 2.24]`, `G3 PASS`) and 8-shard `Valkey`
+    `8.467 Mops/s` `[8.370, 8.591]` (`1.44x` `[1.42, 1.46]`; pre-registered
+    `>= 1.50x` gate `G2 FAIL`). In the same-client routed control (`8149223`,
+    8-port bounded-channel client, end-to-end latency including channel wait),
+    `expanse-kv` measures `11.059 Mops/s` `[10.991, 11.158]` (`p99 346.24 us`
+    `[340.15, 351.66]`) vs `Valkey` `8.845 Mops/s` `[8.796, 8.874]`
+    (`p99 419.85 us` `[418.09, 422.07]`): `1.25x` `[1.24, 1.26]` (4-block `t`
+    `[1.21, 1.29]`). The `expanse_routed / expanse_direct` client-overhead
+    diagnostic is `INTERMEDIATE` (`0.90x`, 4-block `t` `[0.83, 0.97]`), with
+    co-resident background activity (`10–25%` of a core) noted in the control
+    report.
   - **100% GET uniform (`workload: read100_c32_p64`):** `13.011 Mops/s`
     `[12.862, 13.111]` (`p99 161.81 us` `[161.52, 162.08]`) vs `Valkey`
     `13.435 Mops/s` `[13.390, 13.478]` (`0.97x` `[0.96, 0.98]`, `p99 192.60 us`)
@@ -95,6 +108,7 @@ scripts/bench_comparative.sh --cores 8 --n-keys 1000000 --blocks 4 --reps-per-bl
 | Work in this repository, as an agent or a person | [`AGENTS.md`](AGENTS.md) |
 | Know what CI checks and how the gates are wired | [`docs/CI.md`](docs/CI.md) |
 | Inspect the 8-core comparative benchmark report | [`results/phase3/fair_comparative.md`](results/phase3/fair_comparative.md) |
+| Inspect the routed Zipf control & 10M memory sweep | [`results/phase3/zipf_control_and_mem10m.md`](results/phase3/zipf_control_and_mem10m.md) |
 | Inspect upstream Tcl compatibility results | [`results/phase3/compat_tcl.md`](results/phase3/compat_tcl.md) |
 | Inspect Phase 4 persistence gate results | [`results/phase4/persist_gate.md`](results/phase4/persist_gate.md) |
 | Contribute | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
