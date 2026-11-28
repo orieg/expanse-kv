@@ -16,7 +16,7 @@
 use std::env;
 use std::io::{Read, Write};
 use std::net::TcpStream;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Instant;
 
@@ -436,6 +436,7 @@ struct ReplicateResult {
     batch_p50_us: f64,
     batch_p99_us: f64,
     checksum: u64,
+    hot_shard_share: f64,
 }
 
 struct BenchParams<'a> {
@@ -454,11 +455,133 @@ fn run_point_replicate(
     zipf: Option<Zipfian>,
     rep_seed: u64,
 ) -> ReplicateResult {
-    let barrier = Arc::new(Barrier::new(params.conns));
     let val = vec![b'v'; params.val_len];
+    let n_shards = params.ports.len() as u64;
+
+    // Equal-socket (params.conns) and equal-pipeline (params.pipeline) routed
+    // Zipfian driver for multi-shard arms: `groups = conns / n_shards` client
+    // groups each hold 1 TCP socket per shard (total sockets == params.conns)
+    // and feed full `P`-command RESP batches to each shard independently over
+    // bounded channels (no serial barrier across shards per batch).
+    if let Some(z) = zipf
+        && n_shards > 1
+    {
+        let k = params.ports.len();
+        let groups = (params.conns / k).max(1);
+        let ops_per_group = (params.total_ops / groups).max(params.pipeline * k);
+        let barrier = Arc::new(Barrier::new(groups * (k + 1)));
+        let mut prod_handles = Vec::with_capacity(groups);
+        let mut sock_handles = Vec::with_capacity(groups * k);
+
+        for gid in 0..groups {
+            let mut txs = Vec::with_capacity(k);
+            for (sidx, &port) in params.ports.iter().enumerate() {
+                let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(8);
+                txs.push(tx);
+                let addr_owned = format!("{}:{port}", params.host);
+                let bar = Arc::clone(&barrier);
+                sock_handles.push(thread::spawn(move || {
+                    let mut stream =
+                        TcpStream::connect(&addr_owned).expect("connect routed shard socket");
+                    stream.set_nodelay(true).expect("set_nodelay");
+                    let mut reader = ReplyReader::new();
+                    let mut lats: Vec<u64> = Vec::with_capacity(4096);
+                    let mut checksum = 0u64;
+                    let mut ops_done = 0u64;
+
+                    bar.wait();
+                    let t0 = Instant::now();
+                    while let Ok((batch, count)) = rx.recv() {
+                        let bt = Instant::now();
+                        stream
+                            .write_all(&batch)
+                            .expect("write routed shard pipeline");
+                        checksum = checksum.wrapping_add(reader.read_n_replies(&mut stream, count));
+                        lats.push(bt.elapsed().as_nanos() as u64);
+                        ops_done += count as u64;
+                    }
+                    (sidx, t0.elapsed().as_secs_f64(), lats, checksum, ops_done)
+                }));
+            }
+
+            let bar = Arc::clone(&barrier);
+            let val_owned = val.clone();
+            let n_keys = params.n_keys;
+            let pipeline = params.pipeline;
+            prod_handles.push(thread::spawn(move || {
+                let mut rng =
+                    XorShift64(rep_seed ^ ((gid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+                let mut key = Vec::with_capacity(64);
+                let mut bufs: Vec<Vec<u8>> =
+                    (0..k).map(|_| Vec::with_capacity(pipeline * 128)).collect();
+                let mut counts: Vec<usize> = vec![0; k];
+
+                bar.wait();
+                for _ in 0..ops_per_group {
+                    let r = rng.next();
+                    let rank = z.sample(&mut rng);
+                    let id = splitmix64(rank) % n_keys;
+                    let sidx = (id % n_shards) as usize;
+                    format_key(id, &mut key);
+                    if write_pct > 0 && ((r >> 32) % 100) < write_pct {
+                        append_set(&key, &val_owned, &mut bufs[sidx]);
+                    } else {
+                        append_get(&key, &mut bufs[sidx]);
+                    }
+                    counts[sidx] += 1;
+                    if counts[sidx] == pipeline {
+                        let full =
+                            std::mem::replace(&mut bufs[sidx], Vec::with_capacity(pipeline * 128));
+                        txs[sidx].send((full, pipeline)).expect("send shard batch");
+                        counts[sidx] = 0;
+                    }
+                }
+                for sidx in 0..k {
+                    if counts[sidx] > 0 {
+                        let tail = std::mem::take(&mut bufs[sidx]);
+                        txs[sidx].send((tail, counts[sidx])).expect("send tail");
+                    }
+                }
+            }));
+        }
+
+        for h in prod_handles {
+            h.join().expect("zipf producer panicked");
+        }
+        let mut max_elapsed = 0.0f64;
+        let mut all_lats_ns: Vec<u64> = Vec::new();
+        let mut total_checksum = 0u64;
+        let mut shard_ops = vec![0u64; k];
+        let mut total_ops_done = 0u64;
+        for h in sock_handles {
+            let (sidx, elapsed, lats, cs, ops) = h.join().expect("zipf socket panicked");
+            if elapsed > max_elapsed {
+                max_elapsed = elapsed;
+            }
+            all_lats_ns.extend_from_slice(&lats);
+            total_checksum = total_checksum.wrapping_add(cs);
+            shard_ops[sidx] += ops;
+            total_ops_done += ops;
+        }
+        all_lats_ns.sort_unstable();
+        let max_shard = shard_ops.into_iter().max().unwrap_or(0);
+        let hot_shard_share = if total_ops_done > 0 {
+            (max_shard as f64) / (total_ops_done as f64)
+        } else {
+            0.0
+        };
+        return ReplicateResult {
+            qps: (total_ops_done as f64) / max_elapsed,
+            batch_p50_us: percentile_sorted(&all_lats_ns, 50.0) as f64 / 1000.0,
+            batch_p99_us: percentile_sorted(&all_lats_ns, 99.0) as f64 / 1000.0,
+            checksum: total_checksum,
+            hot_shard_share,
+        };
+    }
+
+    let barrier = Arc::new(Barrier::new(params.conns));
     let ops_per_conn = (params.total_ops / params.conns).max(params.pipeline);
     let batches_per_conn = ops_per_conn / params.pipeline;
-    let n_shards = params.ports.len() as u64;
     let mut handles = Vec::with_capacity(params.conns);
 
     for tid in 0..params.conns {
@@ -474,75 +597,12 @@ fn run_point_replicate(
         } else {
             n_keys
         };
-        let use_routed_zipf = zipf.is_some() && n_shards > 1;
         handles.push(thread::spawn(move || {
             let mut rng =
                 XorShift64(rep_seed ^ ((tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
             let mut key = Vec::with_capacity(64);
             let mut latencies_ns: Vec<u64> = Vec::with_capacity(batches_per_conn);
             let mut checksum = 0u64;
-
-            if use_routed_zipf {
-                // True global Zipfian(N, 0.99) routed by `id % n_shards` so multi-shard
-                // Valkey experiences the exact same global hot-key skew (~6.5%) as
-                // single-endpoint expanse-kv and Dragonfly.
-                let z = zipf.expect("zipf present");
-                let k = ports_owned.len();
-                let mut streams: Vec<TcpStream> = ports_owned
-                    .iter()
-                    .map(|p| {
-                        let s = TcpStream::connect(format!("{host_owned}:{p}"))
-                            .expect("connect routed shard");
-                        s.set_nodelay(true).expect("set_nodelay");
-                        s
-                    })
-                    .collect();
-                let mut readers: Vec<ReplyReader> = (0..k).map(|_| ReplyReader::new()).collect();
-                let mut shard_batches: Vec<Vec<u8>> =
-                    (0..k).map(|_| Vec::with_capacity(pipeline * 64)).collect();
-                let mut shard_counts: Vec<usize> = vec![0; k];
-
-                bar.wait();
-                let t0 = Instant::now();
-                for _ in 0..batches_per_conn {
-                    for b in &mut shard_batches {
-                        b.clear();
-                    }
-                    shard_counts.fill(0);
-                    for _ in 0..pipeline {
-                        let r = rng.next();
-                        let rank = z.sample(&mut rng);
-                        let id = splitmix64(rank) % n_keys;
-                        let sidx = (id % n_shards) as usize;
-                        format_key(id, &mut key);
-                        if write_pct > 0 && ((r >> 32) % 100) < write_pct {
-                            append_set(&key, &val_owned, &mut shard_batches[sidx]);
-                        } else {
-                            append_get(&key, &mut shard_batches[sidx]);
-                        }
-                        shard_counts[sidx] += 1;
-                    }
-                    let bt = Instant::now();
-                    for sidx in 0..k {
-                        if shard_counts[sidx] > 0 {
-                            streams[sidx]
-                                .write_all(&shard_batches[sidx])
-                                .expect("write routed shard pipeline");
-                        }
-                    }
-                    for sidx in 0..k {
-                        if shard_counts[sidx] > 0 {
-                            checksum = checksum.wrapping_add(
-                                readers[sidx]
-                                    .read_n_replies(&mut streams[sidx], shard_counts[sidx]),
-                            );
-                        }
-                    }
-                    latencies_ns.push(bt.elapsed().as_nanos() as u64);
-                }
-                let elapsed = t0.elapsed().as_secs_f64();
-                return (elapsed, latencies_ns, checksum);
-            }
 
             let port = ports_owned[tid % ports_owned.len()];
             let mut stream =
@@ -601,6 +661,7 @@ fn run_point_replicate(
         batch_p50_us: percentile_sorted(&all_lats_ns, 50.0) as f64 / 1000.0,
         batch_p99_us: percentile_sorted(&all_lats_ns, 99.0) as f64 / 1000.0,
         checksum: total_checksum,
+        hot_shard_share: 0.0,
     }
 }
 
@@ -668,6 +729,7 @@ fn main() {
     let mut pipeline: usize = 16;
     let mut total_ops: usize = 3_200_000;
     let mut replicates: usize = 5;
+    let mut seed_offset: u64 = 0;
     let mut val_len: usize = 64;
     let mut populate_only = false;
     let mut skip_populate = false;
@@ -711,6 +773,10 @@ fn main() {
             "--replicates" => {
                 i += 1;
                 replicates = args[i].parse().expect("replicates");
+            }
+            "--seed-offset" => {
+                i += 1;
+                seed_offset = args[i].parse().expect("seed-offset");
             }
             "--value-bytes" => {
                 i += 1;
@@ -802,26 +868,33 @@ fn main() {
     let mut qps_samples = Vec::with_capacity(replicates);
     let mut p50_samples = Vec::with_capacity(replicates);
     let mut p99_samples = Vec::with_capacity(replicates);
+    let mut hot_share_sum = 0.0f64;
     let mut checksum = 0u64;
     for r in 0..replicates {
         let res = run_point_replicate(
             &params,
             write_pct,
             zipf,
-            0xCAFE_BABE_0000_0000u64 ^ ((r as u64 + 1) * 0x517c_c1b7_2722_0a95),
+            0xCAFE_BABE_0000_0000u64 ^ ((seed_offset + r as u64 + 1) * 0x517c_c1b7_2722_0a95),
         );
         qps_samples.push(res.qps);
         p50_samples.push(res.batch_p50_us);
         p99_samples.push(res.batch_p99_us);
+        hot_share_sum += res.hot_shard_share;
         checksum = checksum.wrapping_add(res.checksum);
     }
+    let hot_shard_share = if replicates > 0 {
+        hot_share_sum / (replicates as f64)
+    } else {
+        0.0
+    };
     let load_after = read_loadavg_1m().unwrap_or(-1.0);
     let qps_ci = bca_ci_95(&qps_samples, 2_000, 0x1234_5678);
     let p50_ci = bca_ci_95(&p50_samples, 2_000, 0x2345_6789);
     let p99_ci = bca_ci_95(&p99_samples, 2_000, 0x3456_789A);
 
     println!(
-        "{{\"workload\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"replicates_qps\":{qps_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
+        "{{\"workload\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"hot_shard_share\":{hot_shard_share:.4},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"replicates_qps\":{qps_samples:?},\"replicates_p50_us\":{p50_samples:?},\"replicates_p99_us\":{p99_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
         workload.name(),
         ports.len(),
         qps_ci.mean,
