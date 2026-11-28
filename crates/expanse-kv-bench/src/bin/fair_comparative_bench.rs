@@ -476,7 +476,7 @@ fn run_point_replicate(
         for gid in 0..groups {
             let mut txs = Vec::with_capacity(k);
             for (sidx, &port) in params.ports.iter().enumerate() {
-                let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, usize)>(8);
+                let (tx, rx) = mpsc::sync_channel::<(Vec<u8>, usize, Instant)>(8);
                 txs.push(tx);
                 let addr_owned = format!("{}:{port}", params.host);
                 let bar = Arc::clone(&barrier);
@@ -491,13 +491,13 @@ fn run_point_replicate(
 
                     bar.wait();
                     let t0 = Instant::now();
-                    while let Ok((batch, count)) = rx.recv() {
-                        let bt = Instant::now();
+                    while let Ok((batch, count, enqueued_at)) = rx.recv() {
                         stream
                             .write_all(&batch)
                             .expect("write routed shard pipeline");
                         checksum = checksum.wrapping_add(reader.read_n_replies(&mut stream, count));
-                        lats.push(bt.elapsed().as_nanos() as u64);
+                        // Include channel wait + socket RTT so routed latency is end-to-end.
+                        lats.push(enqueued_at.elapsed().as_nanos() as u64);
                         ops_done += count as u64;
                     }
                     (sidx, t0.elapsed().as_secs_f64(), lats, checksum, ops_done)
@@ -532,14 +532,18 @@ fn run_point_replicate(
                     if counts[sidx] == pipeline {
                         let full =
                             std::mem::replace(&mut bufs[sidx], Vec::with_capacity(pipeline * 128));
-                        txs[sidx].send((full, pipeline)).expect("send shard batch");
+                        txs[sidx]
+                            .send((full, pipeline, Instant::now()))
+                            .expect("send shard batch");
                         counts[sidx] = 0;
                     }
                 }
                 for sidx in 0..k {
                     if counts[sidx] > 0 {
                         let tail = std::mem::take(&mut bufs[sidx]);
-                        txs[sidx].send((tail, counts[sidx])).expect("send tail");
+                        txs[sidx]
+                            .send((tail, counts[sidx], Instant::now()))
+                            .expect("send tail");
                     }
                 }
             }));
