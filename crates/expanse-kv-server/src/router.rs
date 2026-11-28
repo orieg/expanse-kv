@@ -280,12 +280,21 @@ impl ServerState {
     /// # Errors
     /// Returns an error string if AOF is not enabled or rewrite fails.
     pub fn rewrite_aof(&self) -> Result<(), String> {
+        self.rewrite_aof_inner(false)
+    }
+
+    fn rewrite_aof_inner(&self, in_tx: bool) -> Result<(), String> {
         let Some(aof_mutex) = &self.aof else {
             return Err("ERR AOF not configured (--aof)".to_string());
         };
-        // Hold exclusive tx_gate so concurrent writes cannot race between scan and reopen.
-        self.tx_active.fetch_add(1, Ordering::SeqCst);
-        let _tx_guard = self.tx_gate.write().expect("tx gate poisoned");
+        // Hold exclusive tx_gate (unless already held by EXEC) so concurrent
+        // writes cannot race between scan and reopen.
+        let _tx_guard = if !in_tx {
+            self.tx_active.fetch_add(1, Ordering::SeqCst);
+            Some(self.tx_gate.write().expect("tx gate poisoned"))
+        } else {
+            None
+        };
         let res = (|| -> Result<(), String> {
             let mut guard = aof_mutex
                 .lock()
@@ -360,7 +369,9 @@ impl ServerState {
             Ok(())
         })();
         drop(_tx_guard);
-        self.tx_active.fetch_sub(1, Ordering::Release);
+        if !in_tx {
+            self.tx_active.fetch_sub(1, Ordering::Release);
+        }
         res
     }
 
@@ -489,12 +500,7 @@ impl ServerState {
             return;
         }
 
-        if self.tx_active.load(Ordering::Acquire) != 0 {
-            let _rg = self.tx_gate.read().expect("tx gate poisoned");
-            self.dispatch_direct(args, conn, reader, out, true);
-        } else {
-            self.dispatch_direct(args, conn, reader, out, true);
-        }
+        self.dispatch_direct(args, conn, reader, out, true);
     }
 
     fn append_aof(&self, args: &[&[u8]]) -> Result<(), String> {
@@ -547,6 +553,19 @@ impl ServerState {
         let mut cmd_buf = [0u8; 24];
         let cmd = uppercase_stack(args[0], &mut cmd_buf);
         let mut mutated = false;
+
+        // Acquire tx_gate at most once per call stack (never re-entrantly):
+        // MGET acquires read directly; MSET and BGREWRITEAOF acquire write
+        // directly; all other non-tx commands acquire read only when an
+        // exclusive EXEC/BGREWRITEAOF is active.
+        let _non_exclusive_rg = if !in_tx
+            && !matches!(cmd, b"MGET" | b"MSET" | b"BGREWRITEAOF")
+            && self.tx_active.load(Ordering::Acquire) != 0
+        {
+            Some(self.tx_gate.read().expect("tx gate poisoned"))
+        } else {
+            None
+        };
 
         match cmd {
             // --- Connection & Server ---
@@ -639,7 +658,7 @@ impl ServerState {
                     encode_simple_error(msg.as_bytes(), out);
                 }
             },
-            b"BGREWRITEAOF" => match self.rewrite_aof() {
+            b"BGREWRITEAOF" => match self.rewrite_aof_inner(in_tx) {
                 Ok(()) => {
                     encode_simple_string(b"Background append only file rewriting started", out)
                 }
