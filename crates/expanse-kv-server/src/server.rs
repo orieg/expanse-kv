@@ -177,7 +177,7 @@ impl RunningServer {
             Vec::with_capacity(num_workers);
         let mut worker_threads = Vec::with_capacity(num_workers);
 
-        for _ in 0..num_workers {
+        for worker_idx in 0..num_workers {
             let (tx, mut rx) = mpsc::unbounded_channel::<(std::net::TcpStream, u64)>();
             worker_txs.push(tx);
             let w_state = Arc::clone(&self.state);
@@ -206,7 +206,7 @@ impl RunningServer {
                             match acceptor {
                                 Some(tls) => match tls.accept(stream).await {
                                     Ok(tls_stream) => {
-                                        handle_resp_conn(tls_stream, st, conn_id).await;
+                                        handle_resp_conn(tls_stream, st, conn_id, worker_idx).await;
                                     }
                                     Err(_) => {
                                         st.metrics
@@ -214,7 +214,7 @@ impl RunningServer {
                                             .fetch_sub(1, Ordering::Relaxed);
                                     }
                                 },
-                                None => handle_tcp_conn(stream, st, conn_id).await,
+                                None => handle_tcp_conn(stream, st, conn_id, worker_idx).await,
                             }
                         });
                     }
@@ -342,60 +342,89 @@ fn process_accum_batch(
             if write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES {
                 break;
             }
-            let slice = &accum[offset..];
-            if conn.authenticated && !conn.in_multi && state.tx_active.load(Ordering::Acquire) == 0
-            {
-                if let Some((key, consumed)) = try_parse_fast_get(slice) {
-                    match state.engine.get_resp_with_reader(
-                        reader,
-                        key,
-                        write_buf,
-                        encode_bulk_string,
-                    ) {
-                        Ok(true) => {}
-                        Ok(false) => {
-                            if conn.resp3 {
-                                encode_null(write_buf);
-                            } else {
-                                encode_null_bulk(write_buf);
-                            }
-                        }
-                        Err(e) => {
-                            state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            let msg = e.to_string();
-                            encode_simple_error(msg.as_bytes(), write_buf);
-                        }
-                    }
-                    *local_cmds += 1;
-                    offset += consumed;
-                    continue;
-                }
-                if state.aof.is_none()
-                    && let Some((key, val, consumed)) = try_parse_fast_set(slice)
+            if conn.authenticated && !conn.in_multi {
+                let mut fast_ops = 0usize;
+                let mut fast_rg = None;
+                while offset < accum.len()
+                    && write_buf.len() < REPLY_FLUSH_THRESHOLD_BYTES
+                    && fast_ops < 32
                 {
-                    match state
-                        .engine
-                        .set_with_reader(reader, key, val, SetOptions::default())
-                    {
-                        Ok((true, _)) => encode_simple_string(b"OK", write_buf),
-                        Ok((false, _)) => {
-                            if conn.resp3 {
-                                encode_null(write_buf);
-                            } else {
-                                encode_null_bulk(write_buf);
+                    let fast_slice = &accum[offset..];
+                    if let Some((key, consumed)) = try_parse_fast_get(fast_slice) {
+                        if fast_rg.is_none() {
+                            fast_rg = Some(state.tx_gate.read(conn.worker_stripe));
+                        }
+                        match state.engine.get_resp_with_reader(
+                            reader,
+                            key,
+                            write_buf,
+                            encode_bulk_string,
+                        ) {
+                            Ok(true) => {}
+                            Ok(false) => {
+                                if conn.resp3 {
+                                    encode_null(write_buf);
+                                } else {
+                                    encode_null_bulk(write_buf);
+                                }
+                            }
+                            Err(e) => {
+                                state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                let msg = e.to_string();
+                                encode_simple_error(msg.as_bytes(), write_buf);
                             }
                         }
-                        Err(e) => {
-                            state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            let msg = e.to_string();
-                            encode_simple_error(msg.as_bytes(), write_buf);
+                        *local_cmds += 1;
+                        offset += consumed;
+                        fast_ops += 1;
+                        if state.tx_gate.writer_waiting() {
+                            break;
                         }
+                        continue;
                     }
-                    *local_cmds += 1;
-                    offset += consumed;
+                    if state.aof.is_none()
+                        && let Some((key, val, consumed)) = try_parse_fast_set(fast_slice)
+                    {
+                        if fast_rg.is_none() {
+                            fast_rg = Some(state.tx_gate.read(conn.worker_stripe));
+                        }
+                        match state
+                            .engine
+                            .set_with_reader(reader, key, val, SetOptions::default())
+                        {
+                            Ok((true, _)) => encode_simple_string(b"OK", write_buf),
+                            Ok((false, _)) => {
+                                if conn.resp3 {
+                                    encode_null(write_buf);
+                                } else {
+                                    encode_null_bulk(write_buf);
+                                }
+                            }
+                            Err(e) => {
+                                state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                let msg = e.to_string();
+                                encode_simple_error(msg.as_bytes(), write_buf);
+                            }
+                        }
+                        *local_cmds += 1;
+                        offset += consumed;
+                        fast_ops += 1;
+                        if state.tx_gate.writer_waiting() {
+                            break;
+                        }
+                        continue;
+                    }
+                    break;
+                }
+                drop(fast_rg);
+                if offset >= accum.len() || write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES {
+                    break;
+                }
+                if fast_ops > 0 {
                     continue;
                 }
             }
+            let slice = &accum[offset..];
 
             if frame_definitely_incomplete(slice) {
                 break;
@@ -430,10 +459,16 @@ fn process_accum_batch(
     protocol_error
 }
 
-async fn handle_tcp_conn(mut stream: TcpStream, state: Arc<ServerState>, conn_id: u64) {
+async fn handle_tcp_conn(
+    mut stream: TcpStream,
+    state: Arc<ServerState>,
+    conn_id: u64,
+    worker_idx: usize,
+) {
     let limits = ParseLimits::default();
     let mut conn = ConnState::new(state.requirepass.is_none());
     conn.id = conn_id;
+    conn.worker_stripe = worker_idx;
 
     let mut accum: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut write_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
@@ -563,13 +598,18 @@ async fn handle_tcp_conn(mut stream: TcpStream, state: Arc<ServerState>, conn_id
         .fetch_sub(1, Ordering::Relaxed);
 }
 
-async fn handle_resp_conn<S>(mut stream: S, state: Arc<ServerState>, conn_id: u64)
-where
+async fn handle_resp_conn<S>(
+    mut stream: S,
+    state: Arc<ServerState>,
+    conn_id: u64,
+    worker_idx: usize,
+) where
     S: AsyncRead + AsyncWrite + Unpin,
 {
     let limits = ParseLimits::default();
     let mut conn = ConnState::new(state.requirepass.is_none());
     conn.id = conn_id;
+    conn.worker_stripe = worker_idx;
 
     let mut accum: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut write_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
