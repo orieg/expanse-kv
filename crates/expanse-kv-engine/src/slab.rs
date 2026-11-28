@@ -157,28 +157,22 @@ impl InlineSlot {
 
     #[inline]
     fn write_bytes_relaxed(&self, bytes: &[u8]) {
-        let len = bytes.len();
-        let full_words = len >> 3;
-        for w in 0..full_words {
-            let off = w << 3;
-            let mut chunk = [0u8; 8];
-            chunk.copy_from_slice(&bytes[off..off + 8]);
-            self.data[w].store(u64::from_ne_bytes(chunk), Ordering::Relaxed);
+        let (chunks, rem) = bytes.as_chunks::<8>();
+        for (dst, &chunk) in self.data.iter().zip(chunks) {
+            dst.store(u64::from_ne_bytes(chunk), Ordering::Relaxed);
         }
-        let rem = len & 7;
-        if rem > 0 {
-            let off = full_words << 3;
+        if !rem.is_empty() {
             let mut chunk = [0u8; 8];
-            chunk[..rem].copy_from_slice(&bytes[off..off + rem]);
-            self.data[full_words].store(u64::from_ne_bytes(chunk), Ordering::Relaxed);
+            chunk[..rem.len()].copy_from_slice(rem);
+            self.data[chunks.len()].store(u64::from_ne_bytes(chunk), Ordering::Relaxed);
         }
     }
 
     #[inline]
     fn read_bytes_relaxed(&self, len: usize, out: &mut [u8; INLINE_MAX_LEN]) {
         let words = len.div_ceil(8);
-        for w in 0..words {
-            let word = self.data[w].load(Ordering::Relaxed).to_ne_bytes();
+        for (w, src) in self.data.iter().take(words).enumerate() {
+            let word = src.load(Ordering::Relaxed).to_ne_bytes();
             let off = w << 3;
             out[off..off + 8].copy_from_slice(&word);
         }
@@ -574,8 +568,8 @@ impl ValueSlab {
             out.reserve(len + 7);
             if len == 64 {
                 out.extend_from_slice(b"$64\r\n");
-                for w in 0..8 {
-                    let word = slot.data[w].load(Ordering::Relaxed).to_ne_bytes();
+                for src in &slot.data {
+                    let word = src.load(Ordering::Relaxed).to_ne_bytes();
                     out.extend_from_slice(&word);
                 }
             } else {
@@ -591,8 +585,8 @@ impl ValueSlab {
                     ]);
                 }
                 let full_words = len >> 3;
-                for w in 0..full_words {
-                    let word = slot.data[w].load(Ordering::Relaxed).to_ne_bytes();
+                for src in slot.data.iter().take(full_words) {
+                    let word = src.load(Ordering::Relaxed).to_ne_bytes();
                     out.extend_from_slice(&word);
                 }
                 let rem = len & 7;
