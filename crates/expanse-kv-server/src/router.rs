@@ -3,7 +3,7 @@
 
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, RwLock};
+use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use expanse_kv_core::resp::{
     encode_array_header, encode_bulk_string, encode_integer, encode_null, encode_null_bulk,
@@ -29,6 +29,108 @@ fn encode_double(v: f64, out: &mut Vec<u8>) {
 use crate::config::ServerConfig;
 use crate::metrics::ServerMetrics;
 
+/// Number of cache-line-padded reader stripes in [`StripedTxGate`].
+/// Power of two matching the maximum worker thread count so each worker thread
+/// touches only its own cache line on the non-exclusive fast path.
+const TX_GATE_STRIPES: usize = 32;
+
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
+/// Striped reader-writer gate providing linearizable isolation for exclusive
+/// operations (`EXEC`, `MSET`, `BGREWRITEAOF`) without cross-core cache-line
+/// contention on the single-key fast path.
+///
+/// Non-exclusive commands acquire the read lock on their worker's own padded
+/// stripe. Exclusive operations serialize on `exclusive_lock` and acquire the
+/// write lock on every stripe in ascending index order, draining all in-flight
+/// commands (including their AOF appends) before proceeding.
+pub struct StripedTxGate {
+    writers_waiting: CachePadded<AtomicUsize>,
+    exclusive_lock: Mutex<()>,
+    stripes: [CachePadded<RwLock<()>>; TX_GATE_STRIPES],
+}
+
+/// Exclusive write guard returned by [`StripedTxGate::write`].
+pub struct TxWriteGuard<'a> {
+    gate: &'a StripedTxGate,
+    guards: Vec<RwLockWriteGuard<'a, ()>>,
+    _exclusive: MutexGuard<'a, ()>,
+}
+
+impl Drop for TxWriteGuard<'_> {
+    fn drop(&mut self) {
+        self.guards.clear();
+        self.gate.writers_waiting.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
+impl StripedTxGate {
+    /// Creates a new [`StripedTxGate`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            writers_waiting: CachePadded(AtomicUsize::new(0)),
+            exclusive_lock: Mutex::new(()),
+            stripes: std::array::from_fn(|_| CachePadded(RwLock::new(()))),
+        }
+    }
+
+    /// Acquires a non-exclusive read guard on the stripe for `worker_stripe`.
+    ///
+    /// # Panics
+    /// Panics if the underlying stripe lock is poisoned.
+    #[inline]
+    pub fn read(&self, worker_stripe: usize) -> RwLockReadGuard<'_, ()> {
+        self.stripes[worker_stripe & (TX_GATE_STRIPES - 1)]
+            .0
+            .read()
+            .expect("tx gate stripe poisoned")
+    }
+
+    /// Returns `true` when an exclusive operation (`EXEC`, `MSET`,
+    /// `BGREWRITEAOF`) is waiting to acquire all stripes so fast-path batch
+    /// loops yield promptly.
+    #[inline]
+    #[must_use]
+    pub fn writer_waiting(&self) -> bool {
+        self.writers_waiting.0.load(Ordering::Relaxed) != 0
+    }
+
+    /// Acquires an exclusive write guard across all stripes in ascending order.
+    ///
+    /// # Panics
+    /// Panics if the exclusive mutex or any stripe lock is poisoned.
+    pub fn write(&self) -> TxWriteGuard<'_> {
+        self.writers_waiting.0.fetch_add(1, Ordering::Relaxed);
+        let exclusive = self
+            .exclusive_lock
+            .lock()
+            .expect("tx exclusive lock poisoned");
+        let mut guards = Vec::with_capacity(TX_GATE_STRIPES);
+        for stripe in &self.stripes {
+            guards.push(stripe.0.write().expect("tx gate stripe poisoned"));
+        }
+        TxWriteGuard {
+            gate: self,
+            guards,
+            _exclusive: exclusive,
+        }
+    }
+}
+
+impl Default for StripedTxGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+enum TxGuard<'a> {
+    None,
+    Read { _guard: RwLockReadGuard<'a, ()> },
+    Write { _guard: TxWriteGuard<'a> },
+}
+
 /// Shared server state accessed concurrently by all client connections.
 pub struct ServerState {
     /// Core in-memory `expanse-trie` storage engine.
@@ -43,12 +145,9 @@ pub struct ServerState {
     pub aof_fsync: FsyncPolicy,
     /// Optional snapshot path.
     pub snapshot_path: Option<PathBuf>,
-    /// Count of active exclusive operations (`EXEC`, `BGREWRITEAOF`). Zero in
-    /// the common case so single-key reads/writes skip taking `tx_gate`.
-    pub tx_active: AtomicUsize,
-    /// Reader-writer gate providing linearizable isolation for `MULTI`/`EXEC`
-    /// and `BGREWRITEAOF` against concurrent commands.
-    pub tx_gate: RwLock<()>,
+    /// Striped reader-writer gate providing linearizable isolation for
+    /// `MULTI`/`EXEC`, `MSET`, and `BGREWRITEAOF` against concurrent commands.
+    pub tx_gate: StripedTxGate,
 }
 
 impl ServerState {
@@ -66,8 +165,7 @@ impl ServerState {
             aof: None,
             aof_fsync: config.fsync_policy,
             snapshot_path: None,
-            tx_active: AtomicUsize::new(0),
-            tx_gate: RwLock::new(()),
+            tx_gate: StripedTxGate::new(),
         };
 
         let has_existing_aof = config.aof_path.as_ref().is_some_and(|p| p.exists());
@@ -170,8 +268,7 @@ impl ServerState {
             aof,
             aof_fsync: config.fsync_policy,
             snapshot_path: config.snapshot_path.clone(),
-            tx_active: AtomicUsize::new(0),
-            tx_gate: RwLock::new(()),
+            tx_gate: StripedTxGate::new(),
         })
     }
 
@@ -290,89 +387,76 @@ impl ServerState {
         // Hold exclusive tx_gate (unless already held by EXEC) so concurrent
         // writes cannot race between scan and reopen.
         let _tx_guard = if !in_tx {
-            self.tx_active.fetch_add(1, Ordering::SeqCst);
-            Some(self.tx_gate.write().expect("tx gate poisoned"))
+            Some(self.tx_gate.write())
         } else {
             None
         };
-        let res = (|| -> Result<(), String> {
-            let mut guard = aof_mutex
-                .lock()
-                .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
-            let target_path = guard.path().to_path_buf();
-            let now_ms = self.engine.now_ms();
-            let _written = rewrite_aof_atomic(&target_path, |sink| {
-                let mut cursor: Option<Vec<u8>> = None;
-                loop {
-                    let page = self.engine.scan(cursor.as_deref(), b"", 256);
-                    for key in page.items {
-                        let Some(ktype) = self.engine.key_type(&key) else {
-                            continue;
-                        };
-                        let pttl = self.engine.pttl(&key);
-                        match ktype {
-                            KeyType::String => {
-                                if let Ok(Some(val)) = self.engine.get(&key) {
-                                    sink.write_command(&[b"SET", &key, &val])?;
-                                }
+        let mut guard = aof_mutex
+            .lock()
+            .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+        let target_path = guard.path().to_path_buf();
+        let now_ms = self.engine.now_ms();
+        let _written = rewrite_aof_atomic(&target_path, |sink| {
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let page = self.engine.scan(cursor.as_deref(), b"", 256);
+                for key in page.items {
+                    let Some(ktype) = self.engine.key_type(&key) else {
+                        continue;
+                    };
+                    let pttl = self.engine.pttl(&key);
+                    match ktype {
+                        KeyType::String => {
+                            if let Ok(Some(val)) = self.engine.get(&key) {
+                                sink.write_command(&[b"SET", &key, &val])?;
                             }
-                            KeyType::Hash => {
-                                let mut hcur: Option<Vec<u8>> = None;
-                                while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
-                                    for (f, v) in hp.items {
-                                        sink.write_command(&[b"HSET", &key, &f, &v])?;
-                                    }
-                                    hcur = hp.next_cursor;
-                                    if hcur.is_none() {
-                                        break;
-                                    }
+                        }
+                        KeyType::Hash => {
+                            let mut hcur: Option<Vec<u8>> = None;
+                            while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
+                                for (f, v) in hp.items {
+                                    sink.write_command(&[b"HSET", &key, &f, &v])?;
                                 }
-                            }
-                            KeyType::ZSet => {
-                                if let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) {
-                                    for (m, s) in items {
-                                        let s_str = format_score(s);
-                                        sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
-                                    }
-                                }
-                            }
-                            KeyType::Bitmap => {
-                                if let Ok(bits) = self.engine.bitmap_set_offsets(&key) {
-                                    for off in bits {
-                                        let off_s = off.to_string();
-                                        sink.write_command(&[
-                                            b"SETBIT",
-                                            &key,
-                                            off_s.as_bytes(),
-                                            b"1",
-                                        ])?;
-                                    }
+                                hcur = hp.next_cursor;
+                                if hcur.is_none() {
+                                    break;
                                 }
                             }
                         }
-                        if pttl > 0 {
-                            let exp_s = now_ms.saturating_add(pttl as u64).to_string();
-                            sink.write_command(&[b"PEXPIREAT", &key, exp_s.as_bytes()])?;
+                        KeyType::ZSet => {
+                            if let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) {
+                                for (m, s) in items {
+                                    let s_str = format_score(s);
+                                    sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
+                                }
+                            }
+                        }
+                        KeyType::Bitmap => {
+                            if let Ok(bits) = self.engine.bitmap_set_offsets(&key) {
+                                for off in bits {
+                                    let off_s = off.to_string();
+                                    sink.write_command(&[b"SETBIT", &key, off_s.as_bytes(), b"1"])?;
+                                }
+                            }
                         }
                     }
-                    cursor = page.next_cursor;
-                    if cursor.is_none() {
-                        break;
+                    if pttl > 0 {
+                        let exp_s = now_ms.saturating_add(pttl as u64).to_string();
+                        sink.write_command(&[b"PEXPIREAT", &key, exp_s.as_bytes()])?;
                     }
                 }
-                Ok(())
-            })
-            .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
-
-            *guard = AofWriter::open(&target_path, self.aof_fsync)
-                .map_err(|e| format!("ERR failed to reopen rewritten AOF: {e}"))?;
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
             Ok(())
-        })();
-        drop(_tx_guard);
-        if !in_tx {
-            self.tx_active.fetch_sub(1, Ordering::Release);
-        }
-        res
+        })
+        .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
+
+        *guard = AofWriter::open(&target_path, self.aof_fsync)
+            .map_err(|e| format!("ERR failed to reopen rewritten AOF: {e}"))?;
+        Ok(())
     }
 
     /// Flushes and fsyncs the AOF file during graceful shutdown.
@@ -415,13 +499,15 @@ impl ServerState {
             return;
         }
 
-        // Fast-path common read/write commands without transaction check overhead when !in_multi
+        // Fast-path common read/write commands while holding this worker's
+        // StripedTxGate read stripe across both engine execution and AOF append.
         if !conn.in_multi {
             match cmd {
                 b"GET" => {
                     if args.len() != 2 {
                         self.err_arity("get", out);
                     } else {
+                        let _rg = self.tx_gate.read(conn.worker_stripe);
                         match self
                             .engine
                             .get_with_reader(reader, args[1], |v| encode_bulk_string(v, out))
@@ -434,6 +520,7 @@ impl ServerState {
                     return;
                 }
                 b"SET" => {
+                    let _rg = self.tx_gate.read(conn.worker_stripe);
                     let reply_start = out.len();
                     let mutated = self.handle_set(args, conn.resp3, reader, out);
                     if mutated && let Err(e) = self.append_aof(args) {
@@ -479,16 +566,13 @@ impl ServerState {
                 }
                 conn.in_multi = false;
                 let queued = std::mem::take(&mut conn.queued);
-                self.tx_active.fetch_add(1, Ordering::SeqCst);
-                let _tx_guard = self.tx_gate.write().expect("tx gate poisoned");
+                let _tx_guard = self.tx_gate.write();
                 encode_array_header(queued.len(), out);
                 for qcmd in &queued {
                     let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
-                    // Pass log_aof=true via dispatch_in_tx (skip nested tx_gate read lock).
+                    // Pass log_aof=true via dispatch_in_tx (skip nested tx_gate lock).
                     self.dispatch_direct_inner(&refs, conn, reader, out, true, true);
                 }
-                drop(_tx_guard);
-                self.tx_active.fetch_sub(1, Ordering::Release);
                 return;
             }
             _ => {}
@@ -554,17 +638,22 @@ impl ServerState {
         let cmd = uppercase_stack(args[0], &mut cmd_buf);
         let mut mutated = false;
 
-        // Acquire tx_gate at most once per call stack (never re-entrantly):
-        // MGET acquires read directly; MSET and BGREWRITEAOF acquire write
-        // directly; all other non-tx commands acquire read only when an
-        // exclusive EXEC/BGREWRITEAOF is active.
-        let _non_exclusive_rg = if !in_tx
-            && !matches!(cmd, b"MGET" | b"MSET" | b"BGREWRITEAOF")
-            && self.tx_active.load(Ordering::Acquire) != 0
-        {
-            Some(self.tx_gate.read().expect("tx gate poisoned"))
+        // Acquire tx_gate at most once per call stack (never re-entrantly) and
+        // hold it across both the engine operation and the trailing AOF append:
+        // - Inside EXEC (`in_tx`), the outer EXEC already holds an exclusive write guard.
+        // - `BGREWRITEAOF` acquires its own exclusive write guard in `rewrite_aof_inner`.
+        // - `MSET` acquires an exclusive write guard for multi-key atomicity + AOF.
+        // - All other commands acquire this worker's cache-padded read stripe.
+        let _tx_guard = if in_tx || cmd == b"BGREWRITEAOF" {
+            TxGuard::None
+        } else if cmd == b"MSET" {
+            TxGuard::Write {
+                _guard: self.tx_gate.write(),
+            }
         } else {
-            None
+            TxGuard::Read {
+                _guard: self.tx_gate.read(conn.worker_stripe),
+            }
         };
 
         match cmd {
@@ -711,11 +800,6 @@ impl ServerState {
                 if args.len() < 2 {
                     self.err_arity("mget", out);
                 } else {
-                    let _rg = if !in_tx {
-                        Some(self.tx_gate.read().expect("tx gate poisoned"))
-                    } else {
-                        None
-                    };
                     let keys: Vec<&[u8]> = args[1..].to_vec();
                     let vals = self.engine.mget(&keys);
                     encode_array_header(vals.len(), out);
@@ -731,11 +815,6 @@ impl ServerState {
                 if args.len() < 3 || ((args.len() - 1) & 1) != 0 {
                     self.err_arity("mset", out);
                 } else {
-                    let _wg = if !in_tx {
-                        Some(self.tx_gate.write().expect("tx gate poisoned"))
-                    } else {
-                        None
-                    };
                     let mut pairs = Vec::with_capacity((args.len() - 1) / 2);
                     let mut i = 1;
                     while i + 1 < args.len() {
@@ -1781,6 +1860,8 @@ pub struct ConnState {
     pub client_name: Option<Vec<u8>>,
     /// Set to `true` after `QUIT` to close the socket cleanly.
     pub should_close: bool,
+    /// Worker stripe index used for [`StripedTxGate`] read locks.
+    pub worker_stripe: usize,
 }
 
 impl ConnState {
@@ -1795,6 +1876,7 @@ impl ConnState {
             queued: Vec::new(),
             client_name: None,
             should_close: false,
+            worker_stripe: 0,
         }
     }
 }

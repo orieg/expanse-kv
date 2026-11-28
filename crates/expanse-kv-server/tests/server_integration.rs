@@ -1073,3 +1073,209 @@ fn peer_review_tx_gate_no_deadlock_under_exec_mget_mset_and_ping() {
         handle.await.unwrap().unwrap();
     });
 }
+
+#[test]
+fn peer_review_exec_vs_plain_get_zero_torn_reads() {
+    let rt = build_rt();
+    rt.block_on(async {
+        let cfg = ServerConfig {
+            port: 0,
+            ..ServerConfig::default()
+        };
+        let server = RunningServer::bind(&cfg).await.unwrap();
+        let addr = server.local_addr();
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move { server.serve(rx).await });
+
+        let mut init = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(
+            send_and_recv(&mut init, &[b"SET", b"cnt", b"0"]).await,
+            b"+OK\r\n"
+        );
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let mut readers = Vec::new();
+        for _ in 0..2 {
+            let s = std::sync::Arc::clone(&stop);
+            readers.push(tokio::spawn(async move {
+                let mut c = TcpStream::connect(addr).await.unwrap();
+                let mut pipe = Vec::new();
+                for _ in 0..16 {
+                    pipe.extend_from_slice(&encode_cmd(&[b"GET", b"cnt"]));
+                }
+                let mut total = 0usize;
+                let mut odd = 0usize;
+                while !s.load(Ordering::Acquire) {
+                    c.write_all(&pipe).await.unwrap();
+                    let mut got = 0usize;
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    while got < 16 {
+                        let n = c.read(&mut chunk).await.unwrap();
+                        assert!(n > 0);
+                        buf.extend_from_slice(&chunk[..n]);
+                        let mut off = 0;
+                        while off < buf.len() && got < 16 {
+                            if let Ok(ParseStatus::Complete { frame, consumed }) =
+                                parse_frame(&buf[off..])
+                            {
+                                if let RespFrame::BulkString(b) = frame {
+                                    let v: i64 = std::str::from_utf8(b).unwrap().parse().unwrap();
+                                    if v % 2 != 0 {
+                                        odd += 1;
+                                    }
+                                    total += 1;
+                                }
+                                off += consumed;
+                                got += 1;
+                            } else {
+                                break;
+                            }
+                        }
+                        buf.drain(..off);
+                    }
+                }
+                (total, odd)
+            }));
+        }
+
+        let mut exec_c = TcpStream::connect(addr).await.unwrap();
+        for _ in 0..500 {
+            assert_eq!(send_and_recv(&mut exec_c, &[b"MULTI"]).await, b"+OK\r\n");
+            assert_eq!(
+                send_and_recv(&mut exec_c, &[b"INCR", b"cnt"]).await,
+                b"+QUEUED\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut exec_c, &[b"INCR", b"cnt"]).await,
+                b"+QUEUED\r\n"
+            );
+            let er = send_and_recv(&mut exec_c, &[b"EXEC"]).await;
+            assert!(er.starts_with(b"*2\r\n"));
+        }
+
+        stop.store(true, Ordering::Release);
+        let mut total_reads = 0usize;
+        let mut total_odd = 0usize;
+        for r in readers {
+            let (t, o) = r.await.unwrap();
+            total_reads += t;
+            total_odd += o;
+        }
+        assert!(total_reads > 1000, "expected >1000 GETs, got {total_reads}");
+        assert_eq!(
+            total_odd, 0,
+            "plain GET observed {total_odd} torn mid-EXEC odd values out of {total_reads} reads"
+        );
+
+        tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    });
+}
+
+#[test]
+fn peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay() {
+    let rt = build_rt();
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-bgrewrite-incr-{}", std::process::id()));
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    for round in 0..4 {
+        let aof_path = tmp_dir.join(format!("round-{round}.aof"));
+        let expected: i64 = rt.block_on(async {
+            let cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::No,
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut writers = Vec::new();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            for _ in 0..4 {
+                let s = std::sync::Arc::clone(&stop);
+                writers.push(tokio::spawn(async move {
+                    let mut c = TcpStream::connect(addr).await.unwrap();
+                    let mut pipe = Vec::new();
+                    for _ in 0..8 {
+                        pipe.extend_from_slice(&encode_cmd(&[b"INCR", b"k"]));
+                    }
+                    let mut total = 0i64;
+                    while !s.load(Ordering::Acquire) {
+                        c.write_all(&pipe).await.unwrap();
+                        let mut got = 0usize;
+                        let mut buf = Vec::new();
+                        let mut chunk = [0u8; 4096];
+                        while got < 8 {
+                            let n = c.read(&mut chunk).await.unwrap();
+                            assert!(n > 0);
+                            buf.extend_from_slice(&chunk[..n]);
+                            let mut off = 0;
+                            while off < buf.len() && got < 8 {
+                                if let Ok(ParseStatus::Complete { consumed, .. }) =
+                                    parse_frame(&buf[off..])
+                                {
+                                    off += consumed;
+                                    got += 1;
+                                    total += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            buf.drain(..off);
+                        }
+                    }
+                    total
+                }));
+            }
+
+            let mut rw_c = TcpStream::connect(addr).await.unwrap();
+            for _ in 0..40 {
+                let r = send_and_recv(&mut rw_c, &[b"BGREWRITEAOF"]).await;
+                assert!(r.starts_with(b"+Background"), "unexpected reply: {r:?}");
+            }
+
+            stop.store(true, Ordering::Release);
+            let mut sum = 0i64;
+            for w in writers {
+                sum += w.await.unwrap();
+            }
+
+            let live_raw = send_and_recv(&mut rw_c, &[b"GET", b"k"]).await;
+            let live_val = match parse_frame(&live_raw).unwrap() {
+                ParseStatus::Complete {
+                    frame: RespFrame::BulkString(b),
+                    ..
+                } => std::str::from_utf8(b).unwrap().parse::<i64>().unwrap(),
+                other => panic!("unexpected GET reply: {other:?}"),
+            };
+            assert_eq!(live_val, sum);
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+            live_val
+        });
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            ..ServerConfig::default()
+        };
+        let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg).unwrap();
+        let val = replayed.engine.get(b"k").unwrap().unwrap();
+        let replayed_val: i64 = std::str::from_utf8(&val).unwrap().parse().unwrap();
+        assert_eq!(
+            replayed_val, expected,
+            "round {round}: AOF replay diverged from live state ({replayed_val} != {expected})"
+        );
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
