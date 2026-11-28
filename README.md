@@ -7,7 +7,7 @@ and TLS 1.3), indexed by the
 
 > **Status: Phases 0–4 implemented, tested, and measured.**
 > The `expanse-kv` server binary, `no_std` RESP2/RESP3 core, 16-shard ordered
-> radix-trie engine with lock-free SeqLock inline slab, CRC64 snapshots, and
+> radix-trie engine with optimistic SeqLock inline slab, CRC64 snapshots, and
 > crash-safe AOF persistence are implemented and gated by CI.
 
 ## Highlights
@@ -20,25 +20,30 @@ and TLS 1.3), indexed by the
   ([`results/phase3/compat_tcl.md`](results/phase3/compat_tcl.md)).
 - **Core-isolated 8-physical-core comparative results**
   *(measured: AMD Ryzen 9 9955HX 16-Core Processor, `N = 1,000,000`
-  prefix-structured keys, `64 B` values, `replicates = 5`; full report in
+  prefix-structured keys, `64 B` inline + `256 B` overflow values,
+  `replicates = 10`, commit `1ae2d5c`; full report in
   [`results/phase3/fair_comparative.md`](results/phase3/fair_comparative.md))*:
-  - **Memory density (`workload: populate_1m_set`):** `172.5 B/key` (`164.5 MiB`)
+  - **Memory density (`workload: populate_1m_set`):** `172.4 B/key` (`164.4 MiB`)
     vs 8-shard `Valkey 8.1.12` `272.6 B/key` (`260.0 MiB`) and 8-core
-    `Dragonfly v2.1` (`io_uring`) `203.6 B/key` (`194.1 MiB`).
-  - **Prefix scan (`workload: prefix_scan`):** `9.481 ms` `[9.117, 10.235]` vs
-    8-shard `Valkey` `29.004 ms` `[28.930, 29.059]` and 8-core `Dragonfly`
-    `93.592 ms` `[92.911, 94.184]`.
-  - **95/5 Zipfian `s=0.99` (`workload: rw95_zipf_c32_p16`):** `12.489 Mops/s`
-    `[11.452, 12.953]` (`p99 45.83 us` `[44.97, 46.42]`) vs `Valkey`
-    `11.717 Mops/s` `[11.681, 11.745]` (`p99 56.65 us`) and `Dragonfly`
-    `5.617 Mops/s` `[5.602, 5.628]` (`p99 128.56 us`).
-  - **100% GET uniform (`workload: read100_c32_p64`):** `13.013 Mops/s`
-    `[12.887, 13.137]` (`p99 161.68 us` `[161.32, 162.03]`) vs `Valkey`
-    `13.461 Mops/s` `[13.409, 13.598]` (`p99 190.79 us`) and `Dragonfly`
-    `7.181 Mops/s` `[6.235, 7.941]` (`p99 700.34 us`).
+    `Dragonfly v2.1` (`io_uring`) `203.4 B/key` (`194.0 MiB`).
+  - **Prefix scan (`workload: prefix_scan`):** `9.490 ms` `[9.135, 9.940]` vs
+    8-shard `Valkey` `28.984 ms` `[28.757, 29.227]` and 8-core `Dragonfly`
+    `92.956 ms` `[92.746, 93.329]`.
+  - **95/5 Zipfian `s=0.99` routed (`workload: rw95_zipf_c32_p16`):**
+    `12.445 Mops/s` `[12.241, 12.626]` (`p99 45.37 us` `[45.22, 45.47]`) vs
+    8-shard `Valkey` `2.754 Mops/s` `[2.750, 2.760]` (`p99 323.71 us`) and
+    `Dragonfly` `5.577 Mops/s` `[5.501, 5.603]` (`p99 129.43 us`).
+  - **100% GET uniform (`workload: read100_c32_p64`):** `12.986 Mops/s`
+    `[12.713, 13.155]` (`p99 161.71 us` `[161.47, 161.90]`) vs `Valkey`
+    `13.570 Mops/s` `[13.518, 13.623]` (`p99 191.33 us`) and `Dragonfly`
+    `8.044 Mops/s` `[7.976, 8.123]` (`p99 377.05 us`).
+  - **95/5 overflow `256 B` (`workload: rw95_256b_c32_p16`):** `7.733 Mops/s`
+    `[7.671, 7.789]` (`p99 72.67 us` `[72.56, 72.82]`) vs `Valkey`
+    `8.396 Mops/s` `[8.356, 8.431]` (`p99 83.90 us`) and `Dragonfly`
+    `5.017 Mops/s` `[4.981, 5.066]` (`p99 146.43 us`).
   - **Incumbent winning regime (`workload: populate_1m_set`):** 8-shard
-    `Valkey` leads 100% new-key bulk `SET` populate (`9.71 Mops/s` vs
-    `expanse-kv` `5.38 Mops/s` and `Dragonfly` `5.43 Mops/s`).
+    `Valkey` leads 100% new-key bulk `SET` populate (`9.90 Mops/s` vs
+    `expanse-kv` `5.03 Mops/s` and `Dragonfly` `5.43 Mops/s`).
 - **Crash-safe persistence:** 1M-command AOF replay (100% CRC64 match), 73/73
   `SIGKILL` tail truncations with zero acknowledged-write loss under
   `fsync=always`, and 64/64 snapshot single-bit corruptions rejected

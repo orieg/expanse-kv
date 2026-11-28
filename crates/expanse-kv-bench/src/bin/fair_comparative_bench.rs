@@ -462,8 +462,8 @@ fn run_point_replicate(
     let mut handles = Vec::with_capacity(params.conns);
 
     for tid in 0..params.conns {
-        let port = params.ports[tid % params.ports.len()];
-        let addr_owned = format!("{}:{port}", params.host);
+        let ports_owned: Vec<u16> = params.ports.to_vec();
+        let host_owned = params.host.to_string();
         let bar = Arc::clone(&barrier);
         let val_owned = val.clone();
         let n_keys = params.n_keys;
@@ -474,23 +474,82 @@ fn run_point_replicate(
         } else {
             n_keys
         };
-        let shard_zipf = zipf.map(|z| {
-            if n_shards > 1 {
-                Zipfian::new(shard_keys, z.theta)
-            } else {
-                z
-            }
-        });
+        let use_routed_zipf = zipf.is_some() && n_shards > 1;
         handles.push(thread::spawn(move || {
-            let mut stream = TcpStream::connect(&addr_owned).expect("connect worker");
-            stream.set_nodelay(true).expect("set_nodelay");
-            let mut reader = ReplyReader::new();
             let mut rng =
                 XorShift64(rep_seed ^ ((tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
             let mut key = Vec::with_capacity(64);
-            let mut batch = Vec::with_capacity(pipeline * 128);
             let mut latencies_ns: Vec<u64> = Vec::with_capacity(batches_per_conn);
             let mut checksum = 0u64;
+
+            if use_routed_zipf {
+                // True global Zipfian(N, 0.99) routed by `id % n_shards` so multi-shard
+                // Valkey experiences the exact same global hot-key skew (~6.5%) as
+                // single-endpoint expanse-kv and Dragonfly.
+                let z = zipf.expect("zipf present");
+                let k = ports_owned.len();
+                let mut streams: Vec<TcpStream> = ports_owned
+                    .iter()
+                    .map(|p| {
+                        let s = TcpStream::connect(format!("{host_owned}:{p}"))
+                            .expect("connect routed shard");
+                        s.set_nodelay(true).expect("set_nodelay");
+                        s
+                    })
+                    .collect();
+                let mut readers: Vec<ReplyReader> = (0..k).map(|_| ReplyReader::new()).collect();
+                let mut shard_batches: Vec<Vec<u8>> =
+                    (0..k).map(|_| Vec::with_capacity(pipeline * 64)).collect();
+                let mut shard_counts: Vec<usize> = vec![0; k];
+
+                bar.wait();
+                let t0 = Instant::now();
+                for _ in 0..batches_per_conn {
+                    for b in &mut shard_batches {
+                        b.clear();
+                    }
+                    shard_counts.fill(0);
+                    for _ in 0..pipeline {
+                        let r = rng.next();
+                        let rank = z.sample(&mut rng);
+                        let id = splitmix64(rank) % n_keys;
+                        let sidx = (id % n_shards) as usize;
+                        format_key(id, &mut key);
+                        if write_pct > 0 && ((r >> 32) % 100) < write_pct {
+                            append_set(&key, &val_owned, &mut shard_batches[sidx]);
+                        } else {
+                            append_get(&key, &mut shard_batches[sidx]);
+                        }
+                        shard_counts[sidx] += 1;
+                    }
+                    let bt = Instant::now();
+                    for sidx in 0..k {
+                        if shard_counts[sidx] > 0 {
+                            streams[sidx]
+                                .write_all(&shard_batches[sidx])
+                                .expect("write routed shard pipeline");
+                        }
+                    }
+                    for sidx in 0..k {
+                        if shard_counts[sidx] > 0 {
+                            checksum = checksum.wrapping_add(
+                                readers[sidx]
+                                    .read_n_replies(&mut streams[sidx], shard_counts[sidx]),
+                            );
+                        }
+                    }
+                    latencies_ns.push(bt.elapsed().as_nanos() as u64);
+                }
+                let elapsed = t0.elapsed().as_secs_f64();
+                return (elapsed, latencies_ns, checksum);
+            }
+
+            let port = ports_owned[tid % ports_owned.len()];
+            let mut stream =
+                TcpStream::connect(format!("{host_owned}:{port}")).expect("connect worker");
+            stream.set_nodelay(true).expect("set_nodelay");
+            let mut reader = ReplyReader::new();
+            let mut batch = Vec::with_capacity(pipeline * 128);
 
             bar.wait();
             let t0 = Instant::now();
@@ -498,14 +557,9 @@ fn run_point_replicate(
                 batch.clear();
                 for _ in 0..pipeline {
                     let r = rng.next();
-                    let id = if let Some(z) = shard_zipf {
+                    let id = if let Some(z) = zipf {
                         let rank = z.sample(&mut rng);
-                        let hashed = splitmix64(rank) % shard_keys;
-                        if n_shards > 1 {
-                            hashed * n_shards + shard_idx
-                        } else {
-                            hashed
-                        }
+                        splitmix64(rank) % n_keys
                     } else if n_shards > 1 {
                         (r % shard_keys) * n_shards + shard_idx
                     } else {

@@ -1,4 +1,4 @@
-//! Sharded generational in-memory value slab with lock-free SeqLock inline
+//! Sharded generational in-memory value slab with optimistic SeqLock inline
 //! storage for small (`<= 64 B`) non-expiring strings and exact byte accounting
 //! (`docs/PRD.md` §3.5).
 //!
@@ -16,7 +16,7 @@
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, OnceLock, RwLock};
 
-/// Maximum byte length stored in the lock-free SeqLock inline tier.
+/// Maximum byte length stored in the optimistic SeqLock inline tier.
 pub const INLINE_MAX_LEN: usize = 64;
 
 const INLINE_TAG: u64 = 1u64 << 63;
@@ -118,7 +118,7 @@ pub struct SlotEntry {
 }
 
 // ---------------------------------------------------------------------------
-// Lock-free-readable SeqLock inline tier (<= 64 B non-expiring strings)
+// Optimistic-read SeqLock inline tier (<= 64 B non-expiring strings)
 // ---------------------------------------------------------------------------
 
 struct InlineSlot {
@@ -477,7 +477,7 @@ impl SlabShard {
     }
 }
 
-/// Thread-safe generational in-memory value slab with lock-free SeqLock inline
+/// Thread-safe generational in-memory value slab with optimistic SeqLock inline
 /// storage for small (`<= 64 B`) non-expiring strings and atomic live-byte tracking.
 pub struct ValueSlab {
     inline: InlineTier,
@@ -508,7 +508,7 @@ impl ValueSlab {
         }
     }
 
-    /// Returns `true` if `handle` points into the lock-free SeqLock inline tier.
+    /// Returns `true` if `handle` points into the optimistic SeqLock inline tier.
     #[inline]
     #[must_use]
     pub const fn is_inline(handle: u64) -> bool {
@@ -545,7 +545,7 @@ impl ValueSlab {
         handle
     }
 
-    /// Lock-free SeqLock read of an inline string (`handle & INLINE_TAG != 0`)
+    /// Optimistic SeqLock read of an inline string (`handle & INLINE_TAG != 0`)
     /// directly into a RESP2/RESP3 bulk string (`$<len>\r\n<bytes>\r\n`) in `out`,
     /// avoiding intermediate stack buffer zeroing and double copies.
     #[inline]
@@ -608,7 +608,7 @@ impl ValueSlab {
         }
     }
 
-    /// Lock-free SeqLock read of an inline string (`handle & INLINE_TAG != 0`)
+    /// Optimistic SeqLock read of an inline string (`handle & INLINE_TAG != 0`)
     /// into `out`, returning `Some(len)` or `None` if stale/freed.
     #[inline]
     pub fn read_inline_string(&self, handle: u64, out: &mut [u8; INLINE_MAX_LEN]) -> Option<usize> {
