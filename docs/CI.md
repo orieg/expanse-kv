@@ -22,7 +22,7 @@ Two rules follow, and the `ci-integrity` discipline gate enforces both:
 | :--- | :--- |
 | `discipline` | The diff gates in [`discipline.toml`](../discipline.toml), judged with `main`'s copy of the policy |
 | `lint` | `cargo fmt --check`, clippy with warnings denied, rustdoc with warnings denied |
-| `test` | `cargo test --workspace` on Linux x86-64, Linux arm64 and macOS; and that the binary exits non-zero while it contains no server |
+| `test` | `cargo test --workspace` on Linux x86-64, Linux arm64 and macOS (unit, differential, TLS 1.3, snapshot/AOF recovery, and CLI integration tests) |
 | `msrv` | The workspace builds on the `rust-version` declared in `Cargo.toml` |
 | `no-std` | `expanse-kv-core` builds without `std` for a bare-metal target (`AGENTS.md` §2.6) |
 | `supply-chain` | `cargo-deny`: advisories, bans, licences and sources, per [`deny.toml`](../deny.toml) |

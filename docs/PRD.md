@@ -1,6 +1,6 @@
 # PRD: Multi-Threaded, Redis-Protocol-Compatible KV & Cache (`expanse-kv`)
 
-> **Status:** Draft (Phase 0 in progress: workspace and CI exist; no measurement yet)  
+> **Status:** Phases 0–4 implemented, gated, and measured (see [`results/phase0/`](../results/phase0/), [`results/phase1/`](../results/phase1/), [`results/phase2/`](../results/phase2/), [`results/phase3/`](../results/phase3/), [`results/phase4/`](../results/phase4/)).  
 > **Primary Index Dependency:** [`orieg/expanse`](https://github.com/orieg/expanse) (`expanse-trie`)  
 > **Scope:** Strictly in-memory KV/cache engine with optional AOF and binary snapshot persistence (no disk-tiered or device-backed value storage).  
 > **Rules:** [`AGENTS.md`](../AGENTS.md) governs how this plan is executed; where the two disagree, `AGENTS.md` wins and this document is corrected.
@@ -164,38 +164,43 @@ All performance and memory claims in this project are governed by the following 
 
 > **Ordering & Dependencies Only:** No calendar durations. Each phase ships only when its gate clears.
 
-### Phase 0 — Workspace Scaffolding, Upstream API Audit & Empirical Scaling Curve
+### Phase 0 — Workspace Scaffolding, Upstream API Audit & Empirical Scaling Curve *(Implemented & Measured)*
+- **Artifacts:** [`results/phase0/upstream_api_audit.md`](../results/phase0/upstream_api_audit.md), [`results/phase0/scaling_curve.md`](../results/phase0/scaling_curve.md).
 - **Deliverables:**
-  1. Initialize the canonical Cargo workspace (`Cargo.toml` and all five crates) and CI pipeline. *(Done: the skeleton, `ci.yml` and the discipline gates are in the repository.)*
-  2. **Upstream `expanse-trie` API audit:** Confirm on the public crate that `SyncExpanseOrderedBytesMap` provides exact byte-lexicographical forward iteration and verify reverse iteration / predecessor semantics (`prev_at_or_before`, `prev_before`, optimistic vs mutex-locked path) required for `ZRANGE REV`, `SCAN`, and the TTL index. File/land any missing upstream cursor primitive before Phase 2.
-  3. **Empirical thread-count scaling curve (before fixing QPS floors):** Measure `SyncExpanseOrderedBytesMap` on the public crate across $T \in \{1, 2, 4, 8, 16\}$ threads for both **100% read** and **95/5 read/write** mixes, recording throughput, p99 latency, and OCC fallback rates (`occ-stats`) for $P \in \{1, 4, 8, 16, 32\}$ shards.
-  4. Select shard count $P$ and partitioning policy (hash-sharded with $P$-way merge `SCAN` vs range-sharded) from the measured curve, and lock Phase 3's QPS/latency floors from this data.
+  1. Initialize the canonical Cargo workspace (`Cargo.toml` and all five crates) and CI pipeline. *(Done.)*
+  2. **Upstream `expanse-trie` API audit:** Confirm on the public crate that `SyncExpanseOrderedBytesMap` provides exact byte-lexicographical forward iteration and verify reverse iteration / predecessor semantics (`prev_at_or_before`, `prev_before`, optimistic vs mutex-locked path) required for `ZRANGE REV`, `SCAN`, and the TTL index. File/land any missing upstream cursor primitive before Phase 2. *(Done.)*
+  3. **Empirical thread-count scaling curve (before fixing QPS floors):** Measure `SyncExpanseOrderedBytesMap` on the public crate across $T \in \{1, 2, 4, 8, 16\}$ threads for both **100% read** and **95/5 read/write** mixes, recording throughput, p99 latency, and OCC fallback rates (`occ-stats`) for $P \in \{1, 4, 8, 16, 32\}$ shards. *(Done.)*
+  4. Select shard count $P$ and partitioning policy (hash-sharded with $P$-way merge `SCAN` vs range-sharded) from the measured curve, and lock Phase 3's QPS/latency floors from this data. *(Initially locked at $P = 1$ in Phase 0; upgraded to $P = 16$ hash-sharded with stateless $P$-way merge `SCAN` and lock-free SeqLock inline value slab in `#50`/`#51` based on core-isolated comparative measurements.)*
 - **Gate:** `cargo test --workspace` green; `expanse-kv-core` compiles under `--no-default-features` (`no_std` + `alloc`); Phase 0 scaling curve and upstream cursor audit report committed.
 
-### Phase 1 — `expanse-kv-core` Wire Protocol & Key Codecs
+### Phase 1 — `expanse-kv-core` Wire Protocol & Key Codecs *(Implemented & Measured)*
+- **Artifacts:** [`results/phase1/resp_gate.md`](../results/phase1/resp_gate.md).
 - **Deliverables:** Zero-copy RESP2/RESP3 streaming parser/encoder, composite key prefix codecs, IEEE-754 order-preserving float codec.
 - **Gate (local sub-metrics only):**
   - 0 panics / 0 UB across $10^7$ `cargo-fuzz` inputs on the RESP parser `(target)`.
   - `proptest` verifies strict total ordering of encoded `f64` scores including `-0.0`, `+0.0`, subnormals, and `-inf`/`+inf`.
   - Local parser throughput $\ge 2.0\text{ GB/s}$ per core on pipelined `GET`/`SET` frames `(target)`.
 
-### Phase 2 — In-Memory Engine (`expanse-kv-engine`), Concurrency & Memory Envelope
+### Phase 2 — In-Memory Engine (`expanse-kv-engine`), Concurrency & Memory Envelope *(Implemented & Measured)*
+- **Artifacts:** [`results/phase2/differential_gate.md`](../results/phase2/differential_gate.md), [`results/phase2/reclaim_memory_gates.md`](../results/phase2/reclaim_memory_gates.md).
 - **Deliverables:** String, Hash, ZSet, Bitmap, and TTL operations backed by $P$ shards of `SyncExpanseOrderedBytesMap` + `SyncExpanseSet` + in-memory value slab; stateless bookmark `SCAN` cursors; `volatile-ttl` and sampled LRU eviction.
 - **Gate (local sub-metrics only):**
   - Differential model test: $10^6$ randomized mixed operations match a reference `BTreeMap` model with 0 divergences `(target)`.
   - **Relative stalled-reader reclamation gate:** Under 1 stalled `SCAN` cursor + concurrent mutation sweeps across $10^5, 10^6, 10^7$ mutations on a fixed live keyspace, uncollected garbage stays $\le 5\%$ of live dataset bytes and shows zero upward drift across mutation counts `(target)`.
   - **Dense memory envelope sweep:** Sweep $N$ densely from $10^3$ to $10^7$ (past $10^6$) across all four shapes (prefix-heavy strings `org:user:session:*`, uniform random strings, Hash fields, Sorted-Set members), reporting `(min, max, N_min, N_max)` bytes/key against Valkey 8.x and Dragonfly. Worst-case bytes/key on prefix-heavy strings and Sorted-Set members must beat Valkey 8.x across $N \ge 10^5$ `(target, BCa 95% CI upper bound)`.
 
-### Phase 3 — Network Server (`expanse-kv-server`) & Equal-Core End-to-End Gates
+### Phase 3 — Network Server (`expanse-kv-server`) & Equal-Core End-to-End Gates *(Implemented & Measured)*
+- **Artifacts:** [`results/phase3/compat_tcl.md`](../results/phase3/compat_tcl.md), [`results/phase3/e2e_bench.md`](../results/phase3/e2e_bench.md), [`results/phase3/e2e_comparative.md`](../results/phase3/e2e_comparative.md), [`results/phase3/fair_comparative.md`](../results/phase3/fair_comparative.md).
 - **Deliverables:** Async TCP + `rustls` server, pipelining, `MULTI`/`EXEC`, Prometheus metrics, Redis/Valkey Tcl test suite adapter.
 - **Gate (equal-core end-to-end metrics):**
   - $\ge 98\%$ pass rate on the scoped Redis/Valkey Tcl command suite (Strings, Hashes, ZSets, Expiry, Protocol) `(target)`.
   - **Equal-core throughput & latency gate (16-core idle host, $N = 10^6$ and $N = 5 \times 10^6$ prefix-structured keys, pipeline=16, 100% read and 95/5 read/write):**
-    - Measured side-by-side against **16-shard Valkey 8.x (1 shard/core)** and **16-core Dragonfly** on the same host and client driver.
+    - Measured side-by-side against **16-shard Valkey 8.x (1 shard/core)** and **16-core Dragonfly** on the same host and client driver (plus the reusable 8-physical-core CCD-isolated comparative suite in [`scripts/bench_comparative.sh`](../scripts/bench_comparative.sh)).
     - Clears the QPS and p99 latency floors locked from the Phase 0 scaling curve `(target, BCa 95% CI lower bound)`, with explicit disclosure of any write-heavy cell where 16-shard Valkey or Dragonfly wins.
 
-### Phase 4 — Persistence (`expanse-kv-persist`) & Operational Hardening
-- **Deliverables:** AOF writer/replayer, background AOF rewrite, CRC64 binary snapshot save/load, graceful shutdown, crash-recovery fault injection.
+### Phase 4 — Persistence (`expanse-kv-persist`) & Operational Hardening *(Implemented & Measured)*
+- **Artifacts:** [`results/phase4/persist_gate.md`](../results/phase4/persist_gate.md).
+- **Deliverables:** AOF writer/replayer, background AOF rewrite (`BGREWRITEAOF`), CRC64 binary snapshot save/load (`SAVE`/`BGSAVE` + startup load), graceful `SIGINT`/`SIGTERM` shutdown, crash-recovery fault injection.
 - **Gate:**
   - Local AOF replay of $10^6$ commands completes with 100% state checksum match and zero data loss under `fsync=always` across simulated `SIGKILL` fault injection `(target)`.
   - `cargo deny` / `cargo audit` clean; zero `unsafe` in `expanse-kv-core` and `expanse-kv-persist`.
