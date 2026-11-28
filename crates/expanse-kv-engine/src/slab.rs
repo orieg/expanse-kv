@@ -419,17 +419,22 @@ impl InlineTier {
         for alloc in &self.allocs {
             let mut guard = alloc.inner.lock().expect("inline alloc lock poisoned");
             guard.free_list.clear();
-            // Reset all allocated pages owned by this shard by invalidating slots
-            // and pushing nothing (we rewind bump cursor to page start after clearing).
             let mut p = guard.next_page;
             while p >= INLINE_ALLOC_SHARDS {
                 p -= INLINE_ALLOC_SHARDS;
                 if let Some(page) = self.pages[p].get() {
-                    for slot in page.iter() {
+                    let base_idx = p << PAGE_SHIFT;
+                    for (off, slot) in page.iter().enumerate() {
+                        let idx = base_idx | off;
+                        let _stripe = self.write_stripes[idx & (WRITE_STRIPES - 1)]
+                            .lock
+                            .lock()
+                            .expect("inline write stripe poisoned");
                         let meta = slot.meta.load(Ordering::Relaxed);
                         let g = Self::next_gen((meta >> 32) as u32);
                         let seq = slot.seq.load(Ordering::Relaxed);
                         slot.seq.store(seq.wrapping_add(1), Ordering::Release);
+                        fence(Ordering::Release);
                         slot.meta
                             .store((u64::from(g) << 32) | INLINE_LEN_EMPTY, Ordering::Relaxed);
                         slot.seq.store(seq.wrapping_add(2), Ordering::Release);
@@ -759,13 +764,20 @@ impl ValueSlab {
         Some(old)
     }
 
-    /// Removes all entries from all shards and resets live bytes to zero.
+    /// Removes all entries from all shards while preserving slot generations
+    /// so pre-clear handles can never alias post-clear entries.
     pub fn clear(&self) {
         self.inline.clear();
         for shard in &self.shards {
             let mut guard = shard.inner.write().expect("value slab lock poisoned");
-            guard.slots.clear();
             guard.free_list.clear();
+            let len = guard.slots.len();
+            for idx in 0..len {
+                let slot = &mut guard.slots[idx];
+                slot.generation = Self::next_overflow_generation(slot.generation);
+                slot.entry = None;
+                guard.free_list.push(idx as u32);
+            }
         }
         self.live_bytes.store(0, Ordering::Relaxed);
     }

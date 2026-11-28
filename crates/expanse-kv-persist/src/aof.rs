@@ -98,6 +98,7 @@ pub struct AofWriter {
     scratch: Vec<u8>,
     commands_appended: u64,
     bytes_appended: u64,
+    dirty: bool,
 }
 
 impl AofWriter {
@@ -119,6 +120,7 @@ impl AofWriter {
             scratch: Vec::with_capacity(256),
             commands_appended: 0,
             bytes_appended: 0,
+            dirty: false,
         })
     }
 
@@ -135,18 +137,21 @@ impl AofWriter {
         self.writer.write_all(&self.scratch)?;
         self.commands_appended += 1;
         self.bytes_appended += self.scratch.len() as u64;
+        self.dirty = true;
 
         match self.policy {
             FsyncPolicy::Always => {
                 self.writer.flush()?;
                 self.writer.get_ref().sync_data()?;
                 self.last_sync = Instant::now();
+                self.dirty = false;
             }
             FsyncPolicy::EverySec => {
                 if self.last_sync.elapsed() >= Duration::from_secs(1) {
                     self.writer.flush()?;
                     self.writer.get_ref().sync_data()?;
                     self.last_sync = Instant::now();
+                    self.dirty = false;
                 }
             }
             FsyncPolicy::No => {}
@@ -171,21 +176,39 @@ impl AofWriter {
             self.writer.write_all(&self.scratch)?;
             self.commands_appended += 1;
             self.bytes_appended += self.scratch.len() as u64;
+            self.dirty = true;
         }
         match self.policy {
             FsyncPolicy::Always => {
                 self.writer.flush()?;
                 self.writer.get_ref().sync_data()?;
                 self.last_sync = Instant::now();
+                self.dirty = false;
             }
             FsyncPolicy::EverySec => {
                 if self.last_sync.elapsed() >= Duration::from_secs(1) {
                     self.writer.flush()?;
                     self.writer.get_ref().sync_data()?;
                     self.last_sync = Instant::now();
+                    self.dirty = false;
                 }
             }
             FsyncPolicy::No => {}
+        }
+        Ok(())
+    }
+
+    /// Flushes and fsyncs buffered bytes if any un-synced writes are pending
+    /// (called periodically by the server for [`FsyncPolicy::EverySec`]).
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] if flushing or syncing fails.
+    pub fn sync_if_dirty(&mut self) -> Result<(), AofError> {
+        if self.dirty {
+            self.writer.flush()?;
+            self.writer.get_ref().sync_data()?;
+            self.last_sync = Instant::now();
+            self.dirty = false;
         }
         Ok(())
     }
@@ -198,6 +221,7 @@ impl AofWriter {
         self.writer.flush()?;
         self.writer.get_ref().sync_all()?;
         self.last_sync = Instant::now();
+        self.dirty = false;
         Ok(())
     }
 

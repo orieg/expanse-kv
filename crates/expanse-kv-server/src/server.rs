@@ -142,6 +142,17 @@ impl RunningServer {
             }
         });
 
+        // Spawn 1-second background AOF fsync task for FsyncPolicy::EverySec so
+        // an idle server flushes buffered writes within 1 second before SIGKILL.
+        let aof_sync_state = Arc::clone(&self.state);
+        let aof_sync_handle = tokio::spawn(async move {
+            let mut ticker = tokio::time::interval(Duration::from_secs(1));
+            loop {
+                ticker.tick().await;
+                aof_sync_state.sync_aof_if_dirty();
+            }
+        });
+
         // Spawn optional HTTP /metrics listener.
         let metrics_handle = self.metrics_listener.map(|ml| {
             let m_state = Arc::clone(&self.state);
@@ -259,6 +270,7 @@ impl RunningServer {
         accept_handle.abort();
         drop(accept_handle.await);
         expire_handle.abort();
+        aof_sync_handle.abort();
         if let Some(mh) = metrics_handle {
             mh.abort();
         }
@@ -331,7 +343,8 @@ fn process_accum_batch(
                 break;
             }
             let slice = &accum[offset..];
-            if conn.authenticated && !conn.in_multi {
+            if conn.authenticated && !conn.in_multi && state.tx_active.load(Ordering::Acquire) == 0
+            {
                 if let Some((key, consumed)) = try_parse_fast_get(slice) {
                     match state.engine.get_resp_with_reader(
                         reader,

@@ -552,6 +552,37 @@ impl Engine {
         expired_count
     }
 
+    /// Evicts across all shards (starting from `start_shard`) when `max_memory`
+    /// is exceeded. Caller MUST NOT hold any shard `mutation_lock`.
+    fn enforce_memory_limit_cross_shard(&self, start_shard: usize) -> Result<(), EngineError> {
+        let limit = self.config.max_memory;
+        if limit == 0 || self.mem_used() <= limit {
+            return Ok(());
+        }
+        if self.config.eviction_policy == EvictionPolicy::NoEviction {
+            return Err(EngineError::Oom);
+        }
+        let n = self.shards.len();
+        for offset in 0..n {
+            if self.mem_used() <= limit {
+                return Ok(());
+            }
+            let sid = (start_shard + offset) & self.shard_mask;
+            let _guard = self.shards[sid]
+                .mutation_lock
+                .lock()
+                .expect("mutation lock poisoned");
+            if self.enforce_memory_limit_locked(sid).is_ok() {
+                return Ok(());
+            }
+        }
+        if self.mem_used() <= limit {
+            Ok(())
+        } else {
+            Err(EngineError::Oom)
+        }
+    }
+
     /// Enforces `config.max_memory` according to `config.eviction_policy`.
     /// Caller MUST hold `shard.mutation_lock` for `shard_idx`.
     fn enforce_memory_limit_locked(&self, shard_idx: usize) -> Result<(), EngineError> {
@@ -650,42 +681,52 @@ impl Engine {
         out: &mut Vec<u8>,
         encode_overflow: impl FnOnce(&[u8], &mut Vec<u8>),
     ) -> Result<bool, EngineError> {
-        let Some(handle) = reader.get_string_handle(key) else {
-            return Ok(false);
-        };
+        let mut encode_opt = Some(encode_overflow);
+        for _ in 0..8 {
+            let Some(handle) = reader.get_string_handle(key) else {
+                return Ok(false);
+            };
 
-        if ValueSlab::is_inline(handle) {
-            return Ok(self.slab.read_inline_string_resp(handle, out).is_some());
-        }
+            if ValueSlab::is_inline(handle) {
+                if self.slab.read_inline_string_resp(handle, out).is_some() {
+                    return Ok(true);
+                }
+                // Handle was replaced or removed between trie lookup and slab read; retry.
+                continue;
+            }
 
-        let mut expired = false;
-        let res = self.slab.with_entry(handle, |entry| {
-            if self.is_expired(entry) {
-                expired = true;
+            let mut expired = false;
+            let res = self.slab.with_entry(handle, |entry| {
+                if self.is_expired(entry) {
+                    expired = true;
+                    return Ok(false);
+                }
+                match &entry.payload {
+                    SlotPayload::Bytes(v) => {
+                        if let Some(enc) = encode_opt.take() {
+                            enc(v, out);
+                        }
+                        Ok(true)
+                    }
+                    _ => Err(EngineError::WrongType),
+                }
+            });
+
+            if expired {
+                let _guard = self
+                    .shard_for(key)
+                    .mutation_lock
+                    .lock()
+                    .expect("mutation lock poisoned");
+                self.expire_if_needed_locked(key);
                 return Ok(false);
             }
-            match &entry.payload {
-                SlotPayload::Bytes(v) => {
-                    encode_overflow(v, out);
-                    Ok(true)
-                }
-                _ => Err(EngineError::WrongType),
+            if let Some(r) = res {
+                return r;
             }
-        });
-
-        if expired {
-            let _guard = self
-                .shard_for(key)
-                .mutation_lock
-                .lock()
-                .expect("mutation lock poisoned");
-            self.expire_if_needed_locked(key);
-            return Ok(false);
+            // Stale overflow handle due to concurrent swap; retry.
         }
-        match res {
-            Some(r) => r,
-            None => Ok(false),
-        }
+        Ok(false)
     }
 
     /// Zero-allocation `GET key` using a caller-reused [`EngineReader`].
@@ -704,45 +745,50 @@ impl Engine {
         key: &[u8],
         f: impl FnOnce(&[u8]) -> R,
     ) -> Result<Option<R>, EngineError> {
-        let Some(handle) = reader.get_string_handle(key) else {
-            return Ok(None);
-        };
+        let mut f_opt = Some(f);
+        for _ in 0..8 {
+            let Some(handle) = reader.get_string_handle(key) else {
+                return Ok(None);
+            };
 
-        // Lock-free SeqLock inline fast path for <= 64 B non-expiring strings:
-        // zero RwLock, zero atomic RMWs, zero heap Vec<u8> indirection.
-        if ValueSlab::is_inline(handle) {
-            let mut buf = [0u8; INLINE_MAX_LEN];
-            return Ok(self
-                .slab
-                .read_inline_string(handle, &mut buf)
-                .map(|len| f(&buf[..len])));
-        }
+            // Optimistic SeqLock inline fast path for <= 64 B non-expiring strings:
+            // zero RwLock, zero atomic RMWs, zero heap Vec<u8> indirection.
+            if ValueSlab::is_inline(handle) {
+                let mut buf = [0u8; INLINE_MAX_LEN];
+                if let Some(len) = self.slab.read_inline_string(handle, &mut buf) {
+                    return Ok(f_opt.take().map(|cb| cb(&buf[..len])));
+                }
+                // Handle was replaced or removed between trie lookup and slab read; retry.
+                continue;
+            }
 
-        let mut expired = false;
-        let out = self.slab.with_entry(handle, |entry| {
-            if self.is_expired(entry) {
-                expired = true;
+            let mut expired = false;
+            let out = self.slab.with_entry(handle, |entry| {
+                if self.is_expired(entry) {
+                    expired = true;
+                    return Ok(None);
+                }
+                match &entry.payload {
+                    SlotPayload::Bytes(v) => Ok(f_opt.take().map(|cb| cb(v))),
+                    _ => Err(EngineError::WrongType),
+                }
+            });
+
+            if expired {
+                let _guard = self
+                    .shard_for(key)
+                    .mutation_lock
+                    .lock()
+                    .expect("mutation lock poisoned");
+                self.expire_if_needed_locked(key);
                 return Ok(None);
             }
-            match &entry.payload {
-                SlotPayload::Bytes(v) => Ok(Some(f(v))),
-                _ => Err(EngineError::WrongType),
+            if let Some(res) = out {
+                return res;
             }
-        });
-
-        if expired {
-            let _guard = self
-                .shard_for(key)
-                .mutation_lock
-                .lock()
-                .expect("mutation lock poisoned");
-            self.expire_if_needed_locked(key);
-            return Ok(None);
+            // Stale overflow handle due to concurrent swap; retry.
         }
-        match out {
-            Some(res) => res,
-            None => Ok(None),
-        }
+        Ok(None)
     }
 
     /// `SET key value [NX|XX] [KEEPTTL] [GET] [EX|PX|EXAT|PXAT]`.
@@ -781,38 +827,44 @@ impl Engine {
             return Err(EngineError::ConflictingOptions);
         }
 
+        let sid = self.shard_idx(key);
+        let shard = &self.shards[sid];
+
         // Fast path: plain overwrite of an existing non-expiring String key when
-        // no max_memory eviction or TTL options are active.
+        // no max_memory eviction or TTL options are active. Acquires the per-shard
+        // mutation_lock so concurrent INCR/DEL cannot race and lose updates.
         if !opts.nx
             && !opts.xx
             && !opts.get_prev
             && opts.expiry_ms.is_none()
             && self.config.max_memory == 0
-            && let Some(handle) = reader.get_string_handle(key)
         {
-            if value.len() <= INLINE_MAX_LEN
-                && ValueSlab::is_inline(handle)
-                && self.slab.update_inline_string(handle, value)
-            {
-                return Ok((true, None));
-            }
-            if !ValueSlab::is_inline(handle) {
-                let updated_in_place = self
-                    .slab
-                    .update_entry(handle, |entry| {
-                        if entry.expiry_ms.is_none()
-                            && let SlotPayload::Bytes(buf) = &mut entry.payload
-                        {
-                            buf.clear();
-                            buf.extend_from_slice(value);
-                            true
-                        } else {
-                            false
-                        }
-                    })
-                    .unwrap_or(false);
-                if updated_in_place {
+            let _guard = shard.mutation_lock.lock().expect("mutation lock poisoned");
+            if let Some(handle) = reader.get_string_handle(key) {
+                if value.len() <= INLINE_MAX_LEN
+                    && ValueSlab::is_inline(handle)
+                    && self.slab.update_inline_string(handle, value)
+                {
                     return Ok((true, None));
+                }
+                if !ValueSlab::is_inline(handle) {
+                    let updated_in_place = self
+                        .slab
+                        .update_entry(handle, |entry| {
+                            if entry.expiry_ms.is_none()
+                                && let SlotPayload::Bytes(buf) = &mut entry.payload
+                            {
+                                buf.clear();
+                                buf.extend_from_slice(value);
+                                true
+                            } else {
+                                false
+                            }
+                        })
+                        .unwrap_or(false);
+                    if updated_in_place {
+                        return Ok((true, None));
+                    }
                 }
             }
         }
@@ -828,23 +880,46 @@ impl Engine {
             &heap_kbuf
         };
 
-        let sid = self.shard_idx(key);
-        let shard = &self.shards[sid];
+        // Enforce memory budget across shards before taking this shard's lock
+        // so allkeys-lru / volatile-ttl can evict from any non-empty shard.
+        if self.config.max_memory > 0 && self.mem_used() > self.config.max_memory {
+            self.enforce_memory_limit_cross_shard(sid)?;
+        }
+
         let _guard = shard.mutation_lock.lock().expect("mutation lock poisoned");
         self.expire_if_needed_locked(key);
 
         let existing_handle = reader.get_string_handle(key);
 
-        let prev_val = if opts.get_prev {
-            match existing_handle.and_then(|h| self.slab.get(h)) {
-                Some(entry) => match entry.payload {
-                    SlotPayload::Bytes(v) => Some(v),
-                    _ => return Err(EngineError::WrongType),
-                },
-                None => None,
+        let (prev_val, existing_is_string, existing_old_exp) = match existing_handle {
+            Some(h) => {
+                if ValueSlab::is_inline(h) {
+                    let pv = if opts.get_prev {
+                        self.slab.get(h).and_then(|e| match e.payload {
+                            SlotPayload::Bytes(v) => Some(v),
+                            _ => None,
+                        })
+                    } else {
+                        None
+                    };
+                    (pv, true, None)
+                } else if let Some(entry) = self.slab.get(h) {
+                    let is_str = matches!(entry.payload, SlotPayload::Bytes(_));
+                    let old_exp = entry.expiry_ms;
+                    let pv = if opts.get_prev {
+                        match entry.payload {
+                            SlotPayload::Bytes(v) => Some(v),
+                            _ => return Err(EngineError::WrongType),
+                        }
+                    } else {
+                        None
+                    };
+                    (pv, is_str, old_exp)
+                } else {
+                    (None, false, None)
+                }
             }
-        } else {
-            None
+            None => (None, false, None),
         };
 
         if opts.nx && existing_handle.is_some() {
@@ -855,19 +930,12 @@ impl Engine {
         }
 
         let effective_expiry = if opts.keep_ttl {
-            existing_handle
-                .and_then(|h| self.slab.with_entry(h, |e| e.expiry_ms))
-                .flatten()
+            existing_old_exp
         } else {
             opts.expiry_ms
         };
 
         self.enforce_memory_limit_locked(sid)?;
-
-        // If replacing an existing key of another type (Hash/ZSet/Bitmap), clean up its sub-entries.
-        if existing_handle.is_some() {
-            self.delete_key_locked(key);
-        }
 
         let handle = if effective_expiry.is_none() && value.len() <= INLINE_MAX_LEN {
             self.slab.insert_inline_string(sid, self.lru24_now(), value)
@@ -879,13 +947,37 @@ impl Engine {
             };
             self.slab.insert(entry)
         };
-        shard.data.insert(kbuf, handle);
-        self.key_count.fetch_add(1, Ordering::Relaxed);
 
-        if let Some(exp) = effective_expiry {
-            let mut tbuf = Vec::new();
-            encode_ttl_key(exp, key, &mut tbuf);
-            shard.ttl.insert(&tbuf, 1);
+        if let Some(old_h) = existing_handle
+            && existing_is_string
+        {
+            // Atomic handle swap: publish new handle in the trie BEFORE removing
+            // the old slab slot so concurrent GETs never observe a transient nil.
+            shard.data.insert(kbuf, handle);
+            if let Some(exp) = effective_expiry {
+                let mut tbuf = Vec::new();
+                encode_ttl_key(exp, key, &mut tbuf);
+                shard.ttl.insert(&tbuf, 1);
+            }
+            if let Some(old_exp) = existing_old_exp
+                && Some(old_exp) != effective_expiry
+            {
+                let mut old_tbuf = Vec::new();
+                encode_ttl_key(old_exp, key, &mut old_tbuf);
+                shard.ttl.remove(&old_tbuf);
+            }
+            let _old = self.slab.remove(old_h);
+        } else {
+            if existing_handle.is_some() {
+                self.delete_key_locked(key);
+            }
+            shard.data.insert(kbuf, handle);
+            self.key_count.fetch_add(1, Ordering::Relaxed);
+            if let Some(exp) = effective_expiry {
+                let mut tbuf = Vec::new();
+                encode_ttl_key(exp, key, &mut tbuf);
+                shard.ttl.insert(&tbuf, 1);
+            }
         }
         Ok((true, prev_val))
     }
@@ -1028,12 +1120,15 @@ impl Engine {
             return true;
         }
         let old_exp = if ValueSlab::is_inline(handle) {
-            let Some(mut entry) = self.slab.remove(handle) else {
+            // Atomic handle swap: promote into overflow slot and publish in the
+            // trie BEFORE removing the inline slot so concurrent GETs never see nil.
+            let Some(mut entry) = self.slab.get(handle) else {
                 return false;
             };
             entry.expiry_ms = Some(expiry_ms);
             let new_handle = self.slab.insert(entry);
             self.shard_for(key).data.insert(&kbuf, new_handle);
+            let _old = self.slab.remove(handle);
             None
         } else {
             self.slab
@@ -2270,6 +2365,85 @@ mod tests {
         assert_eq!(
             oom_eng.set(b"second", b"val", SetOptions::default()),
             Err(EngineError::Oom)
+        );
+    }
+
+    #[test]
+    fn peer_review_batch2_concurrent_get_set_pexpireat_and_slab_clear_gens() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering as AOrd};
+        use std::thread;
+
+        // 1. P1 #7: ValueSlab::clear must preserve overflow generations so pre-clear
+        // handles never alias post-clear entries.
+        let slab = ValueSlab::new();
+        let big = vec![b'A'; 128];
+        let old_h = slab.insert(SlotEntry {
+            lru24: 0,
+            expiry_ms: None,
+            payload: SlotPayload::Bytes(big),
+        });
+        slab.clear();
+        let new_h = slab.insert(SlotEntry {
+            lru24: 0,
+            expiry_ms: None,
+            payload: SlotPayload::Bytes(vec![b'B'; 128]),
+        });
+        assert_ne!(
+            old_h, new_h,
+            "pre-clear handle must not alias post-clear handle"
+        );
+        assert!(
+            slab.get(old_h).is_none(),
+            "pre-clear handle must resolve to None"
+        );
+        assert!(slab.get(new_h).is_some());
+
+        // 2. P1 #5: Concurrent GET while SET EX and PEXPIREAT alternate on an
+        // always-present key must NEVER return transient None.
+        let eng = Arc::new(Engine::default());
+        let far_future = eng.now_ms() + 600_000;
+        let _ = eng.set(b"hot", b"init", SetOptions::default()).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let w_eng = Arc::clone(&eng);
+        let w_stop = Arc::clone(&stop);
+        let writer = thread::spawn(move || {
+            for i in 0..4_000u64 {
+                if i % 3 == 0 {
+                    let _ = w_eng
+                        .set(
+                            b"hot",
+                            b"with-ttl",
+                            SetOptions {
+                                expiry_ms: Some(far_future),
+                                ..SetOptions::default()
+                            },
+                        )
+                        .unwrap();
+                } else if i % 3 == 1 {
+                    let _ = w_eng.set(b"hot", b"plain", SetOptions::default()).unwrap();
+                } else {
+                    let _ = w_eng.pexpire_at(b"hot", far_future + i);
+                }
+            }
+            w_stop.store(true, AOrd::Release);
+        });
+
+        let mut nil_reads = 0usize;
+        let mut reader = eng.reader();
+        while !stop.load(AOrd::Acquire) {
+            let res = eng
+                .get_with_reader(&mut reader, b"hot", |v| v.len())
+                .unwrap();
+            if res.is_none() {
+                nil_reads += 1;
+            }
+        }
+        writer.join().unwrap();
+        assert_eq!(
+            nil_reads, 0,
+            "concurrent GET must never observe transient nil on an always-present key"
         );
     }
 }
