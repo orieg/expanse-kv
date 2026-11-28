@@ -517,3 +517,152 @@ fn tls13_handshake_and_resp_roundtrip() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn tcp_snapshot_save_restart_bgrewriteaof_and_zrange_bylex() {
+    let tmp_dir = std::env::temp_dir().join(format!("expanse-kv-snap-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let snap_path = tmp_dir.join("dump.ekvs");
+    let aof_path = tmp_dir.join("appendonly.aof");
+
+    let rt = build_rt();
+    rt.block_on(async {
+        // 1. Populate all 4 types, test ZRANGE BYLEX, SAVE snapshot, and BGREWRITEAOF.
+        {
+            let cfg = ServerConfig {
+                port: 0,
+                snapshot_path: Some(snap_path.clone()),
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(
+                send_and_recv(&mut client, &[b"SET", b"s:1", b"hello"]).await,
+                b"+OK\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"HSET", b"h:1", b"f1", b"v1", b"f2", b"v2"]).await,
+                b":2\r\n"
+            );
+            assert_eq!(
+                send_and_recv(
+                    &mut client,
+                    &[
+                        b"ZADD", b"z:lex", b"0", b"alpha", b"0", b"beta", b"0", b"gamma", b"0",
+                        b"delta"
+                    ]
+                )
+                .await,
+                b":4\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"SETBIT", b"bm:1", b"1000000", b"1"]).await,
+                b":0\r\n"
+            );
+
+            // ZRANGE BYLEX (inclusive/exclusive bounds + REV)
+            let lex_raw = send_and_recv(
+                &mut client,
+                &[b"ZRANGE", b"z:lex", b"[beta", b"(gamma", b"BYLEX"],
+            )
+            .await;
+            let ParseStatus::Complete { frame, .. } = parse_frame(&lex_raw).unwrap() else {
+                panic!("incomplete ZRANGE BYLEX");
+            };
+            assert_eq!(
+                frame,
+                RespFrame::Array(vec![
+                    RespFrame::BulkString(b"beta"),
+                    RespFrame::BulkString(b"delta"),
+                ])
+            );
+
+            // SAVE snapshot & BGREWRITEAOF
+            assert_eq!(send_and_recv(&mut client, &[b"SAVE"]).await, b"+OK\r\n");
+            assert!(snap_path.exists());
+            let rw = send_and_recv(&mut client, &[b"BGREWRITEAOF"]).await;
+            assert!(rw.starts_with(b"+Background append only file rewriting started"));
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        // 2. Restart from snapshot ONLY (no AOF) and verify all 4 types recovered.
+        {
+            let cfg = ServerConfig {
+                port: 0,
+                snapshot_path: Some(snap_path.clone()),
+                aof_path: None,
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(
+                send_and_recv(&mut client, &[b"GET", b"s:1"]).await,
+                b"$5\r\nhello\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"HGET", b"h:1", b"f2"]).await,
+                b"$2\r\nv2\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"ZCARD", b"z:lex"]).await,
+                b":4\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"GETBIT", b"bm:1", b"1000000"]).await,
+                b":1\r\n"
+            );
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        // 3. Restart from rewritten AOF ONLY (no snapshot) and verify all 4 types recovered.
+        {
+            let cfg = ServerConfig {
+                port: 0,
+                snapshot_path: None,
+                aof_path: Some(aof_path.clone()),
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(
+                send_and_recv(&mut client, &[b"GET", b"s:1"]).await,
+                b"$5\r\nhello\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"HGET", b"h:1", b"f1"]).await,
+                b"$2\r\nv1\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"ZCARD", b"z:lex"]).await,
+                b":4\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"BITCOUNT", b"bm:1"]).await,
+                b":1\r\n"
+            );
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        }
+    });
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}

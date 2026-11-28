@@ -54,11 +54,26 @@ fn main() -> ExitCode {
                 }
 
                 let (tx, rx) = watch::channel(false);
+                let tx_ctrl_c = tx.clone();
                 tokio::spawn(async move {
                     if tokio::signal::ctrl_c().await.is_ok() {
-                        let _sent = tx.send(true);
+                        let _sent = tx_ctrl_c.send(true);
                     }
                 });
+                #[cfg(unix)]
+                {
+                    let tx_term = tx;
+                    tokio::spawn(async move {
+                        if let Ok(mut sigterm) = tokio::signal::unix::signal(
+                            tokio::signal::unix::SignalKind::terminate(),
+                        ) && sigterm.recv().await.is_some()
+                        {
+                            let _sent = tx_term.send(true);
+                        }
+                    });
+                }
+                #[cfg(not(unix))]
+                drop(tx);
 
                 if let Err(e) = server.serve(rx).await {
                     eprintln!("error: {e}");
