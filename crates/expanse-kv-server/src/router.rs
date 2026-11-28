@@ -131,6 +131,9 @@ enum TxGuard<'a> {
     Write { _guard: TxWriteGuard<'a> },
 }
 
+#[cfg(test)]
+type AofPreAppendHook = std::sync::Arc<dyn Fn(&[&[u8]]) + Send + Sync>;
+
 /// Shared server state accessed concurrently by all client connections.
 pub struct ServerState {
     /// Core in-memory `expanse-trie` storage engine.
@@ -148,6 +151,10 @@ pub struct ServerState {
     /// Striped reader-writer gate providing linearizable isolation for
     /// `MULTI`/`EXEC`, `MSET`, and `BGREWRITEAOF` against concurrent commands.
     pub tx_gate: StripedTxGate,
+    /// Test-only deterministic hook invoked immediately before `append_aof`
+    /// to test apply-order vs AOF-append-order races.
+    #[cfg(test)]
+    aof_pre_append_hook: Option<AofPreAppendHook>,
 }
 
 impl ServerState {
@@ -166,6 +173,8 @@ impl ServerState {
             aof_fsync: config.fsync_policy,
             snapshot_path: None,
             tx_gate: StripedTxGate::new(),
+            #[cfg(test)]
+            aof_pre_append_hook: None,
         };
 
         let has_existing_aof = config.aof_path.as_ref().is_some_and(|p| p.exists());
@@ -269,6 +278,8 @@ impl ServerState {
             aof_fsync: config.fsync_policy,
             snapshot_path: config.snapshot_path.clone(),
             tx_gate: StripedTxGate::new(),
+            #[cfg(test)]
+            aof_pre_append_hook: None,
         })
     }
 
@@ -522,11 +533,30 @@ impl ServerState {
                 b"SET" => {
                     let _rg = self.tx_gate.read(conn.worker_stripe);
                     let reply_start = out.len();
+                    // Hold aof_mutex across both engine mutation and AOF append
+                    // (lock order: tx_gate -> aof_mutex -> shard mutation_lock)
+                    // so concurrent mutations always log in exact apply order.
+                    let mut aof_guard = match self.lock_aof_for_write(true) {
+                        Ok(g) => g,
+                        Err(e) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(e.as_bytes(), out);
+                            return;
+                        }
+                    };
                     let mutated = self.handle_set(args, conn.resp3, reader, out);
-                    if mutated && let Err(e) = self.append_aof(args) {
-                        out.truncate(reply_start);
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        encode_simple_error(e.as_bytes(), out);
+                    if mutated {
+                        #[cfg(test)]
+                        if let Some(ref hook) = self.aof_pre_append_hook {
+                            hook(args);
+                        }
+                        if let Some(ref mut guard) = aof_guard
+                            && let Err(e) = self.append_aof_locked(guard, args)
+                        {
+                            out.truncate(reply_start);
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(e.as_bytes(), out);
+                        }
                     }
                     return;
                 }
@@ -587,26 +617,48 @@ impl ServerState {
         self.dispatch_direct(args, conn, reader, out, true);
     }
 
-    fn append_aof(&self, args: &[&[u8]]) -> Result<(), String> {
-        if let Some(aof_mutex) = &self.aof {
-            let rewritten = rewrite_relative_ttl_for_aof(args, self.engine.now_ms());
-            let mut guard = aof_mutex
+    /// Acquires the AOF mutex prior to applying a mutating command when AOF
+    /// logging is enabled.
+    ///
+    /// Global lock hierarchy: `tx_gate -> aof_mutex -> shard mutation_lock`.
+    /// Read-only commands and `active_expire_cycle` never acquire `aof_mutex`.
+    /// Passive/active TTL expiry deletes and `maxmemory` eviction deletes are
+    /// not logged to the AOF (TTL expiry is persisted via absolute `PXAT` /
+    /// `PEXPIREAT` timestamps; eviction remains in-memory only).
+    fn lock_aof_for_write(
+        &self,
+        log_aof: bool,
+    ) -> Result<Option<MutexGuard<'_, AofWriter>>, String> {
+        if log_aof && let Some(aof_mutex) = &self.aof {
+            let guard = aof_mutex
                 .lock()
                 .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
-            if let Some(ref owned) = rewritten {
-                let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-                guard
-                    .append(&refs)
-                    .map_err(|e| format!("ERR AOF append failed: {e}"))?;
-            } else {
-                guard
-                    .append(args)
-                    .map_err(|e| format!("ERR AOF append failed: {e}"))?;
-            }
-            self.metrics
-                .aof_appends_total
-                .fetch_add(1, Ordering::Relaxed);
+            return Ok(Some(guard));
         }
+        Ok(None)
+    }
+
+    /// Appends an already-applied mutating command while holding `aof_mutex`.
+    ///
+    /// On I/O failure, the caller truncates the client reply and returns an
+    /// error; the already-applied in-memory mutation is not rolled back
+    /// (append-after-apply semantics; a subsequent rewrite or restart
+    /// reconciles state).
+    fn append_aof_locked(&self, guard: &mut AofWriter, args: &[&[u8]]) -> Result<(), String> {
+        let rewritten = rewrite_relative_ttl_for_aof(args, self.engine.now_ms());
+        if let Some(ref owned) = rewritten {
+            let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+            guard
+                .append(&refs)
+                .map_err(|e| format!("ERR AOF append failed: {e}"))?;
+        } else {
+            guard
+                .append(args)
+                .map_err(|e| format!("ERR AOF append failed: {e}"))?;
+        }
+        self.metrics
+            .aof_appends_total
+            .fetch_add(1, Ordering::Relaxed);
         Ok(())
     }
 
@@ -654,6 +706,22 @@ impl ServerState {
             TxGuard::Read {
                 _guard: self.tx_gate.read(conn.worker_stripe),
             }
+        };
+
+        // Hold aof_mutex across both engine mutation and trailing AOF append
+        // for every mutating command (lock order: tx_gate -> aof_mutex ->
+        // shard mutation_lock) so concurrent mutations log in exact apply order.
+        let mut aof_guard = if log_aof && is_mutating_command(cmd) {
+            match self.lock_aof_for_write(true) {
+                Ok(g) => g,
+                Err(e) => {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(e.as_bytes(), out);
+                    return;
+                }
+            }
+        } else {
+            None
         };
 
         match cmd {
@@ -1351,13 +1419,23 @@ impl ServerState {
             }
         }
 
-        if log_aof
-            && mutated
-            && let Err(e) = self.append_aof(args)
-        {
-            out.truncate(reply_start);
-            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-            encode_simple_error(e.as_bytes(), out);
+        if log_aof && mutated {
+            debug_assert!(
+                is_mutating_command(cmd),
+                "mutating command {:?} must be listed in is_mutating_command",
+                String::from_utf8_lossy(cmd)
+            );
+            #[cfg(test)]
+            if let Some(ref hook) = self.aof_pre_append_hook {
+                hook(args);
+            }
+            if let Some(ref mut guard) = aof_guard
+                && let Err(e) = self.append_aof_locked(guard, args)
+            {
+                out.truncate(reply_start);
+                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                encode_simple_error(e.as_bytes(), out);
+            }
         }
     }
 
@@ -1929,6 +2007,37 @@ fn format_score(score: f64) -> String {
     }
 }
 
+/// Returns `true` for every RESP command that may mutate engine state and
+/// therefore requires holding `aof_mutex` across both apply and append when
+/// AOF logging is enabled.
+#[inline]
+fn is_mutating_command(cmd: &[u8]) -> bool {
+    matches!(
+        cmd,
+        b"SET"
+            | b"MSET"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"DECRBY"
+            | b"DEL"
+            | b"UNLINK"
+            | b"EXPIRE"
+            | b"PEXPIRE"
+            | b"EXPIREAT"
+            | b"PEXPIREAT"
+            | b"PERSIST"
+            | b"HSET"
+            | b"HDEL"
+            | b"ZADD"
+            | b"ZREM"
+            | b"ZREMRANGEBYSCORE"
+            | b"SETBIT"
+            | b"FLUSHDB"
+            | b"FLUSHALL"
+    )
+}
+
 #[inline]
 fn uppercase_stack<'a>(bytes: &[u8], buf: &'a mut [u8; 24]) -> &'a [u8] {
     if bytes.len() > buf.len() {
@@ -2157,5 +2266,141 @@ fn rewrite_relative_ttl_for_aof(args: &[&[u8]], now_ms: u64) -> Option<Vec<Vec<u
             if changed { Some(out) } else { None }
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    fn run_race_case(
+        case_name: &str,
+        seed: Option<(&[u8], &[u8])>,
+        cmd_a: Vec<Vec<u8>>,
+        cmd_b: Vec<Vec<u8>>,
+    ) {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "expanse-kv-aof-order-{}-{}",
+            std::process::id(),
+            case_name
+        ));
+        if tmp_dir.exists() {
+            std::fs::remove_dir_all(&tmp_dir).unwrap();
+        }
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let aof_path = tmp_dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+
+        if let Some((k, v)) = seed {
+            let mut c = ConnState::new(true);
+            let mut r = state.engine.reader();
+            let mut out = Vec::new();
+            state.handle_command(&[b"SET", k, v], &mut c, &mut r, &mut out);
+        }
+
+        let a_applied = Arc::new(AtomicBool::new(false));
+        let b_finished = Arc::new(AtomicBool::new(false));
+        let a_applied_hook = Arc::clone(&a_applied);
+        let b_finished_hook = Arc::clone(&b_finished);
+        let first_cmd_tag = cmd_a.clone();
+        state.aof_pre_append_hook = Some(Arc::new(move |args: &[&[u8]]| {
+            let matches_a = args.len() == first_cmd_tag.len()
+                && args
+                    .iter()
+                    .zip(first_cmd_tag.iter())
+                    .all(|(a, b)| *a == b.as_slice());
+            if matches_a && !a_applied_hook.swap(true, Ordering::SeqCst) {
+                for _ in 0..100_000 {
+                    if b_finished_hook.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }));
+
+        let state = Arc::new(state);
+        let st_a = Arc::clone(&state);
+        let st_b = Arc::clone(&state);
+        let a_applied_b = Arc::clone(&a_applied);
+        let b_finished_b = Arc::clone(&b_finished);
+
+        let t_a = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            conn.worker_stripe = 0;
+            let mut reader = st_a.engine.reader();
+            let mut out = Vec::new();
+            let refs: Vec<&[u8]> = cmd_a.iter().map(Vec::as_slice).collect();
+            st_a.handle_command(&refs, &mut conn, &mut reader, &mut out);
+        });
+
+        let t_b = std::thread::spawn(move || {
+            while !a_applied_b.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let mut conn = ConnState::new(true);
+            conn.worker_stripe = 1;
+            let mut reader = st_b.engine.reader();
+            let mut out = Vec::new();
+            let refs: Vec<&[u8]> = cmd_b.iter().map(Vec::as_slice).collect();
+            st_b.handle_command(&refs, &mut conn, &mut reader, &mut out);
+            b_finished_b.store(true, Ordering::Release);
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        state.flush_aof().unwrap();
+
+        let live = state.engine.get(b"k").unwrap();
+        drop(state);
+
+        let replayed = ServerState::from_config(&cfg).unwrap();
+        let after = replayed.engine.get(b"k").unwrap();
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+
+        assert_eq!(
+            after, live,
+            "case `{case_name}`: AOF replay state ({after:?}) diverged from live state ({live:?})"
+        );
+    }
+
+    #[test]
+    fn aof_append_order_matches_apply_order_across_concurrent_mutations() {
+        // 1. Concurrent SET vs SET on same key
+        run_race_case(
+            "set_vs_set",
+            None,
+            vec![b"SET".to_vec(), b"k".to_vec(), b"vA".to_vec()],
+            vec![b"SET".to_vec(), b"k".to_vec(), b"vB".to_vec()],
+        );
+        // 2. Concurrent SET vs DEL on same key
+        run_race_case(
+            "set_vs_del",
+            None,
+            vec![b"SET".to_vec(), b"k".to_vec(), b"alive".to_vec()],
+            vec![b"DEL".to_vec(), b"k".to_vec()],
+        );
+        // 3. Concurrent INCR (read-modify-write) vs SET on same key
+        run_race_case(
+            "incr_vs_set",
+            Some((b"k", b"0")),
+            vec![b"INCR".to_vec(), b"k".to_vec()],
+            vec![b"SET".to_vec(), b"k".to_vec(), b"100".to_vec()],
+        );
+        // 4. Concurrent SET vs PEXPIREAT (immediate expiry) on same key
+        run_race_case(
+            "set_vs_pexpireat",
+            None,
+            vec![b"SET".to_vec(), b"k".to_vec(), b"v1".to_vec()],
+            vec![b"PEXPIREAT".to_vec(), b"k".to_vec(), b"1".to_vec()],
+        );
     }
 }
