@@ -957,3 +957,119 @@ fn peer_review_batch2_exec_isolation_and_absolute_aof_ttl() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn peer_review_tx_gate_no_deadlock_under_exec_mget_mset_and_ping() {
+    let rt = build_rt();
+    rt.block_on(async {
+        let cfg = ServerConfig {
+            port: 0,
+            ..ServerConfig::default()
+        };
+        let server = RunningServer::bind(&cfg).await.unwrap();
+        let addr = server.local_addr();
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move { server.serve(rx).await });
+
+        let mut init = TcpStream::connect(addr).await.unwrap();
+        assert_eq!(
+            send_and_recv(&mut init, &[b"SET", b"a", b"0"]).await,
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            send_and_recv(&mut init, &[b"SET", b"b", b"0"]).await,
+            b"+OK\r\n"
+        );
+
+        let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        // Task 1: continuous pipelined MGET a b (previously deadlocked on re-entrant read)
+        let s1 = std::sync::Arc::clone(&stop);
+        let mget_task = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let mut pipe = Vec::new();
+            for _ in 0..8 {
+                pipe.extend_from_slice(&encode_cmd(&[b"MGET", b"a", b"b"]));
+            }
+            let mut torn = 0usize;
+            while !s1.load(Ordering::Acquire) {
+                c.write_all(&pipe).await.unwrap();
+                let mut got = 0usize;
+                let mut buf = Vec::new();
+                let mut chunk = [0u8; 4096];
+                while got < 8 {
+                    let n = c.read(&mut chunk).await.unwrap();
+                    assert!(n > 0);
+                    buf.extend_from_slice(&chunk[..n]);
+                    let mut off = 0;
+                    while off < buf.len() && got < 8 {
+                        if let Ok(ParseStatus::Complete { frame, consumed }) =
+                            parse_frame(&buf[off..])
+                        {
+                            if let RespFrame::Array(items) = frame
+                                && items[0] != items[1]
+                            {
+                                torn += 1;
+                            }
+                            off += consumed;
+                            got += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                    buf.drain(..off);
+                }
+            }
+            torn
+        });
+
+        // Task 2: continuous MSET a v b v (previously self-deadlocked on write-under-read)
+        let s2 = std::sync::Arc::clone(&stop);
+        let mset_task = tokio::spawn(async move {
+            let mut c = TcpStream::connect(addr).await.unwrap();
+            let mut i = 10_000u32;
+            while !s2.load(Ordering::Acquire) {
+                let v = i.to_string();
+                let r =
+                    send_and_recv(&mut c, &[b"MSET", b"a", v.as_bytes(), b"b", v.as_bytes()]).await;
+                assert_eq!(r, b"+OK\r\n");
+                i += 1;
+            }
+        });
+
+        // Main task: 300 MULTI/SET a/SET b/EXEC transactions + fresh PING connections
+        let mut exec_client = TcpStream::connect(addr).await.unwrap();
+        for i in 1..=300u32 {
+            let v = i.to_string();
+            assert_eq!(
+                send_and_recv(&mut exec_client, &[b"MULTI"]).await,
+                b"+OK\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut exec_client, &[b"SET", b"a", v.as_bytes()]).await,
+                b"+QUEUED\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut exec_client, &[b"SET", b"b", v.as_bytes()]).await,
+                b"+QUEUED\r\n"
+            );
+            let er = send_and_recv(&mut exec_client, &[b"EXEC"]).await;
+            assert!(er.starts_with(b"*2\r\n"));
+            if i % 50 == 0 {
+                let mut ping_c = TcpStream::connect(addr).await.unwrap();
+                assert_eq!(send_and_recv(&mut ping_c, &[b"PING"]).await, b"+PONG\r\n");
+            }
+        }
+
+        stop.store(true, Ordering::Release);
+        let torn = mget_task.await.unwrap();
+        mset_task.await.unwrap();
+        assert_eq!(
+            torn, 0,
+            "pipelined MGET must never observe torn EXEC/MSET state"
+        );
+
+        tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    });
+}
