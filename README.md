@@ -21,29 +21,39 @@ and TLS 1.3), indexed by the
 - **Core-isolated 8-physical-core comparative results**
   *(measured: AMD Ryzen 9 9955HX 16-Core Processor, `N = 1,000,000`
   prefix-structured keys, `64 B` inline + `256 B` overflow values,
-  `replicates = 10`, commit `1ae2d5c`; full report in
+  `replicates = 20` across 4 interleaved arm-order blocks, clean `main` commit
+  `68ad966`; pre-registration in
+  [`results/phase3/fair_comparative_prereg.md`](results/phase3/fair_comparative_prereg.md),
+  full report in
   [`results/phase3/fair_comparative.md`](results/phase3/fair_comparative.md))*:
-  - **Memory density (`workload: populate_1m_set`):** `172.4 B/key` (`164.4 MiB`)
-    vs 8-shard `Valkey 8.1.12` `272.6 B/key` (`260.0 MiB`) and 8-core
-    `Dragonfly v2.1` (`io_uring`) `203.4 B/key` (`194.0 MiB`).
-  - **Prefix scan (`workload: prefix_scan`):** `9.490 ms` `[9.135, 9.940]` vs
-    8-shard `Valkey` `28.984 ms` `[28.757, 29.227]` and 8-core `Dragonfly`
-    `92.956 ms` `[92.746, 93.329]`.
-  - **95/5 Zipfian `s=0.99` routed (`workload: rw95_zipf_c32_p16`):**
-    `12.445 Mops/s` `[12.241, 12.626]` (`p99 45.37 us` `[45.22, 45.47]`) vs
-    8-shard `Valkey` `2.754 Mops/s` `[2.750, 2.760]` (`p99 323.71 us`) and
-    `Dragonfly` `5.577 Mops/s` `[5.501, 5.603]` (`p99 129.43 us`).
-  - **100% GET uniform (`workload: read100_c32_p64`):** `12.986 Mops/s`
-    `[12.713, 13.155]` (`p99 161.71 us` `[161.47, 161.90]`) vs `Valkey`
-    `13.570 Mops/s` `[13.518, 13.623]` (`p99 191.33 us`) and `Dragonfly`
-    `8.044 Mops/s` `[7.976, 8.123]` (`p99 377.05 us`).
-  - **95/5 overflow `256 B` (`workload: rw95_256b_c32_p16`):** `7.733 Mops/s`
-    `[7.671, 7.789]` (`p99 72.67 us` `[72.56, 72.82]`) vs `Valkey`
-    `8.396 Mops/s` `[8.356, 8.431]` (`p99 83.90 us`) and `Dragonfly`
-    `5.017 Mops/s` `[4.981, 5.066]` (`p99 146.43 us`).
+  - **Memory density (`workload: populate_1m_set`):** `172.3 B/key` (`164.4 MiB`)
+    vs 8-shard `Valkey 8.1.12` `272.3 B/key` (`259.7 MiB`) and 8-core
+    `Dragonfly v2.1` (`io_uring`) `203.5 B/key` (`194.1 MiB`); lowest RSS
+    across every cell of the `N = 50k..1M` and `16 B..256 B` memory sweep
+    (`G6 PASS`).
+  - **Prefix scan (`workload: prefix_scan`):** `9.587 ms` `[9.368, 9.838]` vs
+    8-shard `Valkey` `28.779 ms` `[28.612, 28.946]` (`3.00x` `[2.92, 3.07]`,
+    `G4 PASS`) and 8-core `Dragonfly` `93.847 ms` `[93.387, 94.561]` (`9.79x`
+    `[9.54, 9.99]`, `G5 PASS`).
+  - **95/5 Zipfian `s=0.99` equal-pipeline routed (`workload: rw95_zipf_c32_p16`):**
+    `12.215 Mops/s` `[12.067, 12.392]` (`p99 46.58 us` `[46.17, 46.98]`) vs
+    8-shard `Valkey` (32 sockets, `P=16`, hot shard `17.8%`) `8.467 Mops/s`
+    `[8.370, 8.591]` (`1.44x` `[1.42, 1.46]`; pre-registered `>= 1.50x` gate
+    `G2 FAIL`) and `Dragonfly` `5.522 Mops/s` `[5.483, 5.569]` (`2.21x`
+    `[2.18, 2.24]`, `G3 PASS`).
+  - **100% GET uniform (`workload: read100_c32_p64`):** `13.011 Mops/s`
+    `[12.862, 13.111]` (`p99 161.81 us` `[161.52, 162.08]`) vs `Valkey`
+    `13.435 Mops/s` `[13.390, 13.478]` (`0.97x` `[0.96, 0.98]`, `p99 192.60 us`)
+    and `Dragonfly` `8.082 Mops/s` `[8.028, 8.137]` (`1.61x` `[1.59, 1.63]`,
+    `G1 PASS`).
+  - **95/5 overflow `256 B` (`workload: rw95_256b_c32_p16`):** `7.648 Mops/s`
+    `[7.595, 7.699]` (`p99 73.63 us` `[73.36, 73.90]`) vs `Valkey`
+    `8.346 Mops/s` `[8.291, 8.425]` (`0.92x` `[0.91, 0.92]`, `p99 84.33 us`)
+    and `Dragonfly` `4.949 Mops/s` `[4.918, 4.985]` (`1.54x` `[1.53, 1.55]`).
   - **Incumbent winning regime (`workload: populate_1m_set`):** 8-shard
-    `Valkey` leads 100% new-key bulk `SET` populate (`9.90 Mops/s` vs
-    `expanse-kv` `5.03 Mops/s` and `Dragonfly` `5.43 Mops/s`).
+    `Valkey` leads 100% new-key bulk `SET` populate (`9.80 Mops/s` vs
+    `expanse-kv` `5.03 Mops/s` and `Dragonfly` `5.43 Mops/s`), uniform
+    `100% GET`, and `256 B` overflow throughput.
 - **Crash-safe persistence:** 1M-command AOF replay (100% CRC64 match), 73/73
   `SIGKILL` tail truncations with zero acknowledged-write loss under
   `fsync=always`, and 64/64 snapshot single-bit corruptions rejected
@@ -74,7 +84,7 @@ Optional persistence and TLS 1.3 flags:
 scripts/gate.sh
 
 # Run the reusable core-isolated equal-core comparative suite (Linux)
-scripts/bench_comparative.sh --cores 8 --n-keys 1000000 --replicates 5
+scripts/bench_comparative.sh --cores 8 --n-keys 1000000 --blocks 4 --reps-per-block 5
 ```
 
 ## Documentation
