@@ -62,7 +62,13 @@ impl ServerState {
             snapshot_path: None,
         };
 
-        if let Some(snap_path) = &config.snapshot_path
+        let has_existing_aof = config.aof_path.as_ref().is_some_and(|p| p.exists());
+
+        // Single-source startup recovery (Redis appendonly semantics): when an
+        // AOF file exists, it is the complete durability log and supersedes the
+        // snapshot so non-idempotent commands (e.g. INCR) are never double-applied.
+        if !has_existing_aof
+            && let Some(snap_path) = &config.snapshot_path
             && snap_path.exists()
         {
             let _stats = load_snapshot(snap_path, |rec| match rec {
@@ -383,9 +389,12 @@ impl ServerState {
                     return;
                 }
                 b"SET" => {
+                    let reply_start = out.len();
                     let mutated = self.handle_set(args, conn.resp3, reader, out);
-                    if mutated {
-                        self.append_aof(args);
+                    if mutated && let Err(e) = self.append_aof(args) {
+                        out.truncate(reply_start);
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        encode_simple_error(e.as_bytes(), out);
                     }
                     return;
                 }
@@ -444,15 +453,19 @@ impl ServerState {
         self.dispatch_direct(args, conn, reader, out, true);
     }
 
-    fn append_aof(&self, args: &[&[u8]]) {
-        if let Some(aof_mutex) = &self.aof
-            && let Ok(mut guard) = aof_mutex.lock()
-            && guard.append(args).is_ok()
-        {
+    fn append_aof(&self, args: &[&[u8]]) -> Result<(), String> {
+        if let Some(aof_mutex) = &self.aof {
+            let mut guard = aof_mutex
+                .lock()
+                .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+            guard
+                .append(args)
+                .map_err(|e| format!("ERR AOF append failed: {e}"))?;
             self.metrics
                 .aof_appends_total
                 .fetch_add(1, Ordering::Relaxed);
         }
+        Ok(())
     }
 
     fn dispatch_direct(
@@ -466,6 +479,7 @@ impl ServerState {
         if args.is_empty() {
             return;
         }
+        let reply_start = out.len();
         let mut cmd_buf = [0u8; 24];
         let cmd = uppercase_stack(args[0], &mut cmd_buf);
         let mut mutated = false;
@@ -1149,13 +1163,29 @@ impl ServerState {
 
             _ => {
                 self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                let msg = format!("ERR unknown command '{}'", String::from_utf8_lossy(args[0]));
+                let safe_cmd: String = args[0]
+                    .iter()
+                    .take(64)
+                    .map(|&b| {
+                        if b.is_ascii_graphic() && b != b'\'' {
+                            char::from(b)
+                        } else {
+                            '?'
+                        }
+                    })
+                    .collect();
+                let msg = format!("ERR unknown command '{safe_cmd}'");
                 encode_simple_error(msg.as_bytes(), out);
             }
         }
 
-        if log_aof && mutated {
-            self.append_aof(args);
+        if log_aof
+            && mutated
+            && let Err(e) = self.append_aof(args)
+        {
+            out.truncate(reply_start);
+            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            encode_simple_error(e.as_bytes(), out);
         }
     }
 
@@ -1349,7 +1379,7 @@ impl ServerState {
                 }
                 b"COUNT" if i + 1 < args.len() => {
                     match parse_u64(args[i + 1]) {
-                        Some(n) if n > 0 => count = n as usize,
+                        Some(n) if n > 0 => count = n.min(10_000) as usize,
                         _ => {
                             self.err_syntax(out);
                             return;
@@ -1409,7 +1439,7 @@ impl ServerState {
                 }
                 b"COUNT" if i + 1 < args.len() => {
                     match parse_u64(args[i + 1]) {
-                        Some(n) if n > 0 => count = n as usize,
+                        Some(n) if n > 0 => count = n.min(10_000) as usize,
                         _ => {
                             self.err_syntax(out);
                             return;
