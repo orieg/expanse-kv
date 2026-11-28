@@ -26,6 +26,8 @@
 | `1,000,000` | `64` | `172.2` | `272.1` | `203.6` |
 | `200,000` | `256` | `461.5` | `911.0` | `664.1` |
 
+> **Baseline vs. marginal scaling (`AGENTS.md` §8.10):** Fixed process baselines dominate total `B/key` at small `N` (`50k–1M`). In the extended `N = 50k..10M` (`64 B`) sweep on `8149223` ([`zipf_control_and_mem10m.md`](zipf_control_and_mem10m.md)), marginal RSS (`1M -> 10M`) is `159.7 B/key` (`expanse-kv`), `165.4 B/key` (`Valkey 8`), and `132.5 B/key` (`Dragonfly`). Dragonfly's lower marginal cost overtakes `expanse-kv` between `1M` and `5M`, reaching `139.6 B/key` at `10M` vs `expanse-kv` `161.0 B/key` and `Valkey 8` `176.0 B/key`.
+
 ## Point-Lookup & Mixed Workloads
 
 | Workload | Arm | QPS Mean (BCa 95% CI) | Batch p50 (`us`) | Batch p99 (`us`, BCa 95% CI) |
@@ -79,3 +81,5 @@
 | `G4_prefix_scan_vs_valkey_ge_2.00x` | `>= 2.00x` | `3.00x` `[2.92, 3.07]` | **`PASS`** |
 | `G5_prefix_scan_vs_dragonfly_ge_5.00x` | `>= 5.00x` | `9.79x` `[9.54, 9.99]` | **`PASS`** |
 | `G6_rss_1m_lowest` | lowest RSS at 1M | `172.3` vs `272.3` / `203.5 B/key` | **`PASS`** |
+
+> **Routed Zipfian control & latency caveat (`8149223`):** In the `68ad966` table above, `Valkey 8` Zipf batch `p50`/`p99` excluded bounded-channel wait time and is not comparable across arms; the `G2 FAIL` verdict stands unchanged. In the dedicated routed-client control ([`zipf_control_and_mem10m.md`](zipf_control_and_mem10m.md), `n = 20`, end-to-end latency including channel wait), driving `expanse-kv` through the identical 8-port routed client yields `11.059 Mops/s` `[10.991, 11.158]` vs `Valkey 8` `8.845 Mops/s` `[8.796, 8.874]` (`1.25x` `[1.24, 1.26]`, 4-block `t` `[1.21, 1.29]`, end-to-end `p99` `346.24 us` vs `419.85 us`; routed client overhead `expanse_routed / expanse_direct = 0.90x` `[0.88, 0.95]`).

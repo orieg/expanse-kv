@@ -1,0 +1,569 @@
+{
+  "gate": "zipf_control_and_mem10m",
+  "preregistration": "results/phase3/zipf_control_and_mem_prereg.md",
+  "commit_full": "8149223d302fffaf3c00248411d2331e27a0626c",
+  "commit": "8149223",
+  "tree_dirty": false,
+  "binaries": {
+    "expanse_kv_sha256": "069385055a479c0ad3738ce3010518ae6fdba97044884fd2b7ff8fbd967551ff",
+    "fair_comparative_bench_sha256": "d54df3b6edcfd51a83af579b66ed98ea62afd0faec2d074143f4259629f09168"
+  },
+  "images": {
+    "valkey": "valkey/valkey@sha256:5032c4dd7abe08d6fd9382054608183e2bf1f7e3895ef619b8784698454325f7",
+    "dragonfly": "docker.dragonflydb.io/dragonflydb/dragonfly@sha256:94891bb22ce2fb0f7a5a3ff1bb3b2fbbc5830e2523293e47723d87fa3e5b1184"
+  },
+  "hardware": "AMD Ryzen 9 9955HX 16-Core Processor (32 logical CPUs, 92 GiB RAM, Linux 6.8.0-139-generic)",
+  "loadavg_pre": 0.56,
+  "loadavg_post": 4.64,
+  "host_snapshots": [
+    {
+      "ts": 1795903739.4,
+      "label": "pre_campaign",
+      "loadavg_1m": 1.07,
+      "cpu0_freq_khz": 5037977,
+      "governor": "powersave",
+      "top_cpu_delta": "top:4.8% systemd:0.0% kthreadd:0.0%"
+    },
+    {
+      "ts": 1795903770.7,
+      "label": "block0_pre_expanse_direct",
+      "loadavg_1m": 1.9,
+      "cpu0_freq_khz": 5041754,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:5.0% top:5.0% systemd:0.0%"
+    },
+    {
+      "ts": 1795903773.14,
+      "label": "block0_post_expanse_direct",
+      "loadavg_1m": 2.95,
+      "cpu0_freq_khz": 5047484,
+      "governor": "powersave",
+      "top_cpu_delta": "kworker+:4.8% systemd:0.0% kthreadd:0.0%"
+    },
+    {
+      "ts": 1795903773.58,
+      "label": "block0_pre_expanse_routed",
+      "loadavg_1m": 2.95,
+      "cpu0_freq_khz": 600000,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:4.8% act_run+:4.8% systemd:0.0%"
+    },
+    {
+      "ts": 1795903776.24,
+      "label": "block0_post_expanse_routed",
+      "loadavg_1m": 2.95,
+      "cpu0_freq_khz": 5060494,
+      "governor": "powersave",
+      "top_cpu_delta": "systemd:0.0% kthreadd:0.0% pool_wo+:0.0%"
+    },
+    {
+      "ts": 1795903776.69,
+      "label": "block0_pre_valkey_routed",
+      "loadavg_1m": 2.95,
+      "cpu0_freq_khz": 1217109,
+      "governor": "powersave",
+      "top_cpu_delta": "systemd:0.0% kthreadd:0.0% pool_wo+:0.0%"
+    },
+    {
+      "ts": 1795903780.08,
+      "label": "block0_post_valkey_routed",
+      "loadavg_1m": 2.79,
+      "cpu0_freq_khz": 5035870,
+      "governor": "powersave",
+      "top_cpu_delta": "napi/ph+:4.8% systemd:0.0% kthreadd:0.0%"
+    },
+    {
+      "ts": 1795903780.52,
+      "label": "block1_pre_valkey_routed",
+      "loadavg_1m": 2.79,
+      "cpu0_freq_khz": 600000,
+      "governor": "powersave",
+      "top_cpu_delta": "systemd:0.0% kthreadd:0.0% pool_wo+:0.0%"
+    },
+    {
+      "ts": 1795903783.92,
+      "label": "block1_post_valkey_routed",
+      "loadavg_1m": 3.61,
+      "cpu0_freq_khz": 5003740,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:10.0% git:10.0% ksoftir+:5.0%"
+    },
+    {
+      "ts": 1795903784.36,
+      "label": "block1_pre_expanse_direct",
+      "loadavg_1m": 3.61,
+      "cpu0_freq_khz": 1241402,
+      "governor": "powersave",
+      "top_cpu_delta": "git:15.0% tailsca+:10.0% ksoftir+:5.0%"
+    },
+    {
+      "ts": 1795903786.76,
+      "label": "block1_post_expanse_direct",
+      "loadavg_1m": 3.61,
+      "cpu0_freq_khz": 1260632,
+      "governor": "powersave",
+      "top_cpu_delta": "git:19.0% tailsca+:14.3% systemd:0.0%"
+    },
+    {
+      "ts": 1795903787.19,
+      "label": "block1_pre_expanse_routed",
+      "loadavg_1m": 3.61,
+      "cpu0_freq_khz": 600000,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:9.5% git:9.5% mt76-tx+:4.8%"
+    },
+    {
+      "ts": 1795903789.83,
+      "label": "block1_post_expanse_routed",
+      "loadavg_1m": 3.32,
+      "cpu0_freq_khz": 5054044,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:19.0% git:19.0% napi/ph+:4.8%"
+    },
+    {
+      "ts": 1795903790.27,
+      "label": "block2_pre_expanse_routed",
+      "loadavg_1m": 3.32,
+      "cpu0_freq_khz": 1780157,
+      "governor": "powersave",
+      "top_cpu_delta": "git:25.0% tailsca+:15.0% git-rem+:10.0%"
+    },
+    {
+      "ts": 1795903792.91,
+      "label": "block2_post_expanse_routed",
+      "loadavg_1m": 4.73,
+      "cpu0_freq_khz": 600000,
+      "governor": "powersave",
+      "top_cpu_delta": "napi/ph+:4.8% kworker+:4.8% top:4.8%"
+    },
+    {
+      "ts": 1795903793.35,
+      "label": "block2_pre_valkey_routed",
+      "loadavg_1m": 4.73,
+      "cpu0_freq_khz": 1300699,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:19.0% git:19.0% migrati+:4.8%"
+    },
+    {
+      "ts": 1795903796.71,
+      "label": "block2_post_valkey_routed",
+      "loadavg_1m": 4.73,
+      "cpu0_freq_khz": 5004025,
+      "governor": "powersave",
+      "top_cpu_delta": "systemd:0.0% kthreadd:0.0% pool_wo+:0.0%"
+    },
+    {
+      "ts": 1795903797.15,
+      "label": "block2_pre_expanse_direct",
+      "loadavg_1m": 4.73,
+      "cpu0_freq_khz": 600000,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:9.5% git:9.5% rcu_pre+:4.8%"
+    },
+    {
+      "ts": 1795903799.71,
+      "label": "block2_post_expanse_direct",
+      "loadavg_1m": 4.36,
+      "cpu0_freq_khz": 600000,
+      "governor": "powersave",
+      "top_cpu_delta": "mt76-tx+:4.8% top:4.8% systemd:0.0%"
+    },
+    {
+      "ts": 1795903800.15,
+      "label": "block3_pre_valkey_routed",
+      "loadavg_1m": 4.36,
+      "cpu0_freq_khz": 1263183,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:9.5% git:9.5% git:4.8%"
+    },
+    {
+      "ts": 1795903803.57,
+      "label": "block3_post_valkey_routed",
+      "loadavg_1m": 5.05,
+      "cpu0_freq_khz": 5028361,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:4.8% git-rem+:4.8% git-rem+:4.8%"
+    },
+    {
+      "ts": 1795903804.02,
+      "label": "block3_pre_expanse_routed",
+      "loadavg_1m": 5.05,
+      "cpu0_freq_khz": 1214553,
+      "governor": "powersave",
+      "top_cpu_delta": "systemd:0.0% kthreadd:0.0% pool_wo+:0.0%"
+    },
+    {
+      "ts": 1795903806.65,
+      "label": "block3_post_expanse_routed",
+      "loadavg_1m": 5.05,
+      "cpu0_freq_khz": 5050100,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:5.0% git:5.0% systemd:0.0%"
+    },
+    {
+      "ts": 1795903807.08,
+      "label": "block3_pre_expanse_direct",
+      "loadavg_1m": 5.05,
+      "cpu0_freq_khz": 600000,
+      "governor": "powersave",
+      "top_cpu_delta": "tailsca+:9.5% napi/ph+:4.8% systemd:0.0%"
+    },
+    {
+      "ts": 1795903809.51,
+      "label": "block3_post_expanse_direct",
+      "loadavg_1m": 4.64,
+      "cpu0_freq_khz": 5049886,
+      "governor": "powersave",
+      "top_cpu_delta": "git-rem+:5.0% top:5.0% systemd:0.0%"
+    },
+    {
+      "ts": 1795903809.95,
+      "label": "post_campaign",
+      "loadavg_1m": 4.64,
+      "cpu0_freq_khz": 600000,
+      "governor": "powersave",
+      "top_cpu_delta": "kworker+:5.0% systemd:0.0% kthreadd:0.0%"
+    }
+  ],
+  "memory_sweep_64b": {
+    "expanse": [
+      {
+        "n_keys": 50000,
+        "rss_kib": 16624,
+        "bytes_per_key": 340.46
+      },
+      {
+        "n_keys": 200000,
+        "rss_kib": 43520,
+        "bytes_per_key": 222.82
+      },
+      {
+        "n_keys": 500000,
+        "rss_kib": 86780,
+        "bytes_per_key": 177.73
+      },
+      {
+        "n_keys": 1000000,
+        "rss_kib": 168220,
+        "bytes_per_key": 172.26
+      },
+      {
+        "n_keys": 5000000,
+        "rss_kib": 819596,
+        "bytes_per_key": 167.85
+      },
+      {
+        "n_keys": 10000000,
+        "rss_kib": 1571880,
+        "bytes_per_key": 160.96
+      }
+    ],
+    "valkey": [
+      {
+        "n_keys": 50000,
+        "rss_kib": 106240,
+        "bytes_per_key": 2175.8
+      },
+      {
+        "n_keys": 200000,
+        "rss_kib": 130816,
+        "bytes_per_key": 669.78
+      },
+      {
+        "n_keys": 500000,
+        "rss_kib": 181248,
+        "bytes_per_key": 371.2
+      },
+      {
+        "n_keys": 1000000,
+        "rss_kib": 265472,
+        "bytes_per_key": 271.84
+      },
+      {
+        "n_keys": 5000000,
+        "rss_kib": 931728,
+        "bytes_per_key": 190.82
+      },
+      {
+        "n_keys": 10000000,
+        "rss_kib": 1719108,
+        "bytes_per_key": 176.04
+      }
+    ],
+    "dragonfly": [
+      {
+        "n_keys": 50000,
+        "rss_kib": 67804,
+        "bytes_per_key": 1388.63
+      },
+      {
+        "n_keys": 200000,
+        "rss_kib": 84576,
+        "bytes_per_key": 433.03
+      },
+      {
+        "n_keys": 500000,
+        "rss_kib": 133404,
+        "bytes_per_key": 273.21
+      },
+      {
+        "n_keys": 1000000,
+        "rss_kib": 198796,
+        "bytes_per_key": 203.57
+      },
+      {
+        "n_keys": 5000000,
+        "rss_kib": 708200,
+        "bytes_per_key": 145.04
+      },
+      {
+        "n_keys": 10000000,
+        "rss_kib": 1363604,
+        "bytes_per_key": 139.63
+      }
+    ]
+  },
+  "marginal_bytes_per_key_64b": {
+    "expanse": {
+      "50k_to_1m_bpk": 163.4,
+      "1m_to_10m_bpk": 159.71,
+      "50k_to_10m_bpk": 160.06
+    },
+    "valkey": {
+      "50k_to_1m_bpk": 171.64,
+      "1m_to_10m_bpk": 165.39,
+      "50k_to_10m_bpk": 165.99
+    },
+    "dragonfly": {
+      "50k_to_1m_bpk": 141.2,
+      "1m_to_10m_bpk": 132.53,
+      "50k_to_10m_bpk": 133.36
+    }
+  },
+  "zipf_control": {
+    "expanse_direct": {
+      "replicates": 20,
+      "qps_mean": 12305657.5,
+      "qps_bca95_lo": 11714737.2,
+      "qps_bca95_hi": 12599478.5,
+      "qps_block_t95_lo": 11405109.7,
+      "qps_block_t95_hi": 13206205.4,
+      "batch_p50_us_mean": 38.6,
+      "batch_p99_us_mean": 45.98,
+      "batch_p99_us_bca95_lo": 45.8,
+      "batch_p99_us_bca95_hi": 46.23,
+      "hot_shard_share": 0.0,
+      "block_means_qps": [
+        12583798.446148425,
+        12710709.354892606,
+        11471070.268173767,
+        12457052.01278508
+      ],
+      "replicates_qps": [
+        12812045.116095446,
+        12801839.41949515,
+        12660428.098291418,
+        12815254.40740928,
+        11829425.189450832,
+        12896047.28413113,
+        12726553.63360645,
+        12649961.338555658,
+        12627980.288685651,
+        12653004.229484137,
+        12670052.144193508,
+        9684498.791793708,
+        12634483.665035974,
+        9589609.341821028,
+        12776707.398024617,
+        12191697.264429634,
+        12484814.417856961,
+        12533058.19301798,
+        12909854.704507183,
+        12165835.484113647
+      ],
+      "replicates_p99_us": [
+        45.666,
+        45.746,
+        46.177,
+        46.056,
+        45.837,
+        46.287,
+        45.826,
+        45.776,
+        46.217,
+        46.407,
+        45.666,
+        45.506,
+        45.135,
+        46.237,
+        45.987,
+        45.966,
+        45.556,
+        47.329,
+        45.536,
+        46.608
+      ]
+    },
+    "expanse_routed": {
+      "replicates": 20,
+      "qps_mean": 11059405.5,
+      "qps_bca95_lo": 10991079.7,
+      "qps_bca95_hi": 11158155.3,
+      "qps_block_t95_lo": 10871644.0,
+      "qps_block_t95_hi": 11247166.9,
+      "batch_p50_us_mean": 29.63,
+      "batch_p99_us_mean": 346.24,
+      "batch_p99_us_bca95_lo": 340.15,
+      "batch_p99_us_bca95_hi": 351.66,
+      "hot_shard_share": 0.1777,
+      "block_means_qps": [
+        10931098.34390215,
+        11058708.577973397,
+        11031748.901293105,
+        11216066.005331684
+      ],
+      "replicates_qps": [
+        10924144.864852915,
+        10913189.431790128,
+        10981234.562893588,
+        10932904.165824605,
+        10904018.694149511,
+        11243474.089998972,
+        10995940.017174697,
+        10910257.141191185,
+        11203693.258269662,
+        10940178.383232472,
+        10844770.072523078,
+        11032929.816682113,
+        10980700.009399822,
+        11406565.190464526,
+        10893779.41739598,
+        11503946.9322928,
+        10995350.231317429,
+        11097098.827540532,
+        11290214.009076068,
+        11193720.02643159
+      ],
+      "replicates_p99_us": [
+        341.391,
+        354.586,
+        334.659,
+        356.981,
+        359.095,
+        329.88,
+        351.38,
+        357.923,
+        338.637,
+        358.133,
+        359.145,
+        334.659,
+        355.097,
+        324.209,
+        357.341,
+        364.264,
+        354.927,
+        332.324,
+        328.939,
+        331.172
+      ]
+    },
+    "valkey_routed": {
+      "replicates": 20,
+      "qps_mean": 8845484.6,
+      "qps_bca95_lo": 8796336.8,
+      "qps_bca95_hi": 8874007.6,
+      "qps_block_t95_lo": 8730035.8,
+      "qps_block_t95_hi": 8960933.4,
+      "batch_p50_us_mean": 27.49,
+      "batch_p99_us_mean": 419.85,
+      "batch_p99_us_bca95_lo": 418.09,
+      "batch_p99_us_bca95_hi": 422.07,
+      "hot_shard_share": 0.1777,
+      "block_means_qps": [
+        8921777.570707604,
+        8858002.726088967,
+        8855259.053376634,
+        8746898.948179306
+      ],
+      "replicates_qps": [
+        8964588.940806279,
+        8904568.12665103,
+        8898351.54422688,
+        8937723.318094479,
+        8903655.923759352,
+        8902359.98948253,
+        8804099.662022995,
+        8855567.234296074,
+        8896359.08747832,
+        8831627.657164915,
+        8817339.145330193,
+        8864314.42388085,
+        8910898.114161013,
+        8804483.339765927,
+        8879260.243745184,
+        8580713.309280826,
+        8763126.365714418,
+        8836715.35048799,
+        8841303.251090048,
+        8712636.464323254
+      ],
+      "replicates_p99_us": [
+        414.88,
+        418.497,
+        416.212,
+        415.36,
+        417.665,
+        413.507,
+        422.043,
+        418.326,
+        417.534,
+        421.352,
+        423.015,
+        417.003,
+        413.807,
+        422.334,
+        417.385,
+        427.734,
+        427.623,
+        420.37,
+        421.793,
+        430.61
+      ]
+    }
+  },
+  "zipf_ratios": {
+    "expanse_routed_vs_valkey_routed": {
+      "ratio": 1.25,
+      "bca95": [
+        1.239,
+        1.265
+      ],
+      "block_t95": [
+        1.213,
+        1.288
+      ]
+    },
+    "expanse_routed_vs_expanse_direct": {
+      "ratio": 0.899,
+      "bca95": [
+        0.875,
+        0.948
+      ],
+      "block_t95": [
+        0.831,
+        0.969
+      ]
+    },
+    "expanse_direct_vs_valkey_routed": {
+      "ratio": 1.391,
+      "bca95": [
+        1.321,
+        1.425
+      ],
+      "block_t95": [
+        1.288,
+        1.494
+      ]
+    }
+  }
+}
