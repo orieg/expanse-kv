@@ -113,8 +113,8 @@ snapshot_host() {
   load_now="$(awk '{print $1}' /proc/loadavg)"
   freq_khz="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0)"
   gov="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
-  # Instantaneous delta CPU via 2nd iteration of top -bn2 -d 0.2
-  top_procs="$(top -bn2 -d 0.2 -o %CPU | awk '/^ *PID/{iter++; next} iter==2 && NF>=12 {print $12":"$9"%"}' | head -n 3 | paste -sd ' ' -)"
+  # Instantaneous delta CPU via 2nd iteration of top -bn2 -d 0.2 (drain in awk to avoid SIGPIPE under pipefail)
+  top_procs="$(top -bn2 -d 0.2 -o %CPU | awk '/^ *PID/{iter++; next} iter==2 && NF>=12 && c<3 {c++; printf "%s%s:%s%%", (c>1?" ":""), $12, $9}')"
   python3 - "$label" "$load_now" "$freq_khz" "$gov" "$top_procs" >> "$WORKDIR/host_snapshots.jsonl" <<'PY'
 import json, sys, time
 label, load_now, freq_khz, gov, top_procs = sys.argv[1:]
