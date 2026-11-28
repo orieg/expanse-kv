@@ -39,11 +39,11 @@ A gate **PASSES** iff the **lower bound of its BCa 95% CI >= floor** (`AGENTS.md
 
 | Gate | Workload | Floor | Expected Outcome / Falsifier |
 | :--- | :--- | :---: | :--- |
-| `G1_read100_vs_dragonfly_ge_1.25x` | `read100_c32_p64` (`100% GET`, 32C, `P=64`) | `>= 1.25x` vs Dragonfly | Falsified if `StripedTxGate` or trie lookup regresses `expanse-kv` below `1.25x` Dragonfly. |
-| `G2_zipf_vs_valkey_ge_1.50x` | `rw95_zipf_c32_p16` (`95/5`, Zipf `s=0.99`, equal-pipeline routed) | `>= 1.50x` vs Valkey | Falsified if equal-pipeline `P=16` routing raises Valkey above `expanse-kv / 1.50`. |
-| `G3_zipf_vs_dragonfly_ge_1.50x` | `rw95_zipf_c32_p16` (`95/5`, Zipf `s=0.99`) | `>= 1.50x` vs Dragonfly | Falsified if shared-nothing Dragonfly handles hot-key skew within `1.50x` of `expanse-kv`. |
-| `G4_prefix_scan_vs_valkey_ge_2.00x` | `prefix_scan` (`SCAN MATCH org:0000:* COUNT 100`) | `>= 2.00x` faster than Valkey | Falsified if trie prefix scan loses its ordered-scan advantage over full-keyspace hash scan. |
-| `G5_prefix_scan_vs_dragonfly_ge_5.00x` | `prefix_scan` (`SCAN MATCH org:0000:* COUNT 100`) | `>= 5.00x` faster than Dragonfly | Falsified if Dragonfly scan latency closes within `5.00x` of `expanse-kv`. |
+| `G1_read100_vs_dragonfly_ge_1.25x` | `read100_c32_p64` (`100% GET`, 32C, `P=64`) | `>= 1.25x` vs Dragonfly (unmeasured target) | Falsified if `StripedTxGate` or trie lookup regresses `expanse-kv` below `1.25x` (unmeasured target) of Dragonfly. |
+| `G2_zipf_vs_valkey_ge_1.50x` | `rw95_zipf_c32_p16` (`95/5`, Zipf `s=0.99`, equal-pipeline routed) | `>= 1.50x` vs Valkey (unmeasured target) | Falsified if equal-pipeline `P=16` routing raises Valkey above `expanse-kv / 1.50` (unmeasured target). |
+| `G3_zipf_vs_dragonfly_ge_1.50x` | `rw95_zipf_c32_p16` (`95/5`, Zipf `s=0.99`) | `>= 1.50x` vs Dragonfly (unmeasured target) | Falsified if shared-nothing Dragonfly handles hot-key skew within `1.50x` (unmeasured target) of `expanse-kv`. |
+| `G4_prefix_scan_vs_valkey_ge_2.00x` | `prefix_scan` (`SCAN MATCH org:0000:* COUNT 100`) | `>= 2.00x` vs Valkey (unmeasured target) | Falsified if trie prefix scan loses its ordered-scan advantage over full-keyspace hash scan. |
+| `G5_prefix_scan_vs_dragonfly_ge_5.00x` | `prefix_scan` (`SCAN MATCH org:0000:* COUNT 100`) | `>= 5.00x` vs Dragonfly (unmeasured target) | Falsified if Dragonfly scan latency closes within `5.00x` (unmeasured target) of `expanse-kv`. |
 | `G6_rss_1m_lowest` | `N = 1,000,000`, `64 B` values | `expanse-kv < Valkey` and `< Dragonfly` | Falsified if `expanse-kv` RSS/key exceeds either incumbent at `N = 1M`. |
 
 ### Disclosed Incumbent-Winning Regimes (`AGENTS.md` §8.3)
