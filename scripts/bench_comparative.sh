@@ -25,7 +25,7 @@ CORES=8
 SERVER_CPUS="0-7"
 CLIENT_CPUS="8-15,24-31"
 N_KEYS=1000000
-REPLICATES=5
+REPLICATES=10
 ARMS="expanse,valkey,dragonfly"
 OUT_PREFIX="results/quick/fair_comparative"
 GIT_SHA_ARG="${GIT_SHA:-}"
@@ -207,11 +207,17 @@ run_suite_for_arm() {
     --workload rw50 --conns 32 --pipeline 16 --total-ops "$total_ops_p16" --replicates "$REPLICATES" \
     > "$arm_dir/rw50_c32_p16.json"
 
-  echo "[bench][$arm] Cell 6/6: prefix_scan (SCAN MATCH org:0000:* COUNT 100)..."
+  echo "[bench][$arm] Cell 6/7: prefix_scan (SCAN MATCH org:0000:* COUNT 100)..."
   taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
     --ports "$ports" --n-keys "$N_KEYS" --skip-populate \
     --workload prefix_scan --replicates "$REPLICATES" \
     > "$arm_dir/prefix_scan.json"
+
+  echo "[bench][$arm] Cell 7/7: rw95 256B overflow values (32 conns, P=16, N=200k)..."
+  taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
+    --ports "$ports" --n-keys 200000 --value-bytes 256 \
+    --workload rw95 --conns 32 --pipeline 16 --total-ops "$total_ops_p16" --replicates "$REPLICATES" \
+    > "$arm_dir/rw95_256b_c32_p16.json"
 }
 
 # --- Arm 1: expanse-kv ---
@@ -230,12 +236,26 @@ fi
 
 # --- Arm 2: C-shard Valkey 8.x ---
 if has_arm "valkey"; then
-  echo "[bench] Starting ${CORES}-shard Valkey 8.x (1 shard per physical core on 0-$((CORES - 1)))..."
+  # Expand SERVER_CPUS list so Valkey shards respect --server-cpus (AGENTS.md §8.3)
+  mapfile -t SERVER_CPU_ARR < <(python3 -c '
+import sys
+out = []
+for part in sys.argv[1].split(","):
+    if "-" in part:
+        a, b = map(int, part.split("-"))
+        out.extend(range(a, b + 1))
+    else:
+        out.append(int(part))
+for c in out:
+    print(c)
+' "$SERVER_CPUS")
+  echo "[bench] Starting ${CORES}-shard Valkey 8.x (1 shard per core from ${SERVER_CPUS})..."
   VALKEY_PORTS=""
   for i in $(seq 0 $((CORES - 1))); do
     port=$((17000 + i))
     cname="ekv-fair-valkey-${i}-$$"
-    docker run -d --name "$cname" --network=host --cpuset-cpus="$i" \
+    cpu_id="${SERVER_CPU_ARR[$((i % ${#SERVER_CPU_ARR[@]}))]}"
+    docker run -d --name "$cname" --network=host --cpuset-cpus="$cpu_id" \
       valkey/valkey:8 valkey-server --port "$port" --save "" --appendonly no --protected-mode no \
       >/dev/null
     CONTAINERS+=("$cname")
@@ -262,12 +282,13 @@ if has_arm "dragonfly"; then
   wait_port 18379
   sleep 0.5
   docker logs "$cname" > "$WORKDIR/dragonfly.log" 2>&1 || true
+  grep -m1 -oE "df-v[0-9A-Za-z._-]+" "$WORKDIR/dragonfly.log" > "$WORKDIR/dragonfly_version.txt" || echo "unknown" > "$WORKDIR/dragonfly_version.txt"
   if grep -qi "IORing\|io_uring" "$WORKDIR/dragonfly.log"; then
     echo "io_uring" > "$WORKDIR/dragonfly_backend.txt"
   else
     echo "epoll_or_unknown" > "$WORKDIR/dragonfly_backend.txt"
   fi
-  echo "[bench][dragonfly] Detected backend: $(cat "$WORKDIR/dragonfly_backend.txt")"
+  echo "[bench][dragonfly] Version: $(cat "$WORKDIR/dragonfly_version.txt"), Backend: $(cat "$WORKDIR/dragonfly_backend.txt")"
   run_suite_for_arm "dragonfly" "18379"
   docker rm -f "${CONTAINERS[@]}" >/dev/null 2>&1 || true
   CONTAINERS=()
@@ -287,11 +308,12 @@ import json, os, sys
 cores, n_keys, reps = int(cores), int(n_keys), int(reps)
 
 cells = [
-    ("read100_c32_p64", "100% GET uniform (32 conns, P=64)"),
-    ("read100_c128_p64", "100% GET uniform (128 conns, P=64)"),
-    ("rw95_c32_p16", "95/5 GET/SET uniform (32 conns, P=16)"),
-    ("rw95_zipf_c32_p16", "95/5 GET/SET Zipfian s=0.99 (32 conns, P=16)"),
-    ("rw50_c32_p16", "50/50 GET/SET uniform (32 conns, P=16)"),
+    ("read100_c32_p64", "100% GET uniform (32 conns, P=64, 64B)"),
+    ("read100_c128_p64", "100% GET uniform (128 conns, P=64, 64B)"),
+    ("rw95_c32_p16", "95/5 GET/SET uniform (32 conns, P=16, 64B)"),
+    ("rw95_zipf_c32_p16", "95/5 GET/SET Zipfian s=0.99 routed (32 conns, P=16, 64B)"),
+    ("rw50_c32_p16", "50/50 GET/SET uniform (32 conns, P=16, 64B)"),
+    ("rw95_256b_c32_p16", "95/5 GET/SET uniform overflow (32 conns, P=16, 256B)"),
     ("prefix_scan", "SCAN MATCH org:0000:* COUNT 100 (full sweep)"),
 ]
 
@@ -320,8 +342,11 @@ for arm in ("expanse", "valkey", "dragonfly"):
         "rss_bytes_per_key": round((rss_kb * 1024.0) / n_keys, 2),
         "cells": {},
     }
-    if arm == "dragonfly" and os.path.exists(os.path.join(workdir, "dragonfly_backend.txt")):
-        entry["io_backend"] = open(os.path.join(workdir, "dragonfly_backend.txt")).read().strip()
+    if arm == "dragonfly":
+        if os.path.exists(os.path.join(workdir, "dragonfly_backend.txt")):
+            entry["io_backend"] = open(os.path.join(workdir, "dragonfly_backend.txt")).read().strip()
+        if os.path.exists(os.path.join(workdir, "dragonfly_version.txt")):
+            entry["version"] = open(os.path.join(workdir, "dragonfly_version.txt")).read().strip()
     if arm == "valkey" and os.path.exists(os.path.join(workdir, "valkey_version.txt")):
         entry["version"] = open(os.path.join(workdir, "valkey_version.txt")).read().strip()
     for cid, _ in cells:

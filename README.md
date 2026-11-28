@@ -7,7 +7,7 @@ and TLS 1.3), indexed by the
 
 > **Status: Phases 0–4 implemented, tested, and measured.**
 > The `expanse-kv` server binary, `no_std` RESP2/RESP3 core, 16-shard ordered
-> radix-trie engine with lock-free SeqLock inline slab, CRC64 snapshots, and
+> radix-trie engine with optimistic SeqLock inline slab, CRC64 snapshots, and
 > crash-safe AOF persistence are implemented and gated by CI.
 
 ## Highlights
