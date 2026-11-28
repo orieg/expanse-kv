@@ -1,7 +1,7 @@
 //! Core in-memory KV engine (`docs/PRD.md` §3, §4.2, §7 Phase 2).
 
 use crate::cursor::{collect_prefix, scan_prefix_batch, scan_range_forward, scan_range_reverse};
-use crate::slab::{KeyType, SlotEntry, SlotPayload, ValueSlab};
+use crate::slab::{INLINE_MAX_LEN, KeyType, SlotEntry, SlotPayload, ValueSlab};
 use core::fmt;
 use expanse_kv_core::key::{
     PREFIX_STRING, decode_hash_field_key, decode_string_key, decode_ttl_key, decode_zset_score_key,
@@ -13,14 +13,46 @@ use expanse_trie::domain::escape_encode;
 use expanse_trie::strmap::NulFreeStr;
 use expanse_trie::sync::{StrReader, SyncExpanseOrderedBytesMap, SyncExpanseSet};
 
+/// Fast word-at-a-time 64-bit key hash for shard routing (`P` power of 2).
+#[inline]
+fn shard_for_key(key: &[u8], shard_mask: usize) -> usize {
+    if shard_mask == 0 {
+        return 0;
+    }
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (key.len() as u64).wrapping_mul(K);
+    let (chunks, rem) = key.as_chunks::<8>();
+    for &chunk in chunks {
+        h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(K);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    ((h ^ (h >> 32)) as usize) & shard_mask
+}
+
 /// Reusable optimistic reader handle for [`Engine`].
 ///
-/// Wraps `StrReader` directly on `data.inner()` and carries a reusable stack
-/// buffer so hot-path string lookups avoid both heap allocation and per-call
-/// 512-byte stack zero-initialization.
+/// Wraps one `StrReader` per shard and carries a reusable stack buffer so
+/// hot-path string lookups avoid both heap allocation and per-call 512-byte
+/// stack zero-initialization.
 pub struct EngineReader<'a> {
-    str_reader: StrReader<'a>,
+    str_readers: Vec<StrReader<'a>>,
+    shard_mask: usize,
     escape_buf: [u8; 512],
+}
+
+/// SWAR 8-byte-at-a-time check for any byte `<= 0x01` (`0x00` or `0x01`).
+#[inline]
+fn has_escape_byte(key: &[u8]) -> bool {
+    let (chunks, rem) = key.as_chunks::<8>();
+    for &chunk in chunks {
+        let w = u64::from_ne_bytes(chunk);
+        if (w.wrapping_sub(0x0202_0202_0202_0202) & !w & 0x8080_8080_8080_8080) != 0 {
+            return true;
+        }
+    }
+    rem.iter().any(|&b| b <= 0x01)
 }
 
 /// Escapes `[PREFIX_STRING, key...]` into `out` matching `expanse_trie::domain::escape_encode`
@@ -34,8 +66,8 @@ fn escape_string_key_into_buf(key: &[u8], out: &mut [u8; 512]) -> Option<usize> 
     // PREFIX_STRING == 0x01 escapes to [0x01, 0x02].
     out[0] = 0x01;
     out[1] = 0x02;
-    // Fast SIMD-friendly scan: 99.99% of keys contain no 0x00 or 0x01 bytes.
-    if !key.iter().any(|&b| b <= 0x01) {
+    // Fast SWAR scan: 99.99% of keys contain no 0x00 or 0x01 bytes.
+    if !has_escape_byte(key) {
         let end = 2 + key.len();
         out[2..end].copy_from_slice(key);
         return Some(end);
@@ -57,15 +89,16 @@ fn escape_string_key_into_buf(key: &[u8], out: &mut [u8; 512]) -> Option<usize> 
 impl<'a> EngineReader<'a> {
     #[inline]
     fn get_string_handle(&mut self, key: &[u8]) -> Option<u64> {
+        let sid = shard_for_key(key, self.shard_mask);
         if let Some(len) = escape_string_key_into_buf(key, &mut self.escape_buf) {
             let nfs = NulFreeStr::new(&self.escape_buf[..len]).expect("escaped key has no NUL");
-            self.str_reader.get(nfs)
+            self.str_readers[sid].get(nfs)
         } else {
             let mut raw = Vec::with_capacity(key.len() + 1);
             encode_string_key(key, &mut raw);
             let escaped = escape_encode(&raw);
             let nfs = NulFreeStr::new(&escaped).expect("escaped key has no NUL");
-            self.str_reader.get(nfs)
+            self.str_readers[sid].get(nfs)
         }
     }
 }
@@ -101,7 +134,7 @@ impl Default for EngineConfig {
         Self {
             max_memory: 0,
             eviction_policy: EvictionPolicy::NoEviction,
-            shards: 1,
+            shards: 16,
         }
     }
 }
@@ -205,13 +238,33 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
+#[repr(align(64))]
+struct EngineShard {
+    /// Ordered map for String (`0x01`), Hash (`0x02`), ZSet (`0x03`, `0x04`).
+    data: SyncExpanseOrderedBytesMap,
+    /// Ordered expiration index for keys owned by this shard: `[expiry_ms_be_u64][key] -> 1`.
+    ttl: SyncExpanseOrderedBytesMap,
+    /// Coordinates multi-step compound mutations within this shard.
+    mutation_lock: Mutex<()>,
+}
+
+impl EngineShard {
+    fn new() -> Self {
+        Self {
+            data: SyncExpanseOrderedBytesMap::new(),
+            ttl: SyncExpanseOrderedBytesMap::new(),
+            mutation_lock: Mutex::new(()),
+        }
+    }
+}
+
 /// Multi-threaded, memory-safe in-memory KV engine backed by `expanse-trie`.
 pub struct Engine {
     config: EngineConfig,
-    /// Shared ordered map for String (`0x01`), Hash (`0x02`), ZSet (`0x03`, `0x04`).
-    data: SyncExpanseOrderedBytesMap,
-    /// Ordered expiration index: `[expiry_ms_be_u64][key] -> 1`.
-    ttl: SyncExpanseOrderedBytesMap,
+    /// Power-of-two partitioned `expanse-trie` shards (`P` shards, default 16).
+    shards: Box<[EngineShard]>,
+    /// `shards.len() - 1` bitmask for fast shard routing.
+    shard_mask: usize,
     /// Single shared `SyncExpanseSet` for all sparse bitmaps (`(id << 32) | offset`).
     bitmaps: SyncExpanseSet,
     /// Generational in-memory value slab.
@@ -220,8 +273,6 @@ pub struct Engine {
     key_count: AtomicU64,
     /// Next unique 32-bit bitmap namespace ID.
     next_bitmap_id: AtomicU32,
-    /// Coordinates multi-step compound mutations (e.g., ZSet score+member, Hash+header, DEL).
-    mutation_lock: Mutex<()>,
     /// Optional deterministic test clock override (`0` = use `SystemTime::now()`).
     clock_override_ms: AtomicU64,
 }
@@ -236,17 +287,31 @@ impl Engine {
     /// Creates a new empty engine with `config`.
     #[must_use]
     pub fn new(config: EngineConfig) -> Self {
+        let num_shards = config.shards.max(1).next_power_of_two();
+        let mut shards = Vec::with_capacity(num_shards);
+        for _ in 0..num_shards {
+            shards.push(EngineShard::new());
+        }
         Self {
             config,
-            data: SyncExpanseOrderedBytesMap::new(),
-            ttl: SyncExpanseOrderedBytesMap::new(),
+            shards: shards.into_boxed_slice(),
+            shard_mask: num_shards - 1,
             bitmaps: SyncExpanseSet::new(),
             slab: ValueSlab::new(),
             key_count: AtomicU64::new(0),
             next_bitmap_id: AtomicU32::new(1),
-            mutation_lock: Mutex::new(()),
             clock_override_ms: AtomicU64::new(0),
         }
+    }
+
+    #[inline]
+    fn shard_idx(&self, key: &[u8]) -> usize {
+        shard_for_key(key, self.shard_mask)
+    }
+
+    #[inline]
+    fn shard_for(&self, key: &[u8]) -> &EngineShard {
+        &self.shards[self.shard_idx(key)]
     }
 
     /// Sets a deterministic clock in Unix milliseconds for testing TTL behavior
@@ -276,29 +341,36 @@ impl Engine {
     /// Total tracked memory in bytes (`expanse-trie` `mem_used()` + `ValueSlab`).
     #[must_use]
     pub fn mem_used(&self) -> usize {
-        self.data.mem_used()
-            + self.ttl.mem_used()
-            + self.bitmaps.mem_used()
-            + self.slab.live_bytes()
+        let mut total = self.bitmaps.mem_used() + self.slab.live_bytes();
+        for s in &self.shards {
+            total += s.data.mem_used() + s.ttl.mem_used();
+        }
+        total
     }
 
-    /// Returns a reusable optimistic reader handle for the backing data trie.
+    /// Returns a reusable optimistic reader handle for the backing data tries.
     ///
     /// Reusing a reader across a pipelined batch or connection avoids per-op
     /// reader-registry lock contention while holding zero epoch pins when idle
     /// (`AGENTS.md` §2.5).
     #[must_use]
     pub fn reader(&self) -> EngineReader<'_> {
+        let str_readers = self
+            .shards
+            .iter()
+            .map(|s| s.data.inner().reader())
+            .collect();
         EngineReader {
-            str_reader: self.data.inner().reader(),
+            str_readers,
+            shard_mask: self.shard_mask,
             escape_buf: [0u8; 512],
         }
     }
 
-    /// Returns a reference to the backing ordered data trie (for Phase 2 diagnostics).
+    /// Returns a reference to shard 0's backing ordered data trie (for Phase 2 diagnostics).
     #[must_use]
     pub fn data_trie(&self) -> &SyncExpanseOrderedBytesMap {
-        &self.data
+        &self.shards[0].data
     }
 
     /// Approximate number of live logical keys (`DBSIZE`).
@@ -309,9 +381,15 @@ impl Engine {
 
     /// Removes all keys and resets memory accounting (`FLUSHDB`).
     pub fn flushdb(&self) {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
-        self.data.clear();
-        self.ttl.clear();
+        let _guards: Vec<_> = self
+            .shards
+            .iter()
+            .map(|s| s.mutation_lock.lock().expect("mutation lock poisoned"))
+            .collect();
+        for s in &self.shards {
+            s.data.clear();
+            s.ttl.clear();
+        }
         self.bitmaps.clear();
         self.slab.clear();
         self.key_count.store(0, Ordering::Relaxed);
@@ -322,7 +400,7 @@ impl Engine {
     pub fn memory_usage(&self, key: &[u8]) -> Option<usize> {
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let handle = self.data.reader().get(&kbuf)?;
+        let handle = self.shard_for(key).data.reader().get(&kbuf)?;
         let entry = self.slab.get(handle)?;
         if self.is_expired(&entry) {
             return None;
@@ -336,11 +414,12 @@ impl Engine {
     }
 
     /// Removes `key` and all its sub-entries (Hash fields, ZSet indices, Bitmap bits, TTL entry).
-    /// Caller MUST hold `self.mutation_lock`.
+    /// Caller MUST hold `shard.mutation_lock` for `key`'s shard.
     fn delete_key_locked(&self, key: &[u8]) -> bool {
+        let shard = self.shard_for(key);
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.remove(&kbuf) else {
+        let Some(handle) = shard.data.remove(&kbuf) else {
             return false;
         };
         self.key_count.fetch_sub(1, Ordering::Relaxed);
@@ -350,28 +429,28 @@ impl Engine {
         if let Some(exp) = entry.expiry_ms {
             let mut tbuf = Vec::new();
             encode_ttl_key(exp, key, &mut tbuf);
-            self.ttl.remove(&tbuf);
+            shard.ttl.remove(&tbuf);
         }
         match entry.payload {
             SlotPayload::Bytes(_) => {}
             SlotPayload::HashHeader { .. } => {
                 let mut pbuf = Vec::new();
                 encode_hash_prefix(key, &mut pbuf);
-                for (hk, fhandle) in collect_prefix(&self.data, &pbuf) {
-                    self.data.remove(&hk);
+                for (hk, fhandle) in collect_prefix(&shard.data, &pbuf) {
+                    shard.data.remove(&hk);
                     self.slab.remove(fhandle);
                 }
             }
             SlotPayload::ZSetHeader { .. } => {
                 let mut sp = Vec::new();
                 encode_zset_score_prefix(key, &mut sp);
-                for (zk, _) in collect_prefix(&self.data, &sp) {
-                    self.data.remove(&zk);
+                for (zk, _) in collect_prefix(&shard.data, &sp) {
+                    shard.data.remove(&zk);
                 }
                 let mut mp = Vec::new();
                 encode_zset_member_prefix(key, &mut mp);
-                for (zk, _) in collect_prefix(&self.data, &mp) {
-                    self.data.remove(&zk);
+                for (zk, _) in collect_prefix(&shard.data, &mp) {
+                    shard.data.remove(&zk);
                 }
             }
             SlotPayload::BitmapHeader { id, .. } => {
@@ -394,11 +473,15 @@ impl Engine {
 
     /// Lazily deletes `key` if expired; returns `true` if the key was expired and removed.
     fn expire_if_needed_locked(&self, key: &[u8]) -> bool {
+        let shard = self.shard_for(key);
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = shard.data.reader().get(&kbuf) else {
             return false;
         };
+        if ValueSlab::is_inline(handle) {
+            return false;
+        }
         let expired = self
             .slab
             .with_entry(handle, |e| self.is_expired(e))
@@ -411,62 +494,68 @@ impl Engine {
         }
     }
 
-    /// Actively sweeps up to `max_keys` expired entries from the ordered TTL trie.
+    /// Actively sweeps up to `max_keys` expired entries from the ordered TTL tries.
     pub fn active_expire_cycle(&self, max_keys: usize) -> usize {
         let now = self.now_ms();
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let mut expired_count = 0usize;
-        let mut after: Option<Vec<u8>> = None;
 
-        while expired_count < max_keys {
-            let batch = scan_prefix_batch(
-                &self.ttl,
-                &[],
-                after.as_deref(),
-                (max_keys - expired_count).min(64),
-            );
-            if batch.is_empty() {
+        for shard in &self.shards {
+            if expired_count >= max_keys {
                 break;
             }
-            let mut progressed = false;
-            for (tk, _) in batch {
-                let Ok((exp_ms, key)) = decode_ttl_key(&tk) else {
-                    after = Some(tk);
-                    continue;
-                };
-                if exp_ms > now {
-                    return expired_count;
+            let _guard = shard.mutation_lock.lock().expect("mutation lock poisoned");
+            let mut after: Option<Vec<u8>> = None;
+
+            while expired_count < max_keys {
+                let batch = scan_prefix_batch(
+                    &shard.ttl,
+                    &[],
+                    after.as_deref(),
+                    (max_keys - expired_count).min(64),
+                );
+                if batch.is_empty() {
+                    break;
                 }
-                self.ttl.remove(&tk);
-                // Re-check current expiry in slab (key might have been updated with a later TTL).
-                let mut kbuf = Vec::new();
-                encode_string_key(key, &mut kbuf);
-                if let Some(handle) = self.data.reader().get(&kbuf) {
-                    let should_del = self
-                        .slab
-                        .with_entry(handle, |e| e.expiry_ms.is_some_and(|e_ms| e_ms <= now))
-                        .unwrap_or(false);
-                    if should_del && self.delete_key_locked(key) {
-                        expired_count += 1;
+                let mut progressed = false;
+                for (tk, _) in batch {
+                    let Ok((exp_ms, key)) = decode_ttl_key(&tk) else {
+                        after = Some(tk);
+                        continue;
+                    };
+                    if exp_ms > now {
+                        break;
                     }
+                    shard.ttl.remove(&tk);
+                    let mut kbuf = Vec::new();
+                    encode_string_key(key, &mut kbuf);
+                    if let Some(handle) = shard.data.reader().get(&kbuf) {
+                        let should_del = self
+                            .slab
+                            .with_entry(handle, |e| e.expiry_ms.is_some_and(|e_ms| e_ms <= now))
+                            .unwrap_or(false);
+                        if should_del && self.delete_key_locked(key) {
+                            expired_count += 1;
+                        }
+                    }
+                    after = Some(tk);
+                    progressed = true;
                 }
-                after = Some(tk);
-                progressed = true;
-            }
-            if !progressed {
-                break;
+                if !progressed {
+                    break;
+                }
             }
         }
         expired_count
     }
 
     /// Enforces `config.max_memory` according to `config.eviction_policy`.
-    /// Caller MUST hold `self.mutation_lock`.
-    fn enforce_memory_limit_locked(&self) -> Result<(), EngineError> {
+    /// Caller MUST hold `shard.mutation_lock` for `shard_idx`.
+    fn enforce_memory_limit_locked(&self, shard_idx: usize) -> Result<(), EngineError> {
         let limit = self.config.max_memory;
         if limit == 0 || self.mem_used() <= limit {
             return Ok(());
         }
+        let shard = &self.shards[shard_idx];
         match self.config.eviction_policy {
             EvictionPolicy::NoEviction => Err(EngineError::Oom),
             EvictionPolicy::VolatileTtl => {
@@ -474,11 +563,11 @@ impl Engine {
                     if self.mem_used() <= limit {
                         return Ok(());
                     }
-                    let batch = scan_prefix_batch(&self.ttl, &[], None, 1);
+                    let batch = scan_prefix_batch(&shard.ttl, &[], None, 1);
                     let Some((tk, _)) = batch.into_iter().next() else {
                         return Err(EngineError::Oom);
                     };
-                    self.ttl.remove(&tk);
+                    shard.ttl.remove(&tk);
                     if let Ok((_, key)) = decode_ttl_key(&tk) {
                         self.delete_key_locked(key);
                     }
@@ -494,8 +583,8 @@ impl Engine {
                     if self.mem_used() <= limit {
                         return Ok(());
                     }
-                    // Sample up to 16 keys from the keyspace and evict the oldest LRU timestamp.
-                    let sample = scan_prefix_batch(&self.data, &[PREFIX_STRING], None, 16);
+                    // Sample up to 16 keys from this shard and evict the oldest LRU timestamp.
+                    let sample = scan_prefix_batch(&shard.data, &[PREFIX_STRING], None, 16);
                     if sample.is_empty() {
                         return Err(EngineError::Oom);
                     }
@@ -542,6 +631,59 @@ impl Engine {
         self.get_with_reader(&mut reader, key, |v| v.to_vec())
     }
 
+    /// Zero-copy `GET key` encoding directly into a RESP bulk string in `out`
+    /// for inline (`<= 64 B`) strings, falling back to `encode_overflow` for
+    /// overflow strings.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::WrongType`] if `key` holds a non-string type.
+    #[inline]
+    pub fn get_resp_with_reader(
+        &self,
+        reader: &mut EngineReader<'_>,
+        key: &[u8],
+        out: &mut Vec<u8>,
+        encode_overflow: impl FnOnce(&[u8], &mut Vec<u8>),
+    ) -> Result<bool, EngineError> {
+        let Some(handle) = reader.get_string_handle(key) else {
+            return Ok(false);
+        };
+
+        if ValueSlab::is_inline(handle) {
+            return Ok(self.slab.read_inline_string_resp(handle, out).is_some());
+        }
+
+        let mut expired = false;
+        let res = self.slab.with_entry(handle, |entry| {
+            if self.is_expired(entry) {
+                expired = true;
+                return Ok(false);
+            }
+            match &entry.payload {
+                SlotPayload::Bytes(v) => {
+                    encode_overflow(v, out);
+                    Ok(true)
+                }
+                _ => Err(EngineError::WrongType),
+            }
+        });
+
+        if expired {
+            let _guard = self
+                .shard_for(key)
+                .mutation_lock
+                .lock()
+                .expect("mutation lock poisoned");
+            self.expire_if_needed_locked(key);
+            return Ok(false);
+        }
+        match res {
+            Some(r) => r,
+            None => Ok(false),
+        }
+    }
+
     /// Zero-allocation `GET key` using a caller-reused [`EngineReader`].
     ///
     /// Escapes `[PREFIX_STRING, key...]` onto the stack and calls `f` with a
@@ -562,6 +704,16 @@ impl Engine {
             return Ok(None);
         };
 
+        // Lock-free SeqLock inline fast path for <= 64 B non-expiring strings:
+        // zero RwLock, zero atomic RMWs, zero heap Vec<u8> indirection.
+        if ValueSlab::is_inline(handle) {
+            let mut buf = [0u8; INLINE_MAX_LEN];
+            return Ok(self
+                .slab
+                .read_inline_string(handle, &mut buf)
+                .map(|len| f(&buf[..len])));
+        }
+
         let mut expired = false;
         let out = self.slab.with_entry(handle, |entry| {
             if self.is_expired(entry) {
@@ -575,7 +727,11 @@ impl Engine {
         });
 
         if expired {
-            let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+            let _guard = self
+                .shard_for(key)
+                .mutation_lock
+                .lock()
+                .expect("mutation lock poisoned");
             self.expire_if_needed_locked(key);
             return Ok(None);
         }
@@ -630,22 +786,30 @@ impl Engine {
             && self.config.max_memory == 0
             && let Some(handle) = reader.get_string_handle(key)
         {
-            let updated_in_place = self
-                .slab
-                .update_entry(handle, |entry| {
-                    if entry.expiry_ms.is_none()
-                        && let SlotPayload::Bytes(buf) = &mut entry.payload
-                    {
-                        buf.clear();
-                        buf.extend_from_slice(value);
-                        true
-                    } else {
-                        false
-                    }
-                })
-                .unwrap_or(false);
-            if updated_in_place {
+            if value.len() <= INLINE_MAX_LEN
+                && ValueSlab::is_inline(handle)
+                && self.slab.update_inline_string(handle, value)
+            {
                 return Ok((true, None));
+            }
+            if !ValueSlab::is_inline(handle) {
+                let updated_in_place = self
+                    .slab
+                    .update_entry(handle, |entry| {
+                        if entry.expiry_ms.is_none()
+                            && let SlotPayload::Bytes(buf) = &mut entry.payload
+                        {
+                            buf.clear();
+                            buf.extend_from_slice(value);
+                            true
+                        } else {
+                            false
+                        }
+                    })
+                    .unwrap_or(false);
+                if updated_in_place {
+                    return Ok((true, None));
+                }
             }
         }
 
@@ -660,7 +824,9 @@ impl Engine {
             &heap_kbuf
         };
 
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let sid = self.shard_idx(key);
+        let shard = &self.shards[sid];
+        let _guard = shard.mutation_lock.lock().expect("mutation lock poisoned");
         self.expire_if_needed_locked(key);
 
         let existing_handle = reader.get_string_handle(key);
@@ -692,26 +858,30 @@ impl Engine {
             opts.expiry_ms
         };
 
-        self.enforce_memory_limit_locked()?;
+        self.enforce_memory_limit_locked(sid)?;
 
         // If replacing an existing key of another type (Hash/ZSet/Bitmap), clean up its sub-entries.
         if existing_handle.is_some() {
             self.delete_key_locked(key);
         }
 
-        let entry = SlotEntry {
-            lru24: self.lru24_now(),
-            expiry_ms: effective_expiry,
-            payload: SlotPayload::Bytes(value.to_vec()),
+        let handle = if effective_expiry.is_none() && value.len() <= INLINE_MAX_LEN {
+            self.slab.insert_inline_string(sid, self.lru24_now(), value)
+        } else {
+            let entry = SlotEntry {
+                lru24: self.lru24_now(),
+                expiry_ms: effective_expiry,
+                payload: SlotPayload::Bytes(value.to_vec()),
+            };
+            self.slab.insert(entry)
         };
-        let handle = self.slab.insert(entry);
-        self.data.insert(kbuf, handle);
+        shard.data.insert(kbuf, handle);
         self.key_count.fetch_add(1, Ordering::Relaxed);
 
         if let Some(exp) = effective_expiry {
             let mut tbuf = Vec::new();
             encode_ttl_key(exp, key, &mut tbuf);
-            self.ttl.insert(&tbuf, 1);
+            shard.ttl.insert(&tbuf, 1);
         }
         Ok((true, prev_val))
     }
@@ -743,12 +913,16 @@ impl Engine {
     /// Returns [`EngineError::WrongType`], [`EngineError::NotAnInteger`],
     /// [`EngineError::Overflow`], or [`EngineError::Oom`].
     pub fn incr_by(&self, key: &[u8], delta: i64) -> Result<i64, EngineError> {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let _guard = self
+            .shard_for(key)
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
         self.expire_if_needed_locked(key);
 
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let (cur, keep_exp) = match self.data.reader().get(&kbuf) {
+        let (cur, keep_exp) = match self.shard_for(key).data.reader().get(&kbuf) {
             Some(handle) => {
                 let entry = self.slab.get(handle).ok_or(EngineError::NotAnInteger)?;
                 match entry.payload {
@@ -765,10 +939,10 @@ impl Engine {
         };
 
         let next = cur.checked_add(delta).ok_or(EngineError::Overflow)?;
-        self.enforce_memory_limit_locked()?;
+        self.enforce_memory_limit_locked(self.shard_idx(key))?;
 
         let next_bytes = next.to_string().into_bytes();
-        if let Some(handle) = self.data.reader().get(&kbuf) {
+        if let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) {
             self.slab.update_entry(handle, |e| {
                 e.lru24 = self.lru24_now();
                 e.payload = SlotPayload::Bytes(next_bytes);
@@ -780,7 +954,7 @@ impl Engine {
                 payload: SlotPayload::Bytes(next_bytes),
             };
             let handle = self.slab.insert(entry);
-            self.data.insert(&kbuf, handle);
+            self.shard_for(key).data.insert(&kbuf, handle);
             self.key_count.fetch_add(1, Ordering::Relaxed);
         }
         Ok(next)
@@ -788,9 +962,13 @@ impl Engine {
 
     /// `DEL key [key ...]`: deletes keys and returns the number removed.
     pub fn del(&self, keys: &[&[u8]]) -> u64 {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
         let mut removed = 0u64;
         for &k in keys {
+            let _guard = self
+                .shard_for(k)
+                .mutation_lock
+                .lock()
+                .expect("mutation lock poisoned");
             if !self.expire_if_needed_locked(k) && self.delete_key_locked(k) {
                 removed += 1;
             }
@@ -803,7 +981,7 @@ impl Engine {
     pub fn exists(&self, key: &[u8]) -> bool {
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return false;
         };
         self.slab
@@ -816,7 +994,7 @@ impl Engine {
     pub fn key_type(&self, key: &[u8]) -> Option<KeyType> {
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let handle = self.data.reader().get(&kbuf)?;
+        let handle = self.shard_for(key).data.reader().get(&kbuf)?;
         self.slab.with_entry(handle, |e| {
             if self.is_expired(e) {
                 None
@@ -828,35 +1006,48 @@ impl Engine {
 
     /// `PEXPIREAT key expiry_ms`: sets an absolute expiration timestamp in Unix ms.
     pub fn pexpire_at(&self, key: &[u8], expiry_ms: u64) -> bool {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let _guard = self
+            .shard_for(key)
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
         if self.expire_if_needed_locked(key) {
             return false;
         }
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return false;
         };
         if expiry_ms <= self.now_ms() {
             self.delete_key_locked(key);
             return true;
         }
-        let old_exp = self
-            .slab
-            .update_entry(handle, |e| {
-                let prev = e.expiry_ms;
-                e.expiry_ms = Some(expiry_ms);
-                prev
-            })
-            .flatten();
+        let old_exp = if ValueSlab::is_inline(handle) {
+            let Some(mut entry) = self.slab.remove(handle) else {
+                return false;
+            };
+            entry.expiry_ms = Some(expiry_ms);
+            let new_handle = self.slab.insert(entry);
+            self.shard_for(key).data.insert(&kbuf, new_handle);
+            None
+        } else {
+            self.slab
+                .update_entry(handle, |e| {
+                    let prev = e.expiry_ms;
+                    e.expiry_ms = Some(expiry_ms);
+                    prev
+                })
+                .flatten()
+        };
         if let Some(prev) = old_exp {
             let mut old_tbuf = Vec::new();
             encode_ttl_key(prev, key, &mut old_tbuf);
-            self.ttl.remove(&old_tbuf);
+            self.shard_for(key).ttl.remove(&old_tbuf);
         }
         let mut new_tbuf = Vec::new();
         encode_ttl_key(expiry_ms, key, &mut new_tbuf);
-        self.ttl.insert(&new_tbuf, 1);
+        self.shard_for(key).ttl.insert(&new_tbuf, 1);
         true
     }
 
@@ -865,7 +1056,7 @@ impl Engine {
     pub fn pttl(&self, key: &[u8]) -> i64 {
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return -2;
         };
         let Some(exp) = self.slab.with_entry(handle, |e| e.expiry_ms) else {
@@ -886,13 +1077,17 @@ impl Engine {
 
     /// `PERSIST key`: removes expiration from `key`; returns `true` if a TTL was cleared.
     pub fn persist(&self, key: &[u8]) -> bool {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let _guard = self
+            .shard_for(key)
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
         if self.expire_if_needed_locked(key) {
             return false;
         }
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return false;
         };
         let old_exp = self
@@ -902,7 +1097,7 @@ impl Engine {
         if let Some(prev) = old_exp {
             let mut tbuf = Vec::new();
             encode_ttl_key(prev, key, &mut tbuf);
-            self.ttl.remove(&tbuf);
+            self.shard_for(key).ttl.remove(&tbuf);
             true
         } else {
             false
@@ -910,7 +1105,8 @@ impl Engine {
     }
 
     /// Stateless bookmark `SCAN`: scans logical keys matching optional `prefix`
-    /// starting strictly after `cursor`, yielding up to `count` live keys.
+    /// starting strictly after `cursor`, yielding up to `count` live keys in
+    /// global byte-lexicographical order across all `P` shards.
     ///
     /// Never holds a reclamation epoch pin across calls (`AGENTS.md` §2.5).
     #[must_use]
@@ -919,35 +1115,127 @@ impl Engine {
         full_prefix.push(PREFIX_STRING);
         full_prefix.extend_from_slice(prefix);
 
-        let after_encoded = cursor.map(|c| {
+        let mut cur_after = cursor.map(|c| {
             let mut b = Vec::with_capacity(1 + c.len());
             encode_string_key(c, &mut b);
             b
         });
 
-        let batch = scan_prefix_batch(
-            &self.data,
-            &full_prefix,
-            after_encoded.as_deref(),
-            count.saturating_add(1),
-        );
-        let has_more = batch.len() > count;
-        let mut items = Vec::with_capacity(batch.len().min(count));
-        let mut last_raw: Option<Vec<u8>> = None;
+        if self.shards.len() == 1 {
+            let batch = scan_prefix_batch(
+                &self.shards[0].data,
+                &full_prefix,
+                cur_after.as_deref(),
+                count.saturating_add(1),
+            );
+            let has_more = batch.len() > count;
+            let mut items = Vec::with_capacity(batch.len().min(count));
+            let mut last_raw: Option<Vec<u8>> = None;
 
-        for (ek, handle) in batch.into_iter().take(count) {
-            let Ok(raw_key) = decode_string_key(&ek) else {
-                continue;
+            for (ek, handle) in batch.into_iter().take(count) {
+                let Ok(raw_key) = decode_string_key(&ek) else {
+                    continue;
+                };
+                last_raw = Some(raw_key.to_vec());
+                let live = ValueSlab::is_inline(handle)
+                    || self
+                        .slab
+                        .with_entry(handle, |e| !self.is_expired(e))
+                        .unwrap_or(false);
+                if live {
+                    items.push(raw_key.to_vec());
+                }
+            }
+            return ScanPage {
+                next_cursor: if has_more { last_raw } else { None },
+                items,
             };
-            last_raw = Some(raw_key.to_vec());
-            let live = self
-                .slab
-                .with_entry(handle, |e| !self.is_expired(e))
-                .unwrap_or(false);
-            if live {
-                items.push(raw_key.to_vec());
+        }
+
+        // P-way stateless merge with bounded per-shard fetch and exact safe cutoff.
+        let p = self.shards.len();
+        let per_shard = (count / p).max(8).saturating_mul(2);
+        let mut items = Vec::with_capacity(count);
+        let mut last_raw: Option<Vec<u8>> = None;
+        let mut has_more = false;
+
+        loop {
+            let mut merged: Vec<(Vec<u8>, u64)> = Vec::with_capacity(per_shard * p);
+            let mut cutoff: Option<Vec<u8>> = None;
+            let mut any_non_exhausted = false;
+
+            for shard in &self.shards {
+                let batch =
+                    scan_prefix_batch(&shard.data, &full_prefix, cur_after.as_deref(), per_shard);
+                if batch.len() == per_shard
+                    && let Some((last_ek, _)) = batch.last()
+                {
+                    any_non_exhausted = true;
+                    match &cutoff {
+                        None => cutoff = Some(last_ek.clone()),
+                        Some(cur_cut) if last_ek < cur_cut => cutoff = Some(last_ek.clone()),
+                        _ => {}
+                    }
+                }
+                merged.extend(batch);
+            }
+
+            if merged.is_empty() {
+                has_more = false;
+                break;
+            }
+
+            merged.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+
+            let mut reached_limit = false;
+            let mut consumed_all_merged = true;
+            for (idx, (ek, handle)) in merged.iter().enumerate() {
+                if let Some(ref cut) = cutoff
+                    && ek > cut
+                {
+                    consumed_all_merged = false;
+                    break;
+                }
+                let Ok(raw_key) = decode_string_key(ek) else {
+                    continue;
+                };
+                if items.len() == count {
+                    has_more = true;
+                    reached_limit = true;
+                    consumed_all_merged = false;
+                    let _ = idx;
+                    break;
+                }
+                last_raw = Some(raw_key.to_vec());
+                let live = ValueSlab::is_inline(*handle)
+                    || self
+                        .slab
+                        .with_entry(*handle, |e| !self.is_expired(e))
+                        .unwrap_or(false);
+                if live {
+                    items.push(raw_key.to_vec());
+                }
+            }
+
+            if reached_limit {
+                break;
+            }
+            if !any_non_exhausted && consumed_all_merged {
+                has_more = false;
+                break;
+            }
+            if items.len() == count {
+                has_more = any_non_exhausted || !consumed_all_merged;
+                break;
+            }
+            // Advance watermark to the safe cutoff and continue filling up to `count`.
+            cur_after = cutoff;
+            if cur_after.is_none() {
+                has_more = false;
+                break;
             }
         }
+
         ScanPage {
             next_cursor: if has_more { last_raw } else { None },
             items,
@@ -964,13 +1252,17 @@ impl Engine {
     ///
     /// Returns [`EngineError::WrongType`] or [`EngineError::Oom`].
     pub fn hset(&self, key: &[u8], fields: &[(&[u8], &[u8])]) -> Result<u64, EngineError> {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let _guard = self
+            .shard_for(key)
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
         self.expire_if_needed_locked(key);
-        self.enforce_memory_limit_locked()?;
+        self.enforce_memory_limit_locked(self.shard_idx(key))?;
 
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let header_handle = match self.data.reader().get(&kbuf) {
+        let header_handle = match self.shard_for(key).data.reader().get(&kbuf) {
             Some(h) => {
                 let is_hash = self
                     .slab
@@ -987,7 +1279,7 @@ impl Engine {
                     expiry_ms: None,
                     payload: SlotPayload::HashHeader { len: 0 },
                 });
-                self.data.insert(&kbuf, h);
+                self.shard_for(key).data.insert(&kbuf, h);
                 self.key_count.fetch_add(1, Ordering::Relaxed);
                 h
             }
@@ -1002,7 +1294,7 @@ impl Engine {
                 expiry_ms: None,
                 payload: SlotPayload::Bytes(val.to_vec()),
             });
-            if let Some(old_handle) = self.data.insert(&fbuf, new_handle) {
+            if let Some(old_handle) = self.shard_for(key).data.insert(&fbuf, new_handle) {
                 self.slab.remove(old_handle);
             } else {
                 added += 1;
@@ -1031,7 +1323,7 @@ impl Engine {
         }
         let mut fbuf = Vec::new();
         encode_hash_field_key(key, field, &mut fbuf);
-        let Some(handle) = self.data.reader().get(&fbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&fbuf) else {
             return Ok(None);
         };
         Ok(self.slab.get(handle).and_then(|e| match e.payload {
@@ -1046,13 +1338,17 @@ impl Engine {
     ///
     /// Returns [`EngineError::WrongType`] if `key` is not a Hash.
     pub fn hdel(&self, key: &[u8], fields: &[&[u8]]) -> Result<u64, EngineError> {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let _guard = self
+            .shard_for(key)
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
         if self.expire_if_needed_locked(key) {
             return Ok(0);
         }
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(header_handle) = self.data.reader().get(&kbuf) else {
+        let Some(header_handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return Ok(0);
         };
         let is_hash = self
@@ -1069,7 +1365,7 @@ impl Engine {
         let mut fbuf = Vec::new();
         for &field in fields {
             encode_hash_field_key(key, field, &mut fbuf);
-            if let Some(old_handle) = self.data.remove(&fbuf) {
+            if let Some(old_handle) = self.shard_for(key).data.remove(&fbuf) {
                 self.slab.remove(old_handle);
                 removed += 1;
             }
@@ -1101,7 +1397,7 @@ impl Engine {
     pub fn hlen(&self, key: &[u8]) -> Result<u64, EngineError> {
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return Ok(0);
         };
         let Some(entry) = self.slab.get(handle) else {
@@ -1145,7 +1441,7 @@ impl Engine {
             b
         });
         let batch = scan_prefix_batch(
-            &self.data,
+            &self.shard_for(key).data,
             &prefix,
             after_encoded.as_deref(),
             count.saturating_add(1),
@@ -1184,13 +1480,17 @@ impl Engine {
                 return Err(EngineError::InvalidScore);
             }
         }
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let _guard = self
+            .shard_for(key)
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
         self.expire_if_needed_locked(key);
-        self.enforce_memory_limit_locked()?;
+        self.enforce_memory_limit_locked(self.shard_idx(key))?;
 
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let header_handle = match self.data.reader().get(&kbuf) {
+        let header_handle = match self.shard_for(key).data.reader().get(&kbuf) {
             Some(h) => {
                 let is_zset = self
                     .slab
@@ -1207,7 +1507,7 @@ impl Engine {
                     expiry_ms: None,
                     payload: SlotPayload::ZSetHeader { len: 0 },
                 });
-                self.data.insert(&kbuf, h);
+                self.shard_for(key).data.insert(&kbuf, h);
                 self.key_count.fetch_add(1, Ordering::Relaxed);
                 h
             }
@@ -1219,19 +1519,19 @@ impl Engine {
         for &(raw_score, member) in members {
             let score = if raw_score == 0.0 { 0.0 } else { raw_score };
             encode_zset_member_key(key, member, &mut mbuf);
-            if let Some(old_bits) = self.data.insert(&mbuf, score.to_bits()) {
+            if let Some(old_bits) = self.shard_for(key).data.insert(&mbuf, score.to_bits()) {
                 let old_score = f64::from_bits(old_bits);
                 if old_score.to_bits() != score.to_bits() {
                     encode_zset_score_key(key, old_score, member, &mut sbuf)
                         .map_err(|_| EngineError::InvalidScore)?;
-                    self.data.remove(&sbuf);
+                    self.shard_for(key).data.remove(&sbuf);
                 }
             } else {
                 added += 1;
             }
             encode_zset_score_key(key, score, member, &mut sbuf)
                 .map_err(|_| EngineError::InvalidScore)?;
-            self.data.insert(&sbuf, 1);
+            self.shard_for(key).data.insert(&sbuf, 1);
         }
         if added > 0 {
             self.slab.update_entry(header_handle, |e| {
@@ -1256,7 +1556,12 @@ impl Engine {
         }
         let mut mbuf = Vec::new();
         encode_zset_member_key(key, member, &mut mbuf);
-        Ok(self.data.reader().get(&mbuf).map(f64::from_bits))
+        Ok(self
+            .shard_for(key)
+            .data
+            .reader()
+            .get(&mbuf)
+            .map(f64::from_bits))
     }
 
     /// `ZCARD key`.
@@ -1267,7 +1572,7 @@ impl Engine {
     pub fn zcard(&self, key: &[u8]) -> Result<u64, EngineError> {
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return Ok(0);
         };
         let Some(entry) = self.slab.get(handle) else {
@@ -1288,13 +1593,17 @@ impl Engine {
     ///
     /// Returns [`EngineError::WrongType`] if `key` is not a Sorted Set.
     pub fn zrem(&self, key: &[u8], members: &[&[u8]]) -> Result<u64, EngineError> {
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let _guard = self
+            .shard_for(key)
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
         if self.expire_if_needed_locked(key) {
             return Ok(0);
         }
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(header_handle) = self.data.reader().get(&kbuf) else {
+        let Some(header_handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return Ok(0);
         };
         let is_zset = self
@@ -1312,10 +1621,10 @@ impl Engine {
         let mut sbuf = Vec::new();
         for &member in members {
             encode_zset_member_key(key, member, &mut mbuf);
-            if let Some(old_bits) = self.data.remove(&mbuf) {
+            if let Some(old_bits) = self.shard_for(key).data.remove(&mbuf) {
                 let old_score = f64::from_bits(old_bits);
                 if encode_zset_score_key(key, old_score, member, &mut sbuf).is_ok() {
-                    self.data.remove(&sbuf);
+                    self.shard_for(key).data.remove(&sbuf);
                 }
                 removed += 1;
             }
@@ -1374,9 +1683,23 @@ impl Engine {
         let mut prefix = Vec::new();
         encode_zset_score_prefix(key, &mut prefix);
         let raw = if rev {
-            scan_range_reverse(&self.data, &prefix, None, None, offset, Some(limit))
+            scan_range_reverse(
+                &self.shard_for(key).data,
+                &prefix,
+                None,
+                None,
+                offset,
+                Some(limit),
+            )
         } else {
-            scan_range_forward(&self.data, &prefix, None, None, offset, Some(limit))
+            scan_range_forward(
+                &self.shard_for(key).data,
+                &prefix,
+                None,
+                None,
+                offset,
+                Some(limit),
+            )
         };
         Ok(raw
             .into_iter()
@@ -1452,9 +1775,23 @@ impl Engine {
         };
 
         let raw = if rev {
-            scan_range_reverse(&self.data, &prefix, lo_bound, hi_bound, offset, limit)
+            scan_range_reverse(
+                &self.shard_for(key).data,
+                &prefix,
+                lo_bound,
+                hi_bound,
+                offset,
+                limit,
+            )
         } else {
-            scan_range_forward(&self.data, &prefix, lo_bound, hi_bound, offset, limit)
+            scan_range_forward(
+                &self.shard_for(key).data,
+                &prefix,
+                lo_bound,
+                hi_bound,
+                offset,
+                limit,
+            )
         };
         Ok(raw
             .into_iter()
@@ -1497,13 +1834,17 @@ impl Engine {
     /// Returns [`EngineError::BitOffsetOutOfRange`], [`EngineError::WrongType`], or [`EngineError::Oom`].
     pub fn setbit(&self, key: &[u8], offset: u64, value: bool) -> Result<u8, EngineError> {
         let off32 = u32::try_from(offset).map_err(|_| EngineError::BitOffsetOutOfRange)?;
-        let _guard = self.mutation_lock.lock().expect("mutation lock poisoned");
+        let _guard = self
+            .shard_for(key)
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
         self.expire_if_needed_locked(key);
-        self.enforce_memory_limit_locked()?;
+        self.enforce_memory_limit_locked(self.shard_idx(key))?;
 
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let (header_handle, bitmap_id) = match self.data.reader().get(&kbuf) {
+        let (header_handle, bitmap_id) = match self.shard_for(key).data.reader().get(&kbuf) {
             Some(h) => {
                 let id = self
                     .slab
@@ -1522,7 +1863,7 @@ impl Engine {
                     expiry_ms: None,
                     payload: SlotPayload::BitmapHeader { id, bit_count: 0 },
                 });
-                self.data.insert(&kbuf, h);
+                self.shard_for(key).data.insert(&kbuf, h);
                 self.key_count.fetch_add(1, Ordering::Relaxed);
                 (h, id)
             }
@@ -1566,7 +1907,7 @@ impl Engine {
         let off32 = u32::try_from(offset).map_err(|_| EngineError::BitOffsetOutOfRange)?;
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return Ok(0);
         };
         let Some(entry) = self.slab.get(handle) else {
@@ -1590,7 +1931,7 @@ impl Engine {
     pub fn bitcount(&self, key: &[u8]) -> Result<u64, EngineError> {
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
-        let Some(handle) = self.data.reader().get(&kbuf) else {
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
             return Ok(0);
         };
         let Some(entry) = self.slab.get(handle) else {

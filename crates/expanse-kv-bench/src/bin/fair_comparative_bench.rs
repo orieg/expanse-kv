@@ -1,0 +1,781 @@
+//! Reusable fair equal-core comparative RESP2 benchmark driver
+//! (`AGENTS.md` §8.3, §8.4, §8.6, §8.11; `docs/PRD.md` §6.1).
+//!
+//! Supports:
+//! - `--populate-only`: populates `N` prefix-structured keys
+//!   (`org:{o:04}:user:{u:06}:session:{id:08}`) and prints JSON with
+//!   `populate_secs` so the caller can immediately sample server RSS.
+//! - `--workload read100|rw95|rw95_zipf|rw50|prefix_scan`:
+//!   - `read100`: 100% `GET`, uniform keys
+//!   - `rw95`: 95% `GET` / 5% `SET`, uniform keys
+//!   - `rw95_zipf`: 95% `GET` / 5% `SET`, Zipfian (`s = 0.99`) hot-key skew
+//!   - `rw50`: 50% `GET` / 50% `SET`, uniform keys (write-heavy regime)
+//!   - `prefix_scan`: full `SCAN <cursor> MATCH org:0000:* COUNT 100` sweep
+//!     across all configured shards until cursor returns `"0"`
+
+use std::env;
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::sync::{Arc, Barrier};
+use std::thread;
+use std::time::Instant;
+
+use expanse_kv_bench::stats::{bca_ci_95, percentile_sorted};
+
+struct XorShift64(u64);
+
+impl XorShift64 {
+    #[inline]
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    #[inline]
+    fn next_f64(&mut self) -> f64 {
+        // Uniform in (0, 1) using 53 bits of precision.
+        let bits = self.next() >> 11;
+        ((bits as f64) + 0.5) * (1.0 / ((1u64 << 53) as f64))
+    }
+}
+
+/// Fast Gray et al. (1994) / YCSB Zipfian generator (`theta = 0.99`).
+#[derive(Clone, Copy)]
+struct Zipfian {
+    n: u64,
+    theta: f64,
+    alpha: f64,
+    zetan: f64,
+    eta: f64,
+}
+
+impl Zipfian {
+    fn new(n: u64, theta: f64) -> Self {
+        let n_eff = n.max(2);
+        let zetan = Self::zeta_approx(n_eff, theta);
+        let zeta2 = 1.0 + 2.0_f64.powf(-theta);
+        let alpha = 1.0 / (1.0 - theta);
+        let eta = (1.0 - (2.0 / n_eff as f64).powf(1.0 - theta)) / (1.0 - zeta2 / zetan);
+        Self {
+            n: n_eff,
+            theta,
+            alpha,
+            zetan,
+            eta,
+        }
+    }
+
+    fn zeta_approx(n: u64, theta: f64) -> f64 {
+        // Exact sum for the first 10_000 terms + Euler-Maclaurin integral tail.
+        let cutoff = n.min(10_000);
+        let mut sum = 0.0_f64;
+        for i in 1..=cutoff {
+            sum += (i as f64).powf(-theta);
+        }
+        if n > cutoff {
+            let a = (cutoff as f64) + 0.5;
+            let b = (n as f64) + 0.5;
+            let exp = 1.0 - theta;
+            sum += (b.powf(exp) - a.powf(exp)) / exp;
+        }
+        sum
+    }
+
+    #[inline]
+    fn sample(&self, rng: &mut XorShift64) -> u64 {
+        let u = rng.next_f64();
+        let uz = u * self.zetan;
+        if uz < 1.0 {
+            return 0;
+        }
+        if uz < 1.0 + 0.5_f64.powf(self.theta) {
+            return 1;
+        }
+        let rank = ((self.n as f64) * (self.eta * u - self.eta + 1.0).powf(self.alpha)) as u64;
+        rank.min(self.n - 1)
+    }
+}
+
+#[inline]
+fn splitmix64(mut x: u64) -> u64 {
+    x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    x = (x ^ (x >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    x = (x ^ (x >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    x ^ (x >> 31)
+}
+
+#[inline]
+fn write_fixed_dec(mut v: u64, dst: &mut [u8]) {
+    let mut i = dst.len();
+    while i > 0 {
+        i -= 1;
+        dst[i] = b'0' + (v % 10) as u8;
+        v /= 10;
+    }
+}
+
+#[inline]
+fn format_key(id: u64, out: &mut Vec<u8>) {
+    // Exact 37-byte key: "org:0000:user:000000:session:00000000"
+    out.clear();
+    let mut buf = *b"org:0000:user:000000:session:00000000";
+    let org = id % 64;
+    let user = (id / 64) % 4096;
+    write_fixed_dec(org, &mut buf[4..8]);
+    write_fixed_dec(user, &mut buf[14..20]);
+    write_fixed_dec(id, &mut buf[29..37]);
+    out.extend_from_slice(&buf);
+}
+
+#[inline]
+fn append_get(key: &[u8], out: &mut Vec<u8>) {
+    if key.len() == 37 {
+        out.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$37\r\n");
+    } else {
+        write!(out, "*2\r\n$3\r\nGET\r\n${}\r\n", key.len()).expect("format GET");
+    }
+    out.extend_from_slice(key);
+    out.extend_from_slice(b"\r\n");
+}
+
+#[inline]
+fn append_set(key: &[u8], val: &[u8], out: &mut Vec<u8>) {
+    if key.len() == 37 && val.len() == 64 {
+        out.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$37\r\n");
+        out.extend_from_slice(key);
+        out.extend_from_slice(b"\r\n$64\r\n");
+        out.extend_from_slice(val);
+        out.extend_from_slice(b"\r\n");
+        return;
+    }
+    write!(out, "*3\r\n$3\r\nSET\r\n${}\r\n", key.len()).expect("format SET");
+    out.extend_from_slice(key);
+    write!(out, "\r\n${}\r\n", val.len()).expect("format SET len");
+    out.extend_from_slice(val);
+    out.extend_from_slice(b"\r\n");
+}
+
+/// Zero-allocation pipelined RESP2 reply reader (`AGENTS.md` §8.6).
+struct ReplyReader {
+    buf: Vec<u8>,
+    pos: usize,
+    filled: usize,
+}
+
+impl ReplyReader {
+    fn new() -> Self {
+        Self {
+            buf: vec![0u8; 64 * 1024],
+            pos: 0,
+            filled: 0,
+        }
+    }
+
+    fn read_n_replies(&mut self, stream: &mut TcpStream, count: usize) -> u64 {
+        let mut checksum = 0u64;
+        let mut remaining = count;
+        while remaining > 0 {
+            while remaining > 0 && self.pos < self.filled {
+                let slice = &self.buf[self.pos..self.filled];
+                match parse_one_reply(slice) {
+                    Some((consumed, val_bytes)) => {
+                        self.pos += consumed;
+                        checksum = checksum.wrapping_add(val_bytes);
+                        remaining -= 1;
+                    }
+                    None => break,
+                }
+            }
+            if remaining == 0 {
+                if self.pos == self.filled {
+                    self.pos = 0;
+                    self.filled = 0;
+                }
+                break;
+            }
+            self.refill(stream);
+        }
+        checksum
+    }
+
+    /// Reads one `SCAN` reply (`*2\r\n$<clen>\r\n<cursor>\r\n*<k>\r\n...`),
+    /// returning `(next_cursor_bytes, key_count, key_bytes_checksum)`.
+    fn read_scan_reply(&mut self, stream: &mut TcpStream) -> (Vec<u8>, u64, u64) {
+        loop {
+            let slice = &self.buf[self.pos..self.filled];
+            if let Some((consumed, cursor, key_count, key_bytes)) = parse_scan_reply(slice) {
+                self.pos += consumed;
+                if self.pos == self.filled {
+                    self.pos = 0;
+                    self.filled = 0;
+                }
+                return (cursor, key_count, key_bytes);
+            }
+            self.refill(stream);
+        }
+    }
+
+    fn refill(&mut self, stream: &mut TcpStream) {
+        if self.pos > 0 {
+            let rem = self.filled - self.pos;
+            self.buf.copy_within(self.pos..self.filled, 0);
+            self.pos = 0;
+            self.filled = rem;
+        }
+        if self.filled == self.buf.len() {
+            self.buf.resize(self.buf.len() * 2, 0);
+        }
+        let n = stream
+            .read(&mut self.buf[self.filled..])
+            .expect("read reply bytes");
+        assert!(n > 0, "unexpected EOF while reading replies");
+        self.filled += n;
+    }
+}
+
+#[inline]
+fn find_crlf(slice: &[u8], start: usize) -> Option<usize> {
+    let mut i = start;
+    let len = slice.len();
+    while i + 1 < len {
+        if slice[i] == b'\r' && slice[i + 1] == b'\n' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+#[inline]
+fn parse_usize_ascii(bytes: &[u8]) -> usize {
+    let mut n = 0usize;
+    for &b in bytes {
+        n = n * 10 + usize::from(b - b'0');
+    }
+    n
+}
+
+#[inline]
+fn parse_one_reply(slice: &[u8]) -> Option<(usize, u64)> {
+    let crlf = find_crlf(slice, 1)?;
+    match slice[0] {
+        b'+' | b':' => Some((crlf + 2, (crlf + 2) as u64)),
+        b'-' => panic!(
+            "server returned RESP error during benchmark: {}",
+            String::from_utf8_lossy(&slice[..crlf])
+        ),
+        b'$' => {
+            if crlf == 3 && slice[1] == b'-' && slice[2] == b'1' {
+                return Some((5, 0));
+            }
+            let n = parse_usize_ascii(&slice[1..crlf]);
+            let total = crlf + 2 + n + 2;
+            if total > slice.len() {
+                return None;
+            }
+            Some((total, n as u64))
+        }
+        other => panic!("unexpected RESP reply prefix byte 0x{other:02x}"),
+    }
+}
+
+fn parse_scan_reply(slice: &[u8]) -> Option<(usize, Vec<u8>, u64, u64)> {
+    let crlf0 = find_crlf(slice, 0)?;
+    assert_eq!(
+        slice[0],
+        b'*',
+        "expected SCAN array reply, got: {}",
+        String::from_utf8_lossy(&slice[..crlf0])
+    );
+    let mut off = crlf0 + 2;
+    // Cursor bulk string
+    if off >= slice.len() {
+        return None;
+    }
+    let crlf1 = find_crlf(slice, off)?;
+    assert_eq!(slice[off], b'$', "expected bulk string cursor");
+    let clen = parse_usize_ascii(&slice[off + 1..crlf1]);
+    let cstart = crlf1 + 2;
+    let cend = cstart + clen;
+    if cend + 2 > slice.len() {
+        return None;
+    }
+    let cursor = slice[cstart..cend].to_vec();
+    off = cend + 2;
+
+    // Keys array
+    if off >= slice.len() {
+        return None;
+    }
+    let crlf2 = find_crlf(slice, off)?;
+    assert_eq!(slice[off], b'*', "expected keys array");
+    let count = parse_usize_ascii(&slice[off + 1..crlf2]);
+    off = crlf2 + 2;
+
+    let mut key_bytes = 0u64;
+    for _ in 0..count {
+        if off >= slice.len() {
+            return None;
+        }
+        let crlf_k = find_crlf(slice, off)?;
+        assert_eq!(slice[off], b'$', "expected key bulk string");
+        let klen = parse_usize_ascii(&slice[off + 1..crlf_k]);
+        let next_off = crlf_k + 2 + klen + 2;
+        if next_off > slice.len() {
+            return None;
+        }
+        key_bytes = key_bytes.wrapping_add(klen as u64);
+        off = next_off;
+    }
+
+    Some((off, cursor, count as u64, key_bytes))
+}
+
+fn read_loadavg_1m() -> Option<f64> {
+    if let Ok(text) = std::fs::read_to_string("/proc/loadavg")
+        && let Some(first) = text.split_whitespace().next()
+        && let Ok(v) = first.parse::<f64>()
+    {
+        return Some(v);
+    }
+    None
+}
+
+fn populate(host: &str, ports: &[u16], n_keys: u64, conns: usize, val_len: usize) -> f64 {
+    let val = vec![b'x'; val_len];
+    let n_shards = ports.len() as u64;
+    let workers = if n_shards > 1 {
+        ports.len()
+    } else {
+        conns.clamp(1, 16)
+    };
+    let t0 = Instant::now();
+    let mut handles = Vec::with_capacity(workers);
+    for tid in 0..workers {
+        let port = ports[tid % ports.len()];
+        let addr_owned = format!("{host}:{port}");
+        let val_owned = val.clone();
+        let (start, step, limit) = if n_shards > 1 {
+            (tid as u64, n_shards, n_keys)
+        } else {
+            let per = n_keys.div_ceil(workers as u64);
+            let s = (tid as u64) * per;
+            let e = ((tid as u64 + 1) * per).min(n_keys);
+            (s, 1, e)
+        };
+        if start >= limit {
+            continue;
+        }
+        handles.push(thread::spawn(move || {
+            let mut stream = TcpStream::connect(&addr_owned).expect("connect for populate");
+            stream.set_nodelay(true).expect("set_nodelay");
+            let mut reader = ReplyReader::new();
+            let mut key = Vec::with_capacity(64);
+            let mut batch = Vec::with_capacity(16 * 1024);
+            let mut cur = start;
+            let pipe = 64usize;
+            while cur < limit {
+                batch.clear();
+                let mut count = 0usize;
+                while cur < limit && count < pipe {
+                    format_key(cur, &mut key);
+                    append_set(&key, &val_owned, &mut batch);
+                    cur += step;
+                    count += 1;
+                }
+                stream.write_all(&batch).expect("write populate batch");
+                let pop_bytes = reader.read_n_replies(&mut stream, count);
+                std::hint::black_box(pop_bytes);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().expect("populate thread panicked");
+    }
+    t0.elapsed().as_secs_f64()
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Workload {
+    Read100,
+    Rw95,
+    Rw95Zipf,
+    Rw50,
+    PrefixScan,
+}
+
+impl Workload {
+    fn parse(s: &str) -> Self {
+        match s {
+            "read100" => Self::Read100,
+            "rw95" => Self::Rw95,
+            "rw95_zipf" => Self::Rw95Zipf,
+            "rw50" => Self::Rw50,
+            "prefix_scan" => Self::PrefixScan,
+            other => panic!("unknown workload `{other}`"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Read100 => "read100",
+            Self::Rw95 => "rw95",
+            Self::Rw95Zipf => "rw95_zipf",
+            Self::Rw50 => "rw50",
+            Self::PrefixScan => "prefix_scan",
+        }
+    }
+}
+
+struct ReplicateResult {
+    qps: f64,
+    batch_p50_us: f64,
+    batch_p99_us: f64,
+    checksum: u64,
+}
+
+struct BenchParams<'a> {
+    host: &'a str,
+    ports: &'a [u16],
+    n_keys: u64,
+    conns: usize,
+    pipeline: usize,
+    total_ops: usize,
+    val_len: usize,
+}
+
+fn run_point_replicate(
+    params: &BenchParams<'_>,
+    write_pct: u64,
+    zipf: Option<Zipfian>,
+    rep_seed: u64,
+) -> ReplicateResult {
+    let barrier = Arc::new(Barrier::new(params.conns));
+    let val = vec![b'v'; params.val_len];
+    let ops_per_conn = (params.total_ops / params.conns).max(params.pipeline);
+    let batches_per_conn = ops_per_conn / params.pipeline;
+    let n_shards = params.ports.len() as u64;
+    let mut handles = Vec::with_capacity(params.conns);
+
+    for tid in 0..params.conns {
+        let port = params.ports[tid % params.ports.len()];
+        let addr_owned = format!("{}:{port}", params.host);
+        let bar = Arc::clone(&barrier);
+        let val_owned = val.clone();
+        let n_keys = params.n_keys;
+        let pipeline = params.pipeline;
+        let shard_idx = (tid as u64) % n_shards;
+        let shard_keys = if n_shards > 1 {
+            (n_keys - shard_idx).div_ceil(n_shards).max(1)
+        } else {
+            n_keys
+        };
+        let shard_zipf = zipf.map(|z| {
+            if n_shards > 1 {
+                Zipfian::new(shard_keys, z.theta)
+            } else {
+                z
+            }
+        });
+        handles.push(thread::spawn(move || {
+            let mut stream = TcpStream::connect(&addr_owned).expect("connect worker");
+            stream.set_nodelay(true).expect("set_nodelay");
+            let mut reader = ReplyReader::new();
+            let mut rng =
+                XorShift64(rep_seed ^ ((tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
+            let mut key = Vec::with_capacity(64);
+            let mut batch = Vec::with_capacity(pipeline * 128);
+            let mut latencies_ns: Vec<u64> = Vec::with_capacity(batches_per_conn);
+            let mut checksum = 0u64;
+
+            bar.wait();
+            let t0 = Instant::now();
+            for _ in 0..batches_per_conn {
+                batch.clear();
+                for _ in 0..pipeline {
+                    let r = rng.next();
+                    let id = if let Some(z) = shard_zipf {
+                        let rank = z.sample(&mut rng);
+                        let hashed = splitmix64(rank) % shard_keys;
+                        if n_shards > 1 {
+                            hashed * n_shards + shard_idx
+                        } else {
+                            hashed
+                        }
+                    } else if n_shards > 1 {
+                        (r % shard_keys) * n_shards + shard_idx
+                    } else {
+                        r % n_keys
+                    };
+                    format_key(id, &mut key);
+                    if write_pct > 0 && ((r >> 32) % 100) < write_pct {
+                        append_set(&key, &val_owned, &mut batch);
+                    } else {
+                        append_get(&key, &mut batch);
+                    }
+                }
+                let bt = Instant::now();
+                stream.write_all(&batch).expect("write pipeline");
+                checksum = checksum.wrapping_add(reader.read_n_replies(&mut stream, pipeline));
+                latencies_ns.push(bt.elapsed().as_nanos() as u64);
+            }
+            let elapsed = t0.elapsed().as_secs_f64();
+            (elapsed, latencies_ns, checksum)
+        }));
+    }
+
+    let mut max_elapsed = 0.0f64;
+    let mut all_lats_ns: Vec<u64> = Vec::with_capacity(params.conns * batches_per_conn);
+    let mut total_checksum = 0u64;
+    for h in handles {
+        let (elapsed, lats, cs) = h.join().expect("worker panicked");
+        if elapsed > max_elapsed {
+            max_elapsed = elapsed;
+        }
+        all_lats_ns.extend_from_slice(&lats);
+        total_checksum = total_checksum.wrapping_add(cs);
+    }
+
+    all_lats_ns.sort_unstable();
+    let total_ops = (params.conns * batches_per_conn * params.pipeline) as f64;
+    ReplicateResult {
+        qps: total_ops / max_elapsed,
+        batch_p50_us: percentile_sorted(&all_lats_ns, 50.0) as f64 / 1000.0,
+        batch_p99_us: percentile_sorted(&all_lats_ns, 99.0) as f64 / 1000.0,
+        checksum: total_checksum,
+    }
+}
+
+/// Runs a complete `SCAN <cursor> MATCH org:0000:* COUNT 100` sweep across all
+/// configured shards in parallel, returning total keys/sec, wall latency (ms),
+/// and total keys matched.
+fn run_prefix_scan_replicate(params: &BenchParams<'_>) -> (f64, f64, u64, u64) {
+    let barrier = Arc::new(Barrier::new(params.ports.len()));
+    let mut handles = Vec::with_capacity(params.ports.len());
+    for &port in params.ports {
+        let addr_owned = format!("{}:{port}", params.host);
+        let bar = Arc::clone(&barrier);
+        handles.push(thread::spawn(move || {
+            let mut stream = TcpStream::connect(&addr_owned).expect("connect scan");
+            stream.set_nodelay(true).expect("set_nodelay");
+            let mut reader = ReplyReader::new();
+            let mut cursor = b"0".to_vec();
+            let mut cmd = Vec::with_capacity(128);
+            let mut keys = 0u64;
+            let mut bytes = 0u64;
+
+            bar.wait();
+            let t0 = Instant::now();
+            loop {
+                cmd.clear();
+                write!(cmd, "*6\r\n$4\r\nSCAN\r\n${}\r\n", cursor.len()).expect("format SCAN");
+                cmd.extend_from_slice(&cursor);
+                cmd.extend_from_slice(
+                    b"\r\n$5\r\nMATCH\r\n$10\r\norg:0000:*\r\n$5\r\nCOUNT\r\n$3\r\n100\r\n",
+                );
+                stream.write_all(&cmd).expect("write SCAN");
+                let (next_cursor, kcount, kbytes) = reader.read_scan_reply(&mut stream);
+                keys += kcount;
+                bytes = bytes.wrapping_add(kbytes);
+                if next_cursor.as_slice() == b"0" {
+                    break;
+                }
+                cursor = next_cursor;
+            }
+            (t0.elapsed().as_secs_f64(), keys, bytes)
+        }));
+    }
+
+    let mut max_secs = 0.0f64;
+    let mut total_keys = 0u64;
+    let mut total_bytes = 0u64;
+    for h in handles {
+        let (secs, k, b) = h.join().expect("scan worker panicked");
+        if secs > max_secs {
+            max_secs = secs;
+        }
+        total_keys += k;
+        total_bytes = total_bytes.wrapping_add(b);
+    }
+    let keys_per_sec = (total_keys as f64) / max_secs;
+    (keys_per_sec, max_secs * 1000.0, total_keys, total_bytes)
+}
+
+fn main() {
+    let args: Vec<String> = env::args().collect();
+    let mut host = "127.0.0.1".to_string();
+    let mut ports: Vec<u16> = vec![6379];
+    let mut n_keys: u64 = 1_000_000;
+    let mut conns: usize = 32;
+    let mut pipeline: usize = 16;
+    let mut total_ops: usize = 3_200_000;
+    let mut replicates: usize = 5;
+    let mut val_len: usize = 64;
+    let mut populate_only = false;
+    let mut skip_populate = false;
+    let mut workload = Workload::Read100;
+
+    let mut i = 1;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--host" => {
+                i += 1;
+                host = args[i].clone();
+            }
+            "--port" => {
+                i += 1;
+                ports = vec![args[i].parse().expect("port")];
+            }
+            "--ports" => {
+                i += 1;
+                ports = args[i]
+                    .split(',')
+                    .map(|p| p.trim().parse::<u16>().expect("port in --ports"))
+                    .collect();
+                assert!(!ports.is_empty(), "--ports must not be empty");
+            }
+            "--n-keys" => {
+                i += 1;
+                n_keys = args[i].parse().expect("n-keys");
+            }
+            "--conns" => {
+                i += 1;
+                conns = args[i].parse().expect("conns");
+            }
+            "--pipeline" => {
+                i += 1;
+                pipeline = args[i].parse().expect("pipeline");
+            }
+            "--total-ops" => {
+                i += 1;
+                total_ops = args[i].parse().expect("total-ops");
+            }
+            "--replicates" => {
+                i += 1;
+                replicates = args[i].parse().expect("replicates");
+            }
+            "--value-bytes" => {
+                i += 1;
+                val_len = args[i].parse().expect("value-bytes");
+            }
+            "--populate-only" => populate_only = true,
+            "--skip-populate" => skip_populate = true,
+            "--workload" => {
+                i += 1;
+                workload = Workload::parse(&args[i]);
+            }
+            other => panic!("unknown argument: {other}"),
+        }
+        i += 1;
+    }
+
+    let load_before = read_loadavg_1m().unwrap_or(-1.0);
+    if populate_only {
+        let pop_secs = populate(&host, &ports, n_keys, conns, val_len);
+        let load_after = read_loadavg_1m().unwrap_or(-1.0);
+        println!(
+            "{{\"n_keys\":{n_keys},\"shards\":{},\"value_bytes\":{val_len},\"populate_secs\":{pop_secs:.3},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2}}}",
+            ports.len()
+        );
+        return;
+    }
+
+    if !skip_populate {
+        let pop_secs = populate(&host, &ports, n_keys, conns, val_len);
+        assert!(
+            pop_secs >= 0.0,
+            "populate elapsed time must be non-negative"
+        );
+    }
+
+    let params = BenchParams {
+        host: &host,
+        ports: &ports,
+        n_keys,
+        conns,
+        pipeline,
+        total_ops,
+        val_len,
+    };
+
+    if workload == Workload::PrefixScan {
+        let mut sweep_ms = Vec::with_capacity(replicates);
+        let mut kps = Vec::with_capacity(replicates);
+        let mut total_keys = 0u64;
+        let mut checksum = 0u64;
+        // 1 warmup sweep
+        let warmup = run_prefix_scan_replicate(&params);
+        assert!(warmup.2 > 0, "warmup prefix scan matched zero keys");
+        for _ in 0..replicates {
+            let (keys_per_sec, ms, keys, bytes) = run_prefix_scan_replicate(&params);
+            kps.push(keys_per_sec);
+            sweep_ms.push(ms);
+            total_keys = keys;
+            checksum = checksum.wrapping_add(bytes);
+        }
+        let load_after = read_loadavg_1m().unwrap_or(-1.0);
+        let ms_ci = bca_ci_95(&sweep_ms, 2_000, 0xA11CE);
+        let kps_ci = bca_ci_95(&kps, 2_000, 0xB0B0);
+        println!(
+            "{{\"workload\":\"prefix_scan\",\"n_keys\":{n_keys},\"shards\":{},\"replicates\":{replicates},\"keys_matched\":{total_keys},\"sweep_ms_mean\":{:.3},\"sweep_ms_ci95_lo\":{:.3},\"sweep_ms_ci95_hi\":{:.3},\"keys_per_sec_mean\":{:.1},\"keys_per_sec_ci95_lo\":{:.1},\"keys_per_sec_ci95_hi\":{:.1},\"replicates_ms\":{sweep_ms:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
+            ports.len(),
+            ms_ci.mean,
+            ms_ci.ci_low,
+            ms_ci.ci_high,
+            kps_ci.mean,
+            kps_ci.ci_low,
+            kps_ci.ci_high
+        );
+        return;
+    }
+
+    let (write_pct, zipf) = match workload {
+        Workload::Read100 => (0, None),
+        Workload::Rw95 => (5, None),
+        Workload::Rw95Zipf => (5, Some(Zipfian::new(n_keys, 0.99))),
+        Workload::Rw50 => (50, None),
+        Workload::PrefixScan => unreachable!(),
+    };
+
+    // 1 warmup replicate (not recorded)
+    let warmup = run_point_replicate(&params, write_pct, zipf, 0x9999_0000);
+    assert!(warmup.qps > 0.0, "warmup replicate recorded zero QPS");
+
+    let mut qps_samples = Vec::with_capacity(replicates);
+    let mut p50_samples = Vec::with_capacity(replicates);
+    let mut p99_samples = Vec::with_capacity(replicates);
+    let mut checksum = 0u64;
+    for r in 0..replicates {
+        let res = run_point_replicate(
+            &params,
+            write_pct,
+            zipf,
+            0xCAFE_BABE_0000_0000u64 ^ ((r as u64 + 1) * 0x517c_c1b7_2722_0a95),
+        );
+        qps_samples.push(res.qps);
+        p50_samples.push(res.batch_p50_us);
+        p99_samples.push(res.batch_p99_us);
+        checksum = checksum.wrapping_add(res.checksum);
+    }
+    let load_after = read_loadavg_1m().unwrap_or(-1.0);
+    let qps_ci = bca_ci_95(&qps_samples, 2_000, 0x1234_5678);
+    let p50_ci = bca_ci_95(&p50_samples, 2_000, 0x2345_6789);
+    let p99_ci = bca_ci_95(&p99_samples, 2_000, 0x3456_789A);
+
+    println!(
+        "{{\"workload\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"replicates_qps\":{qps_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
+        workload.name(),
+        ports.len(),
+        qps_ci.mean,
+        qps_ci.ci_low,
+        qps_ci.ci_high,
+        p50_ci.mean,
+        p99_ci.mean,
+        p99_ci.ci_low,
+        p99_ci.ci_high
+    );
+}
