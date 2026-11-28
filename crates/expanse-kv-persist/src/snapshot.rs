@@ -14,6 +14,9 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static SNAP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use crate::crc64::Crc64;
 
@@ -311,7 +314,8 @@ where
         || "snapshot".to_string(),
         |s| s.to_string_lossy().into_owned(),
     );
-    tmp_name.push_str(&format!(".{}.tmp", std::process::id()));
+    let seq = SNAP_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    tmp_name.push_str(&format!(".{}.{seq}.tmp", std::process::id()));
     let tmp_path = target.with_file_name(tmp_name);
 
     let file = OpenOptions::new()

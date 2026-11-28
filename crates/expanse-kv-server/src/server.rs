@@ -270,6 +270,46 @@ impl RunningServer {
     }
 }
 
+/// Maximum unread query buffer permitted before a client authenticates.
+const MAX_PRE_AUTH_QUERY_BYTES: usize = 64 * 1024;
+/// Maximum unread query buffer permitted for an authenticated connection.
+const MAX_AUTH_QUERY_BYTES: usize = 16 * 1024 * 1024;
+/// Flush reply buffer whenever it reaches 1 MiB to keep memory bounded.
+const REPLY_FLUSH_THRESHOLD_BYTES: usize = 1024 * 1024;
+
+/// Quick O(1) lower-bound check on the byte length of the leading RESP frame
+/// so large incomplete bulk strings arriving in small TCP chunks avoid
+/// quadratic re-parsing.
+#[inline]
+fn frame_definitely_incomplete(input: &[u8]) -> bool {
+    if input.len() < 4 || input[0] != b'*' {
+        return false;
+    }
+    let Some(crlf1) = input.iter().take(24).position(|&b| b == b'\n') else {
+        return false;
+    };
+    let pos = crlf1 + 1;
+    if pos + 4 > input.len() || input[pos] != b'$' {
+        return false;
+    }
+    let Some(rel_nl) = input[pos..].iter().take(24).position(|&b| b == b'\n') else {
+        return false;
+    };
+    let mut bulk_len = 0usize;
+    let digits = &input[pos + 1..pos + rel_nl];
+    let digits = digits.strip_suffix(b"\r").unwrap_or(digits);
+    if digits.is_empty() || !digits.iter().all(u8::is_ascii_digit) {
+        return false;
+    }
+    for &b in digits {
+        bulk_len = bulk_len
+            .saturating_mul(10)
+            .saturating_add(usize::from(b - b'0'));
+    }
+    let min_needed = pos + rel_nl + 1 + bulk_len + 2;
+    input.len() < min_needed
+}
+
 #[inline]
 fn process_accum_batch(
     accum: &mut Vec<u8>,
@@ -287,6 +327,9 @@ fn process_accum_batch(
         // Lazily allocated: stays zero-alloc on the fast GET/SET paths.
         let mut args: Vec<&[u8]> = Vec::new();
         while offset < accum.len() {
+            if write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES {
+                break;
+            }
             let slice = &accum[offset..];
             if conn.authenticated && !conn.in_multi {
                 if let Some((key, consumed)) = try_parse_fast_get(slice) {
@@ -341,6 +384,10 @@ fn process_accum_batch(
                 }
             }
 
+            if frame_definitely_incomplete(slice) {
+                break;
+            }
+
             match parse_command_into(slice, &mut args, limits) {
                 Ok(CommandStatus::Complete { consumed }) => {
                     state.handle_command(&args, conn, reader, write_buf);
@@ -383,6 +430,18 @@ async fn handle_tcp_conn(mut stream: TcpStream, state: Arc<ServerState>, conn_id
     let mut local_write_bytes = 0u64;
 
     loop {
+        let max_query = if conn.authenticated {
+            MAX_AUTH_QUERY_BYTES
+        } else {
+            MAX_PRE_AUTH_QUERY_BYTES
+        };
+        if accum.len() > max_query {
+            state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            let _write_res = stream
+                .write_all(b"-ERR max query buffer exceeded\r\n")
+                .await;
+            break;
+        }
         if accum.capacity() - accum.len() < 4096 {
             accum.reserve(64 * 1024);
         }
@@ -391,33 +450,57 @@ async fn handle_tcp_conn(mut stream: TcpStream, state: Arc<ServerState>, conn_id
             Ok(n) => n,
         };
         local_read_bytes += n as u64;
+        if accum.len() > max_query {
+            state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            let _write_res = stream
+                .write_all(b"-ERR max query buffer exceeded\r\n")
+                .await;
+            break;
+        }
 
-        let protocol_error = process_accum_batch(
-            &mut accum,
-            &mut write_buf,
-            &state,
-            &mut conn,
-            &mut reader,
-            limits,
-            &mut local_cmds,
-        );
+        let mut protocol_error;
+        let mut io_error = false;
+        loop {
+            let before_len = accum.len();
+            protocol_error = process_accum_batch(
+                &mut accum,
+                &mut write_buf,
+                &state,
+                &mut conn,
+                &mut reader,
+                limits,
+                &mut local_cmds,
+            );
 
-        if !write_buf.is_empty() {
-            match stream.try_write(&write_buf) {
-                Ok(written) if written == write_buf.len() => {}
-                Ok(written) => {
-                    if stream.write_all(&write_buf[written..]).await.is_err() {
+            if !write_buf.is_empty() {
+                match stream.try_write(&write_buf) {
+                    Ok(written) if written == write_buf.len() => {}
+                    Ok(written) => {
+                        if stream.write_all(&write_buf[written..]).await.is_err() {
+                            io_error = true;
+                            break;
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        if stream.write_all(&write_buf).await.is_err() {
+                            io_error = true;
+                            break;
+                        }
+                    }
+                    Err(_) => {
+                        io_error = true;
                         break;
                     }
                 }
-                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                    if stream.write_all(&write_buf).await.is_err() {
-                        break;
-                    }
-                }
-                Err(_) => break,
+                local_write_bytes += write_buf.len() as u64;
             }
-            local_write_bytes += write_buf.len() as u64;
+            if protocol_error || conn.should_close || accum.is_empty() || accum.len() == before_len
+            {
+                break;
+            }
+        }
+        if io_error {
+            break;
         }
 
         if local_cmds >= 1024 {
@@ -483,6 +566,18 @@ where
     let mut local_write_bytes = 0u64;
 
     loop {
+        let max_query = if conn.authenticated {
+            MAX_AUTH_QUERY_BYTES
+        } else {
+            MAX_PRE_AUTH_QUERY_BYTES
+        };
+        if accum.len() > max_query {
+            state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            let _write_res = stream
+                .write_all(b"-ERR max query buffer exceeded\r\n")
+                .await;
+            break;
+        }
         if accum.capacity() - accum.len() < 4096 {
             accum.reserve(64 * 1024);
         }
@@ -491,22 +586,42 @@ where
             Ok(n) => n,
         };
         local_read_bytes += n as u64;
+        if accum.len() > max_query {
+            state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            let _write_res = stream
+                .write_all(b"-ERR max query buffer exceeded\r\n")
+                .await;
+            break;
+        }
 
-        let protocol_error = process_accum_batch(
-            &mut accum,
-            &mut write_buf,
-            &state,
-            &mut conn,
-            &mut reader,
-            limits,
-            &mut local_cmds,
-        );
+        let mut protocol_error;
+        let mut io_error = false;
+        loop {
+            let before_len = accum.len();
+            protocol_error = process_accum_batch(
+                &mut accum,
+                &mut write_buf,
+                &state,
+                &mut conn,
+                &mut reader,
+                limits,
+                &mut local_cmds,
+            );
 
-        if !write_buf.is_empty() {
-            if stream.write_all(&write_buf).await.is_err() {
+            if !write_buf.is_empty() {
+                if stream.write_all(&write_buf).await.is_err() {
+                    io_error = true;
+                    break;
+                }
+                local_write_bytes += write_buf.len() as u64;
+            }
+            if protocol_error || conn.should_close || accum.is_empty() || accum.len() == before_len
+            {
                 break;
             }
-            local_write_bytes += write_buf.len() as u64;
+        }
+        if io_error {
+            break;
         }
 
         if local_cmds >= 1024 {

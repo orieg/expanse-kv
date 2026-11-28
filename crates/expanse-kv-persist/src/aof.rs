@@ -11,7 +11,10 @@ use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static AOF_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 use expanse_kv_core::resp::{
     CommandStatus, ParseLimits, RespError, encode_array_header, encode_bulk_string,
@@ -309,7 +312,13 @@ where
     let truncated_tail_bytes = buf.len() as u64;
     drop(reader);
 
-    if truncate_incomplete_tail && truncated_tail_bytes > 0 {
+    if truncated_tail_bytes > 0 {
+        if !truncate_incomplete_tail || tail_contains_subsequent_frame(&buf) {
+            return Err(AofError::Protocol {
+                offset: bytes_consumed,
+                error: RespError::InvalidLength,
+            });
+        }
         let f = OpenOptions::new().write(true).open(path_ref)?;
         f.set_len(bytes_consumed)?;
         f.sync_all()?;
@@ -320,6 +329,32 @@ where
         bytes_consumed,
         truncated_tail_bytes,
     })
+}
+
+/// Detects whether an incomplete AOF tail contains a subsequent RESP multibulk
+/// header (`\r\n*<digits>\r\n$`), which indicates mid-file corruption (e.g. an
+/// inflated bulk length) rather than a single torn command at EOF.
+fn tail_contains_subsequent_frame(buf: &[u8]) -> bool {
+    let mut i = 0usize;
+    while i + 5 < buf.len() {
+        if buf[i] == b'\r' && buf[i + 1] == b'\n' && buf[i + 2] == b'*' {
+            let mut j = i + 3;
+            let digit_start = j;
+            while j < buf.len() && buf[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > digit_start
+                && j + 2 < buf.len()
+                && buf[j] == b'\r'
+                && buf[j + 1] == b'\n'
+                && buf[j + 2] == b'$'
+            {
+                return true;
+            }
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Atomically rewrites `target_path` by writing all compacted commands yielded
@@ -339,7 +374,8 @@ where
     let mut tmp_name = target
         .file_name()
         .map_or_else(|| "aof".to_string(), |s| s.to_string_lossy().into_owned());
-    tmp_name.push_str(&format!(".rewrite.{}.tmp", std::process::id()));
+    let seq = AOF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    tmp_name.push_str(&format!(".rewrite.{}.{seq}.tmp", std::process::id()));
     let tmp_path = target.with_file_name(tmp_name);
 
     let file = OpenOptions::new()

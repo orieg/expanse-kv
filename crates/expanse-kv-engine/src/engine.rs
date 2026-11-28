@@ -13,6 +13,10 @@ use expanse_trie::domain::escape_encode;
 use expanse_trie::strmap::NulFreeStr;
 use expanse_trie::sync::{StrReader, SyncExpanseOrderedBytesMap, SyncExpanseSet};
 
+/// Maximum number of items returned by a single `SCAN` or `HSCAN` page,
+/// preventing client-controlled `COUNT` values from causing OOM aborts.
+pub const MAX_SCAN_COUNT: usize = 10_000;
+
 /// Fast word-at-a-time 64-bit key hash for shard routing (`P` power of 2).
 #[inline]
 fn shard_for_key(key: &[u8], shard_mask: usize) -> usize {
@@ -1111,6 +1115,7 @@ impl Engine {
     /// Never holds a reclamation epoch pin across calls (`AGENTS.md` §2.5).
     #[must_use]
     pub fn scan(&self, cursor: Option<&[u8]>, prefix: &[u8], count: usize) -> ScanPage<Vec<u8>> {
+        let count = count.clamp(1, MAX_SCAN_COUNT);
         let mut full_prefix = Vec::with_capacity(1 + prefix.len());
         full_prefix.push(PREFIX_STRING);
         full_prefix.extend_from_slice(prefix);
@@ -1423,6 +1428,7 @@ impl Engine {
         cursor: Option<&[u8]>,
         count: usize,
     ) -> Result<ScanPage<FieldValuePair>, EngineError> {
+        let count = count.clamp(1, MAX_SCAN_COUNT);
         match self.key_type(key) {
             None => {
                 return Ok(ScanPage {

@@ -666,3 +666,152 @@ fn tcp_snapshot_save_restart_bgrewriteaof_and_zrange_bylex() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn peer_review_batch1_regressions_scan_count_aof_snap_buffer_and_crlf() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-batch1-test-{}", std::process::id()));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let snap_path = tmp_dir.join("dump.ekvs");
+    let aof_path = tmp_dir.join("appendonly.aof");
+
+    let rt = build_rt();
+    rt.block_on(async {
+        // 1. P0 #1 (SCAN COUNT DoS) + P0 #2 (Snapshot+AOF double-apply) + P2 (CRLF injection)
+        {
+            let cfg = ServerConfig {
+                port: 0,
+                snapshot_path: Some(snap_path.clone()),
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(
+                send_and_recv(&mut client, &[b"INCR", b"ctr"]).await,
+                b":1\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"INCR", b"ctr"]).await,
+                b":2\r\n"
+            );
+            assert_eq!(
+                send_and_recv(&mut client, &[b"INCR", b"ctr"]).await,
+                b":3\r\n"
+            );
+
+            // P0 #1: huge COUNT must not abort or panic
+            let scan_huge = send_and_recv(
+                &mut client,
+                &[b"SCAN", b"0", b"COUNT", b"100000000000000000"],
+            )
+            .await;
+            assert!(scan_huge.starts_with(b"*2\r\n"));
+            let scan_max = send_and_recv(
+                &mut client,
+                &[b"SCAN", b"0", b"COUNT", b"18446744073709551615"],
+            )
+            .await;
+            assert!(scan_max.starts_with(b"*2\r\n"));
+
+            // P2: CRLF in unknown command name must not inject a second RESP reply
+            let crlf_reply = send_and_recv(&mut client, &[b"BAD\r\n+INJECTED"]).await;
+            assert!(crlf_reply.starts_with(b"-ERR unknown command"));
+            assert_eq!(
+                crlf_reply.windows(2).filter(|w| *w == b"\r\n").count(),
+                1,
+                "CRLF injection produced multiple lines: {:?}",
+                String::from_utf8_lossy(&crlf_reply)
+            );
+
+            // Save snapshot while AOF is also enabled
+            assert_eq!(send_and_recv(&mut client, &[b"SAVE"]).await, b"+OK\r\n");
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        // 2. Restart with BOTH snapshot and AOF configured: ctr MUST be 3 (never 6!)
+        {
+            let cfg = ServerConfig {
+                port: 0,
+                snapshot_path: Some(snap_path.clone()),
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            assert_eq!(
+                send_and_recv(&mut client, &[b"GET", b"ctr"]).await,
+                b"$1\r\n3\r\n"
+            );
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        }
+
+        // 3. P0 #3: inflated bulk length mid-AOF must fail loud instead of silently truncating
+        {
+            let mut raw = Vec::new();
+            raw.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$1\r\na\r\n$1\r\n1\r\n");
+            raw.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$1\r\nb\r\n$99999\r\n2\r\n");
+            raw.extend_from_slice(b"*3\r\n$3\r\nSET\r\n$1\r\nc\r\n$1\r\n3\r\n");
+            let bad_aof = tmp_dir.join("corrupt.aof");
+            std::fs::write(&bad_aof, &raw).unwrap();
+            let cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(bad_aof.clone()),
+                ..ServerConfig::default()
+            };
+            let err = RunningServer::bind(&cfg).await;
+            assert!(
+                err.is_err(),
+                "corrupt mid-AOF bulk length must fail startup"
+            );
+            assert_eq!(
+                std::fs::metadata(&bad_aof).unwrap().len(),
+                raw.len() as u64,
+                "corrupt AOF must not be silently truncated"
+            );
+        }
+
+        // 4. P1 #9: pre-auth query buffer cap rejects oversized unauthenticated payloads
+        {
+            let cfg = ServerConfig {
+                port: 0,
+                requirepass: Some("secret".to_string()),
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let huge = vec![b'A'; 80 * 1024];
+            client.write_all(&huge).await.unwrap();
+            let mut reply = vec![0u8; 256];
+            let n = client.read(&mut reply).await.unwrap();
+            assert!(
+                reply[..n].starts_with(b"-ERR max query buffer exceeded"),
+                "unexpected pre-auth reply: {:?}",
+                String::from_utf8_lossy(&reply[..n])
+            );
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        }
+    });
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
