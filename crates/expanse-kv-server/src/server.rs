@@ -203,7 +203,7 @@ impl RunningServer {
                                             .fetch_sub(1, Ordering::Relaxed);
                                     }
                                 },
-                                None => handle_resp_conn(stream, st, conn_id).await,
+                                None => handle_tcp_conn(stream, st, conn_id).await,
                             }
                         });
                     }
@@ -270,19 +270,113 @@ impl RunningServer {
     }
 }
 
-async fn handle_resp_conn<S>(mut stream: S, state: Arc<ServerState>, conn_id: u64)
-where
-    S: AsyncRead + AsyncWrite + Unpin,
-{
+#[inline]
+fn process_accum_batch(
+    accum: &mut Vec<u8>,
+    write_buf: &mut Vec<u8>,
+    state: &ServerState,
+    conn: &mut ConnState,
+    reader: &mut expanse_kv_engine::EngineReader<'_>,
+    limits: ParseLimits,
+    local_cmds: &mut u64,
+) -> bool {
+    write_buf.clear();
+    let mut offset = 0usize;
+    let mut protocol_error = false;
+    {
+        // Lazily allocated: stays zero-alloc on the fast GET/SET paths.
+        let mut args: Vec<&[u8]> = Vec::new();
+        while offset < accum.len() {
+            let slice = &accum[offset..];
+            if conn.authenticated && !conn.in_multi {
+                if let Some((key, consumed)) = try_parse_fast_get(slice) {
+                    match state.engine.get_resp_with_reader(
+                        reader,
+                        key,
+                        write_buf,
+                        encode_bulk_string,
+                    ) {
+                        Ok(true) => {}
+                        Ok(false) => {
+                            if conn.resp3 {
+                                encode_null(write_buf);
+                            } else {
+                                encode_null_bulk(write_buf);
+                            }
+                        }
+                        Err(e) => {
+                            state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            let msg = e.to_string();
+                            encode_simple_error(msg.as_bytes(), write_buf);
+                        }
+                    }
+                    *local_cmds += 1;
+                    offset += consumed;
+                    continue;
+                }
+                if state.aof.is_none()
+                    && let Some((key, val, consumed)) = try_parse_fast_set(slice)
+                {
+                    match state
+                        .engine
+                        .set_with_reader(reader, key, val, SetOptions::default())
+                    {
+                        Ok((true, _)) => encode_simple_string(b"OK", write_buf),
+                        Ok((false, _)) => {
+                            if conn.resp3 {
+                                encode_null(write_buf);
+                            } else {
+                                encode_null_bulk(write_buf);
+                            }
+                        }
+                        Err(e) => {
+                            state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            let msg = e.to_string();
+                            encode_simple_error(msg.as_bytes(), write_buf);
+                        }
+                    }
+                    *local_cmds += 1;
+                    offset += consumed;
+                    continue;
+                }
+            }
+
+            match parse_command_into(slice, &mut args, limits) {
+                Ok(CommandStatus::Complete { consumed }) => {
+                    state.handle_command(&args, conn, reader, write_buf);
+                    *local_cmds += 1;
+                    offset += consumed;
+                    if conn.should_close {
+                        break;
+                    }
+                }
+                Ok(CommandStatus::Incomplete) => break,
+                Err(e) => {
+                    state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    let msg = format!("ERR Protocol error: {e}");
+                    encode_simple_error(msg.as_bytes(), write_buf);
+                    protocol_error = true;
+                    break;
+                }
+            }
+        }
+    }
+
+    if offset == accum.len() {
+        accum.clear();
+    } else if offset > 0 {
+        accum.drain(..offset);
+    }
+    protocol_error
+}
+
+async fn handle_tcp_conn(mut stream: TcpStream, state: Arc<ServerState>, conn_id: u64) {
     let limits = ParseLimits::default();
     let mut conn = ConnState::new(state.requirepass.is_none());
     conn.id = conn_id;
 
     let mut accum: Vec<u8> = Vec::with_capacity(64 * 1024);
     let mut write_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
-    // Single reusable optimistic reader per connection: registers once on
-    // connect and drops on disconnect, holding zero epoch pins when idle
-    // (AGENTS.md §2.5).
     let mut reader = state.engine.reader();
     let mut local_cmds = 0u64;
     let mut local_read_bytes = 0u64;
@@ -298,92 +392,115 @@ where
         };
         local_read_bytes += n as u64;
 
-        write_buf.clear();
-        let mut offset = 0usize;
-        let mut protocol_error = false;
-        {
-            // Lazily allocated: stays zero-alloc on the fast GET/SET paths.
-            let mut args: Vec<&[u8]> = Vec::new();
-            while offset < accum.len() {
-                let slice = &accum[offset..];
-                if conn.authenticated && !conn.in_multi {
-                    if let Some((key, consumed)) = try_parse_fast_get(slice) {
-                        match state.engine.get_with_reader(&mut reader, key, |v| {
-                            encode_bulk_string(v, &mut write_buf);
-                        }) {
-                            Ok(Some(())) => {}
-                            Ok(None) => {
-                                if conn.resp3 {
-                                    encode_null(&mut write_buf);
-                                } else {
-                                    encode_null_bulk(&mut write_buf);
-                                }
-                            }
-                            Err(e) => {
-                                state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                                let msg = e.to_string();
-                                encode_simple_error(msg.as_bytes(), &mut write_buf);
-                            }
-                        }
-                        local_cmds += 1;
-                        offset += consumed;
-                        continue;
-                    }
-                    if state.aof.is_none()
-                        && let Some((key, val, consumed)) = try_parse_fast_set(slice)
-                    {
-                        match state.engine.set_with_reader(
-                            &mut reader,
-                            key,
-                            val,
-                            SetOptions::default(),
-                        ) {
-                            Ok((true, _)) => encode_simple_string(b"OK", &mut write_buf),
-                            Ok((false, _)) => {
-                                if conn.resp3 {
-                                    encode_null(&mut write_buf);
-                                } else {
-                                    encode_null_bulk(&mut write_buf);
-                                }
-                            }
-                            Err(e) => {
-                                state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                                let msg = e.to_string();
-                                encode_simple_error(msg.as_bytes(), &mut write_buf);
-                            }
-                        }
-                        local_cmds += 1;
-                        offset += consumed;
-                        continue;
-                    }
-                }
+        let protocol_error = process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        );
 
-                match parse_command_into(slice, &mut args, limits) {
-                    Ok(CommandStatus::Complete { consumed }) => {
-                        state.handle_command(&args, &mut conn, &mut reader, &mut write_buf);
-                        local_cmds += 1;
-                        offset += consumed;
-                        if conn.should_close {
-                            break;
-                        }
-                    }
-                    Ok(CommandStatus::Incomplete) => break,
-                    Err(e) => {
-                        state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        let msg = format!("ERR Protocol error: {e}");
-                        encode_simple_error(msg.as_bytes(), &mut write_buf);
-                        protocol_error = true;
+        if !write_buf.is_empty() {
+            match stream.try_write(&write_buf) {
+                Ok(written) if written == write_buf.len() => {}
+                Ok(written) => {
+                    if stream.write_all(&write_buf[written..]).await.is_err() {
                         break;
                     }
                 }
+                Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    if stream.write_all(&write_buf).await.is_err() {
+                        break;
+                    }
+                }
+                Err(_) => break,
             }
+            local_write_bytes += write_buf.len() as u64;
         }
 
-        if offset == accum.len() {
-            accum.clear();
-        } else if offset > 0 {
-            accum.drain(..offset);
+        if local_cmds >= 1024 {
+            state
+                .metrics
+                .commands_total
+                .fetch_add(local_cmds, Ordering::Relaxed);
+            state
+                .metrics
+                .read_bytes_total
+                .fetch_add(local_read_bytes, Ordering::Relaxed);
+            state
+                .metrics
+                .write_bytes_total
+                .fetch_add(local_write_bytes, Ordering::Relaxed);
+            local_cmds = 0;
+            local_read_bytes = 0;
+            local_write_bytes = 0;
         }
+
+        if protocol_error || conn.should_close {
+            break;
+        }
+    }
+
+    if local_cmds > 0 {
+        state
+            .metrics
+            .commands_total
+            .fetch_add(local_cmds, Ordering::Relaxed);
+    }
+    if local_read_bytes > 0 {
+        state
+            .metrics
+            .read_bytes_total
+            .fetch_add(local_read_bytes, Ordering::Relaxed);
+    }
+    if local_write_bytes > 0 {
+        state
+            .metrics
+            .write_bytes_total
+            .fetch_add(local_write_bytes, Ordering::Relaxed);
+    }
+    state
+        .metrics
+        .connections_active
+        .fetch_sub(1, Ordering::Relaxed);
+}
+
+async fn handle_resp_conn<S>(mut stream: S, state: Arc<ServerState>, conn_id: u64)
+where
+    S: AsyncRead + AsyncWrite + Unpin,
+{
+    let limits = ParseLimits::default();
+    let mut conn = ConnState::new(state.requirepass.is_none());
+    conn.id = conn_id;
+
+    let mut accum: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut write_buf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut reader = state.engine.reader();
+    let mut local_cmds = 0u64;
+    let mut local_read_bytes = 0u64;
+    let mut local_write_bytes = 0u64;
+
+    loop {
+        if accum.capacity() - accum.len() < 4096 {
+            accum.reserve(64 * 1024);
+        }
+        let n = match stream.read_buf(&mut accum).await {
+            Ok(0) | Err(_) => break,
+            Ok(n) => n,
+        };
+        local_read_bytes += n as u64;
+
+        let protocol_error = process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        );
 
         if !write_buf.is_empty() {
             if stream.write_all(&write_buf).await.is_err() {
@@ -392,8 +509,6 @@ where
             local_write_bytes += write_buf.len() as u64;
         }
 
-        // Flush per-connection counters periodically (every 1024 commands) to
-        // keep global atomic contention near zero while keeping /metrics live.
         if local_cmds >= 1024 {
             state
                 .metrics
