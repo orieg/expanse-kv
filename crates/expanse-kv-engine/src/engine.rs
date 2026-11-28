@@ -1945,6 +1945,120 @@ impl Engine {
             _ => Err(EngineError::WrongType),
         }
     }
+
+    /// Returns all sorted set-bit offsets for a sparse bitmap key (for snapshot
+    /// serialization and AOF rewrite).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::WrongType`] if `key` is not a sparse bitmap.
+    pub fn bitmap_set_offsets(&self, key: &[u8]) -> Result<Vec<u64>, EngineError> {
+        let mut kbuf = Vec::new();
+        encode_string_key(key, &mut kbuf);
+        let Some(handle) = self.shard_for(key).data.reader().get(&kbuf) else {
+            return Ok(Vec::new());
+        };
+        let Some(entry) = self.slab.get(handle) else {
+            return Ok(Vec::new());
+        };
+        if self.is_expired(&entry) {
+            return Ok(Vec::new());
+        }
+        let SlotPayload::BitmapHeader { id, .. } = entry.payload else {
+            return Err(EngineError::WrongType);
+        };
+        let lo = u64::from(id) << 32;
+        let hi = (u64::from(id) + 1) << 32;
+        let mut out = Vec::new();
+        let reader = self.bitmaps.reader();
+        let mut cur = reader.next_at_or_after(lo);
+        while let Some(bit_key) = cur {
+            if bit_key >= hi {
+                break;
+            }
+            out.push(bit_key & 0xFFFF_FFFF);
+            cur = bit_key
+                .checked_add(1)
+                .and_then(|next| reader.next_at_or_after(next));
+        }
+        Ok(out)
+    }
+
+    /// `ZRANGE key min max BYLEX [REV] [LIMIT offset count]`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`EngineError::WrongType`] if `key` holds a non-ZSet type.
+    pub fn zrange_by_lex(
+        &self,
+        key: &[u8],
+        min: &LexBound<'_>,
+        max: &LexBound<'_>,
+        rev: bool,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<Vec<Vec<u8>>, EngineError> {
+        match self.key_type(key) {
+            None => return Ok(Vec::new()),
+            Some(KeyType::ZSet) => {}
+            Some(_) => return Err(EngineError::WrongType),
+        }
+
+        let mut prefix = Vec::new();
+        encode_zset_member_prefix(key, &mut prefix);
+
+        let mut lo_buf = Vec::new();
+        let lo_bound = match min {
+            LexBound::Unbounded => None,
+            LexBound::Inclusive(m) => {
+                encode_zset_member_key(key, m, &mut lo_buf);
+                Some((lo_buf.as_slice(), true))
+            }
+            LexBound::Exclusive(m) => {
+                encode_zset_member_key(key, m, &mut lo_buf);
+                Some((lo_buf.as_slice(), false))
+            }
+        };
+
+        let mut hi_buf = Vec::new();
+        let hi_bound = match max {
+            LexBound::Unbounded => None,
+            LexBound::Inclusive(m) => {
+                encode_zset_member_key(key, m, &mut hi_buf);
+                Some((hi_buf.as_slice(), true))
+            }
+            LexBound::Exclusive(m) => {
+                encode_zset_member_key(key, m, &mut hi_buf);
+                Some((hi_buf.as_slice(), false))
+            }
+        };
+
+        let raw = if rev {
+            scan_range_reverse(
+                &self.shard_for(key).data,
+                &prefix,
+                lo_bound,
+                hi_bound,
+                offset,
+                limit,
+            )
+        } else {
+            scan_range_forward(
+                &self.shard_for(key).data,
+                &prefix,
+                lo_bound,
+                hi_bound,
+                offset,
+                limit,
+            )
+        };
+
+        let prefix_len = prefix.len();
+        Ok(raw
+            .into_iter()
+            .filter_map(|(k, _)| k.get(prefix_len..).map(<[u8]>::to_vec))
+            .collect())
+    }
 }
 
 /// Returns the smallest `f64` strictly greater than `v` (canonicalizing `-0.0` to `+0.0`).

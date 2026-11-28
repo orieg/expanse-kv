@@ -9,8 +9,11 @@ use expanse_kv_core::resp::{
     encode_array_header, encode_bulk_string, encode_integer, encode_null, encode_null_bulk,
     encode_simple_error, encode_simple_string,
 };
-use expanse_kv_engine::{Engine, EngineError, EngineReader, KeyType, ScoreBound, SetOptions};
-use expanse_kv_persist::aof::{AofWriter, replay_aof};
+use expanse_kv_engine::{
+    Engine, EngineError, EngineReader, KeyType, LexBound, ScoreBound, SetOptions,
+};
+use expanse_kv_persist::aof::{AofWriter, FsyncPolicy, replay_aof, rewrite_aof_atomic};
+use expanse_kv_persist::snapshot::{SnapshotRecord, load_snapshot, save_snapshot_atomic};
 
 fn encode_map_header(len: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(format!("%{len}\r\n").as_bytes());
@@ -36,30 +39,101 @@ pub struct ServerState {
     pub requirepass: Option<Vec<u8>>,
     /// Optional Append-Only File writer protected by a mutex.
     pub aof: Option<Mutex<AofWriter>>,
+    /// Configured AOF fsync policy (used when reopening after `BGREWRITEAOF`).
+    pub aof_fsync: FsyncPolicy,
     /// Optional snapshot path.
     pub snapshot_path: Option<PathBuf>,
 }
 
 impl ServerState {
-    /// Builds a new [`ServerState`] from `config`, replaying any existing AOF
-    /// file before opening it for new appends.
+    /// Builds a new [`ServerState`] from `config`, loading any existing binary
+    /// snapshot and then replaying any existing AOF file before opening the AOF
+    /// for new appends.
     ///
     /// # Errors
-    /// Returns an error string if AOF replay or opening fails.
+    /// Returns an error string if snapshot loading, AOF replay, or opening fails.
     pub fn from_config(config: &ServerConfig) -> Result<Self, String> {
-        let engine = Engine::new(config.engine);
+        let temp = Self {
+            engine: Engine::new(config.engine),
+            metrics: ServerMetrics::default(),
+            requirepass: None,
+            aof: None,
+            aof_fsync: config.fsync_policy,
+            snapshot_path: None,
+        };
+
+        if let Some(snap_path) = &config.snapshot_path
+            && snap_path.exists()
+        {
+            let _stats = load_snapshot(snap_path, |rec| match rec {
+                SnapshotRecord::String {
+                    key,
+                    value,
+                    expiry_ms,
+                } => temp
+                    .engine
+                    .set(
+                        &key,
+                        &value,
+                        SetOptions {
+                            expiry_ms,
+                            ..SetOptions::default()
+                        },
+                    )
+                    .map(|_| ())
+                    .map_err(|e| e.to_string()),
+                SnapshotRecord::Hash {
+                    key,
+                    fields,
+                    expiry_ms,
+                } => {
+                    let pairs: Vec<(&[u8], &[u8])> = fields
+                        .iter()
+                        .map(|(f, v)| (f.as_slice(), v.as_slice()))
+                        .collect();
+                    temp.engine.hset(&key, &pairs).map_err(|e| e.to_string())?;
+                    if let Some(exp) = expiry_ms {
+                        let _applied = temp.engine.pexpire_at(&key, exp);
+                    }
+                    Ok(())
+                }
+                SnapshotRecord::ZSet {
+                    key,
+                    entries,
+                    expiry_ms,
+                } => {
+                    let pairs: Vec<(f64, &[u8])> =
+                        entries.iter().map(|(s, m)| (*s, m.as_slice())).collect();
+                    temp.engine.zadd(&key, &pairs).map_err(|e| e.to_string())?;
+                    if let Some(exp) = expiry_ms {
+                        let _applied = temp.engine.pexpire_at(&key, exp);
+                    }
+                    Ok(())
+                }
+                SnapshotRecord::Bitmap {
+                    key,
+                    bits,
+                    expiry_ms,
+                } => {
+                    for off in bits {
+                        temp.engine
+                            .setbit(&key, off, true)
+                            .map_err(|e| e.to_string())?;
+                    }
+                    if let Some(exp) = expiry_ms {
+                        let _applied = temp.engine.pexpire_at(&key, exp);
+                    }
+                    Ok(())
+                }
+            })
+            .map_err(|e| format!("failed to load snapshot `{}`: {e}", snap_path.display()))?;
+        }
+
         let aof = match &config.aof_path {
             Some(path) => {
                 if path.exists() {
                     let mut replay_state = ConnState::new(true);
                     let mut sink = Vec::new();
-                    let temp = Self {
-                        engine: Engine::new(config.engine),
-                        metrics: ServerMetrics::default(),
-                        requirepass: None,
-                        aof: None,
-                        snapshot_path: None,
-                    };
                     let mut reader = temp.engine.reader();
                     let _stats = replay_aof(path, true, |cmd| {
                         sink.clear();
@@ -67,15 +141,6 @@ impl ServerState {
                         Ok(())
                     })
                     .map_err(|e| format!("failed to replay AOF `{}`: {e}", path.display()))?;
-                    let writer = AofWriter::open(path, config.fsync_policy)
-                        .map_err(|e| format!("failed to open AOF `{}`: {e}", path.display()))?;
-                    return Ok(Self {
-                        engine: temp.engine,
-                        metrics: ServerMetrics::default(),
-                        requirepass: config.requirepass.as_ref().map(|s| s.as_bytes().to_vec()),
-                        aof: Some(Mutex::new(writer)),
-                        snapshot_path: config.snapshot_path.clone(),
-                    });
                 }
                 let writer = AofWriter::open(path, config.fsync_policy)
                     .map_err(|e| format!("failed to open AOF `{}`: {e}", path.display()))?;
@@ -85,12 +150,178 @@ impl ServerState {
         };
 
         Ok(Self {
-            engine,
+            engine: temp.engine,
             metrics: ServerMetrics::default(),
             requirepass: config.requirepass.as_ref().map(|s| s.as_bytes().to_vec()),
             aof,
+            aof_fsync: config.fsync_policy,
             snapshot_path: config.snapshot_path.clone(),
         })
+    }
+
+    /// Saves a CRC64-checksummed binary snapshot atomically to `self.snapshot_path`.
+    ///
+    /// Uses stateless key-bookmark scans so no reclamation epoch pin is held
+    /// across disk I/O (`AGENTS.md` §2.5).
+    ///
+    /// # Errors
+    /// Returns an error string if no snapshot path is configured or writing fails.
+    pub fn save_snapshot(&self) -> Result<(), String> {
+        let Some(path) = &self.snapshot_path else {
+            return Err("ERR snapshot path not configured (--snapshot)".to_string());
+        };
+        let now_ms = self.engine.now_ms();
+        let _stats = save_snapshot_atomic(path, |writer| {
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let page = self.engine.scan(cursor.as_deref(), b"", 256);
+                for key in page.items {
+                    let Some(ktype) = self.engine.key_type(&key) else {
+                        continue;
+                    };
+                    let pttl = self.engine.pttl(&key);
+                    let expiry_ms = if pttl > 0 {
+                        Some(now_ms.saturating_add(pttl as u64))
+                    } else {
+                        None
+                    };
+                    let record = match ktype {
+                        KeyType::String => {
+                            let Ok(Some(value)) = self.engine.get(&key) else {
+                                continue;
+                            };
+                            SnapshotRecord::String {
+                                key,
+                                value,
+                                expiry_ms,
+                            }
+                        }
+                        KeyType::Hash => {
+                            let mut fields = Vec::new();
+                            let mut hcur: Option<Vec<u8>> = None;
+                            while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
+                                fields.extend(hp.items);
+                                hcur = hp.next_cursor;
+                                if hcur.is_none() {
+                                    break;
+                                }
+                            }
+                            SnapshotRecord::Hash {
+                                key,
+                                fields,
+                                expiry_ms,
+                            }
+                        }
+                        KeyType::ZSet => {
+                            let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) else {
+                                continue;
+                            };
+                            let entries = items.into_iter().map(|(m, s)| (s, m)).collect();
+                            SnapshotRecord::ZSet {
+                                key,
+                                entries,
+                                expiry_ms,
+                            }
+                        }
+                        KeyType::Bitmap => {
+                            let Ok(bits) = self.engine.bitmap_set_offsets(&key) else {
+                                continue;
+                            };
+                            SnapshotRecord::Bitmap {
+                                key,
+                                bits,
+                                expiry_ms,
+                            }
+                        }
+                    };
+                    writer.write_record(&record)?;
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("ERR snapshot save failed: {e}"))?;
+        Ok(())
+    }
+
+    /// Rewrites and compacts the configured AOF file atomically using stateless
+    /// key-bookmark scans (`AGENTS.md` §2.5), then reopens the live `AofWriter`.
+    ///
+    /// # Errors
+    /// Returns an error string if AOF is not enabled or rewrite fails.
+    pub fn rewrite_aof(&self) -> Result<(), String> {
+        let Some(aof_mutex) = &self.aof else {
+            return Err("ERR AOF not configured (--aof)".to_string());
+        };
+        let mut guard = aof_mutex
+            .lock()
+            .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+        let target_path = guard.path().to_path_buf();
+        let now_ms = self.engine.now_ms();
+        let _written = rewrite_aof_atomic(&target_path, |sink| {
+            let mut cursor: Option<Vec<u8>> = None;
+            loop {
+                let page = self.engine.scan(cursor.as_deref(), b"", 256);
+                for key in page.items {
+                    let Some(ktype) = self.engine.key_type(&key) else {
+                        continue;
+                    };
+                    let pttl = self.engine.pttl(&key);
+                    match ktype {
+                        KeyType::String => {
+                            if let Ok(Some(val)) = self.engine.get(&key) {
+                                sink.write_command(&[b"SET", &key, &val])?;
+                            }
+                        }
+                        KeyType::Hash => {
+                            let mut hcur: Option<Vec<u8>> = None;
+                            while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
+                                for (f, v) in hp.items {
+                                    sink.write_command(&[b"HSET", &key, &f, &v])?;
+                                }
+                                hcur = hp.next_cursor;
+                                if hcur.is_none() {
+                                    break;
+                                }
+                            }
+                        }
+                        KeyType::ZSet => {
+                            if let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) {
+                                for (m, s) in items {
+                                    let s_str = format_score(s);
+                                    sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
+                                }
+                            }
+                        }
+                        KeyType::Bitmap => {
+                            if let Ok(bits) = self.engine.bitmap_set_offsets(&key) {
+                                for off in bits {
+                                    let off_s = off.to_string();
+                                    sink.write_command(&[b"SETBIT", &key, off_s.as_bytes(), b"1"])?;
+                                }
+                            }
+                        }
+                    }
+                    if pttl > 0 {
+                        let exp_s = now_ms.saturating_add(pttl as u64).to_string();
+                        sink.write_command(&[b"PEXPIREAT", &key, exp_s.as_bytes()])?;
+                    }
+                }
+                cursor = page.next_cursor;
+                if cursor.is_none() {
+                    break;
+                }
+            }
+            Ok(())
+        })
+        .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
+
+        *guard = AofWriter::open(&target_path, self.aof_fsync)
+            .map_err(|e| format!("ERR failed to reopen rewritten AOF: {e}"))?;
+        Ok(())
     }
 
     /// Flushes and fsyncs the AOF file during graceful shutdown.
@@ -316,6 +547,29 @@ impl ServerState {
                 );
                 encode_bulk_string(info.as_bytes(), out);
             }
+            b"SAVE" => match self.save_snapshot() {
+                Ok(()) => encode_simple_string(b"OK", out),
+                Err(msg) => {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(msg.as_bytes(), out);
+                }
+            },
+            b"BGSAVE" => match self.save_snapshot() {
+                Ok(()) => encode_simple_string(b"Background saving started", out),
+                Err(msg) => {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(msg.as_bytes(), out);
+                }
+            },
+            b"BGREWRITEAOF" => match self.rewrite_aof() {
+                Ok(()) => {
+                    encode_simple_string(b"Background append only file rewriting started", out)
+                }
+                Err(msg) => {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(msg.as_bytes(), out);
+                }
+            },
             b"MEMORY" => {
                 if args.len() >= 3 && ascii_upper(args[1]).as_slice() == b"USAGE" {
                     match self.engine.memory_usage(args[2]) {
@@ -1199,6 +1453,7 @@ impl ServerState {
             return;
         }
         let mut by_score = false;
+        let mut by_lex = false;
         let mut rev = default_rev;
         let mut with_scores = false;
         let mut offset = 0usize;
@@ -1210,6 +1465,10 @@ impl ServerState {
             match opt.as_slice() {
                 b"BYSCORE" => {
                     by_score = true;
+                    i += 1;
+                }
+                b"BYLEX" => {
+                    by_lex = true;
                     i += 1;
                 }
                 b"REV" => {
@@ -1238,6 +1497,44 @@ impl ServerState {
                     return;
                 }
             }
+        }
+
+        if by_score && by_lex {
+            self.err_syntax(out);
+            return;
+        }
+
+        if by_lex {
+            if with_scores {
+                self.err_syntax(out);
+                return;
+            }
+            let (min_raw, max_raw) = if rev {
+                (args[3], args[2])
+            } else {
+                (args[2], args[3])
+            };
+            let Some(min) = parse_lex_bound(min_raw) else {
+                self.err_syntax(out);
+                return;
+            };
+            let Some(max) = parse_lex_bound(max_raw) else {
+                self.err_syntax(out);
+                return;
+            };
+            match self
+                .engine
+                .zrange_by_lex(args[1], &min, &max, rev, offset, limit)
+            {
+                Ok(members) => {
+                    encode_array_header(members.len(), out);
+                    for m in &members {
+                        encode_bulk_string(m, out);
+                    }
+                }
+                Err(e) => self.err_engine(e, out),
+            }
+            return;
         }
 
         let res = if by_score {
@@ -1565,4 +1862,13 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
         p += 1;
     }
     p == pattern.len()
+}
+
+fn parse_lex_bound(raw: &[u8]) -> Option<LexBound<'_>> {
+    match raw {
+        b"-" | b"+" => Some(LexBound::Unbounded),
+        [b'[', rest @ ..] => Some(LexBound::Inclusive(rest)),
+        [b'(', rest @ ..] => Some(LexBound::Exclusive(rest)),
+        _ => None,
+    }
 }
