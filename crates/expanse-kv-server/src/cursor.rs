@@ -309,12 +309,20 @@ impl CursorTable {
     /// oversized bookmarks).
     ///
     /// - When `next_bookmark` is `None` (scan complete), removes
-    ///   `prev_cursor_id` and its `parent_id` and returns `"0"`.
+    ///   `prev_cursor_id` and its `parent_id` immediately and returns `"0"`.
+    ///   Consequently, a lost reply to the final page cannot be retried
+    ///   (retrying `prev_cursor_id` returns `-ERR invalid cursor` so the client
+    ///   restarts cleanly from `"0"`).
     /// - When `next_bookmark` is `Some(bookmark)`, prunes the grandparent
     ///   (`prev_cursor_id`'s `parent_id`), enforces per-connection then global
     ///   caps, inserts a fresh immutable entry owned by `conn_id`, and returns
-    ///   its decimal ID (or `"1:<hex>"` if the bookmark exceeds
-    ///   `max_entry_bytes`).
+    ///   its decimal ID. If the payload (`bookmark.len() + namespace_key.len()`)
+    ///   exceeds `max_entry_bytes`, returns `"1:<hex>"` instead; in that
+    ///   fallback case `prev_cursor_id` remains in the table until LRU
+    ///   eviction (while its grandparent is still pruned).
+    /// - `total_bytes` and `conn_bytes` account for variable payload bytes
+    ///   (`bookmark.len() + namespace_key.len()`); fixed struct overhead is
+    ///   independently bounded by `max_entries` (`16,384` entries).
     pub fn advance(
         &mut self,
         conn_id: u64,
@@ -833,6 +841,97 @@ mod tests {
             );
             let id: u64 = s.parse().unwrap();
             assert!(id > 0 && id <= MAX_CURSOR_ID);
+        }
+    }
+
+    #[test]
+    fn ids_are_unguessable_across_tables_and_not_sequential() {
+        let mut t1 = CursorTable::with_limits(128, 8192, 128, 8192, 1024);
+        let mut t2 = CursorTable::with_limits(128, 8192, 128, 8192, 1024);
+        let mut seq1 = Vec::with_capacity(64);
+        let mut seq2 = Vec::with_capacity(64);
+        for i in 0..64u32 {
+            let bm = i.to_be_bytes().to_vec();
+            seq1.push(
+                t1.advance(1, CursorNamespace::Scan, None, Some(bm.clone()))
+                    .parse::<u64>()
+                    .unwrap(),
+            );
+            seq2.push(
+                t2.advance(1, CursorNamespace::Scan, None, Some(bm))
+                    .parse::<u64>()
+                    .unwrap(),
+            );
+        }
+        // Independent tables must produce distinct ID sequences (kills plain counter / fixed seed).
+        assert_ne!(seq1, seq2);
+        // Consecutive IDs must not be a plain +1 counter or strictly monotonic.
+        let consecutive_plus_one = seq1
+            .windows(2)
+            .filter(|w| w[1] == w[0].wrapping_add(1))
+            .count();
+        assert_eq!(consecutive_plus_one, 0);
+        let strictly_increasing = seq1.windows(2).all(|w| w[1] > w[0]);
+        assert!(!strictly_increasing);
+    }
+
+    #[test]
+    fn lru_compaction_preserves_live_entries_and_cap_eviction() {
+        let mut table = CursorTable::with_limits(4, 64, 4, 64, 32);
+        let id1: u64 = table
+            .advance(1, CursorNamespace::Scan, None, Some(vec![b'1'; 16]))
+            .parse()
+            .unwrap();
+        let id2: u64 = table
+            .advance(2, CursorNamespace::Scan, None, Some(vec![b'2'; 16]))
+            .parse()
+            .unwrap();
+        let id3: u64 = table
+            .advance(3, CursorNamespace::Scan, None, Some(vec![b'3'; 16]))
+            .parse()
+            .unwrap();
+        let id4: u64 = table
+            .advance(4, CursorNamespace::Scan, None, Some(vec![b'4'; 16]))
+            .parse()
+            .unwrap();
+
+        // Drive > 256 resolves on id1, id3, id4 so maybe_compact_lru() runs
+        // multiple times while id2 remains the true LRU live entry.
+        for _ in 0..120 {
+            assert!(table.resolve(id1, &CursorNamespace::Scan).is_ok());
+            assert!(table.resolve(id3, &CursorNamespace::Scan).is_ok());
+            assert!(table.resolve(id4, &CursorNamespace::Scan).is_ok());
+        }
+
+        // Overflow global cap: id2 (true LRU) must be evicted first, and caps
+        // must never be exceeded even across repeated post-compaction inserts.
+        let id5: u64 = table
+            .advance(5, CursorNamespace::Scan, None, Some(vec![b'5'; 16]))
+            .parse()
+            .unwrap();
+        assert!(table.len() <= 4);
+        assert!(table.total_bytes() <= 64);
+        assert_eq!(
+            table.resolve(id2, &CursorNamespace::Scan),
+            Err(InvalidCursor)
+        );
+        assert!(table.resolve(id1, &CursorNamespace::Scan).is_ok());
+        assert!(table.resolve(id3, &CursorNamespace::Scan).is_ok());
+        assert!(table.resolve(id4, &CursorNamespace::Scan).is_ok());
+        assert!(table.resolve(id5, &CursorNamespace::Scan).is_ok());
+
+        for conn_id in 6..14u64 {
+            let _ = table.advance(conn_id, CursorNamespace::Scan, None, Some(vec![b'x'; 16]));
+            assert!(
+                table.len() <= 4,
+                "table grew past max_entries after LRU compaction: {}",
+                table.len()
+            );
+            assert!(
+                table.total_bytes() <= 64,
+                "table grew past max_bytes after LRU compaction: {}",
+                table.total_bytes()
+            );
         }
     }
 }
