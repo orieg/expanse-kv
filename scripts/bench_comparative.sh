@@ -416,15 +416,16 @@ CPU_MODEL="$(lscpu | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}')"
 RAM_GIB="$(awk '/MemTotal:/ {printf "%.0f", $2/1048576}' /proc/meminfo)"
 KERNEL="$(uname -r)"
 
-python3 - "$WORKDIR" "$OUT_PREFIX" "$CORES" "$SERVER_CPUS" "$CLIENT_CPUS" "$N_KEYS" "$BLOCKS" "$REPS_PER_BLOCK" "$LOAD_PRE" "$LOAD_POST" "$GIT_SHA_FULL" "$GIT_SHA_SHORT" "$TREE_DIRTY" "$SERVER_SHA256" "$BENCH_SHA256" "$VALKEY_IMAGE" "$DRAGONFLY_IMAGE" "$CPU_MODEL" "$RAM_GIB" "$KERNEL" "$SCRIPT_DIR" <<'PY'
+python3 - "$WORKDIR" "$OUT_PREFIX" "$CORES" "$SERVER_CPUS" "$CLIENT_CPUS" "$N_KEYS" "$BLOCKS" "$REPS_PER_BLOCK" "$LOAD_PRE" "$LOAD_POST" "$GIT_SHA_FULL" "$GIT_SHA_SHORT" "$TREE_DIRTY" "$SERVER_SHA256" "$BENCH_SHA256" "$VALKEY_IMAGE" "$DRAGONFLY_IMAGE" "$CPU_MODEL" "$RAM_GIB" "$KERNEL" "$SCRIPT_DIR" "$ARMS" <<'PY'
 import json, math, os, random, statistics, sys
 
 (workdir, out_prefix, cores, server_cpus, client_cpus, n_keys, blocks,
  reps_per_block, load_pre, load_post, git_sha_full, git_sha_short, tree_dirty,
  server_sha256, bench_sha256, valkey_image, dragonfly_image,
- cpu_model, ram_gib, kernel, script_dir) = sys.argv[1:]
+ cpu_model, ram_gib, kernel, script_dir, arms_csv) = sys.argv[1:]
 sys.path.insert(0, script_dir)
 from verify_bench_reply_lengths import verify_raw_dir
+requested_arms = [a.strip() for a in arms_csv.split(",") if a.strip()]
 cores, n_keys, blocks, reps_per_block = int(cores), int(n_keys), int(blocks), int(reps_per_block)
 total_reps = blocks * reps_per_block
 
@@ -522,7 +523,7 @@ cells = [
 # across arms; Zipf workloads compare only between identical (driver, port_count).
 reply_length_verification = verify_raw_dir(
     workdir,
-    ("expanse", "valkey", "dragonfly"),
+    requested_arms,
     [cid for cid, _ in cells],
     blocks,
 )
@@ -866,8 +867,12 @@ if reply_length_verification["not_comparable"]:
     lines.append("- **Not comparable across drivers:**")
     for note in reply_length_verification["not_comparable"]:
         lines.append(f"  - {note}")
+if reply_length_verification["unrun"]:
+    lines.append("- **Missing / unparsable / uncompared (`UNRUN`):**")
+    for u in reply_length_verification["unrun"]:
+        lines.append(f"  - {u}")
 if reply_length_verification["mismatches"]:
-    lines.append("- **Mismatches (FAIL):**")
+    lines.append("- **Mismatches (`FAIL`):**")
     for m in reply_length_verification["mismatches"]:
         lines.append(f"  - {m}")
 
@@ -876,8 +881,10 @@ with open(f"{out_prefix}.md", "w") as f:
 
 print(f"[bench] Wrote {out_prefix}.json and {out_prefix}.md")
 if reply_length_verification["status"] != "PASS":
+    reasons = reply_length_verification["mismatches"] + reply_length_verification["unrun"]
     raise SystemExit(
-        "FAIL: benchmark reply_length_sum verification failed (report written with failed status): "
-        + "; ".join(reply_length_verification["mismatches"])
+        f"{reply_length_verification['status']}: benchmark reply_length_sum verification did not pass "
+        f"(report written with status {reply_length_verification['status']}): "
+        + "; ".join(reasons)
     )
 PY
