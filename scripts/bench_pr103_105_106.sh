@@ -1082,15 +1082,19 @@ def compare_pair(sub_id, num_arm, den_arm, cell_names, non_comparable_rsum=()):
                 rsum_status = "MISMATCH"
             else:
                 rsum_status = "EXACT_MATCH"
-        min_win = min(num["rep_secs_min"], den["rep_secs_min"])
-        if num["fsync"] == "everysec":
-            wflag = "UNDER_5S" if min_win < 5.0 else "OK"
-        elif sub_id == "a_pr103":
-            wflag = "UNDER_2S" if min_win < 2.0 else "OK"
+        if cname in non_comparable_rsum:
+            min_win = None
+            wflag = "N/A (stop_on_first_finish)"
         else:
-            wflag = "N/A"
-        if wflag in ("UNDER_5S", "UNDER_2S"):
-            window_flags.append(f"{sub_id}/{cname} ({num_arm} vs {den_arm}): min_rep_secs={min_win:.2f}s [{wflag}]")
+            min_win = min(num["rep_secs_min"], den["rep_secs_min"])
+            if num["fsync"] == "everysec":
+                wflag = "UNDER_5S" if min_win < 5.0 else "OK"
+            elif sub_id == "a_pr103":
+                wflag = "UNDER_2S" if min_win < 2.0 else "OK"
+            else:
+                wflag = "N/A"
+            if wflag in ("UNDER_5S", "UNDER_2S"):
+                window_flags.append(f"{sub_id}/{cname} ({num_arm} vs {den_arm}): min_rep_secs={min_win:.2f}s [{wflag}]")
         entry = {
             num_arm: num,
             den_arm: den,
@@ -1285,11 +1289,15 @@ if "p106_vs_base" in comparisons and "p106_vs_p94" in comparisons and comparison
         e94 = comparisons["p106_vs_p94"][cname]
         b, p94_d, p106_d = eb["base"], e94["p94"], eb["p106"]
         errs = f"{b['error_replies']}/{p94_d['error_replies']}/{p106_d['error_replies']}"
-        min_win3 = min(eb["window_min_secs"], e94["window_min_secs"])
-        wflag3 = "UNDER_5S" if (eb["window_flag"] == "UNDER_5S" or e94["window_flag"] == "UNDER_5S") else eb["window_flag"]
+        if eb["window_min_secs"] is None or e94["window_min_secs"] is None:
+            min_win_str = "N/A"
+            wflag3 = eb["window_flag"]
+        else:
+            min_win_str = f"{min(eb['window_min_secs'], e94['window_min_secs']):.2f}"
+            wflag3 = "UNDER_5S" if (eb["window_flag"] == "UNDER_5S" or e94["window_flag"] == "UNDER_5S") else eb["window_flag"]
         md.append(
             f"| `{cname}` | `{b['qps_mean']/1e6:.3f}M` | `{p94_d['qps_mean']/1e6:.3f}M` | `{p106_d['qps_mean']/1e6:.3f}M` | "
-            f"{fmt_ci(eb['ratio_block_t_95'])} | {fmt_ci(e94['ratio_block_t_95'])} | `{min_win3:.2f}` | `{wflag3}` | `{errs}` | `{eb['reply_length_sum_status']}` |"
+            f"{fmt_ci(eb['ratio_block_t_95'])} | {fmt_ci(e94['ratio_block_t_95'])} | `{min_win_str}` | `{wflag3}` | `{errs}` | `{eb['reply_length_sum_status']}` |"
         )
     md.append("")
     if "rw50_mix16_p16_everysec" in comparisons["p106_vs_base"] and "rw50_mix16_p16_everysec" in comparisons["p106_vs_p94"]:
