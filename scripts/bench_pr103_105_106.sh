@@ -5,38 +5,41 @@
 #       base = efad0e9 (main after PR #108)
 #       p103 = 5f2ef60 (PR #103: shard_for_key avalanche)
 #       p105 = c06c5eb (PR #105: AOF eviction logging + unified MSET)
-#       p106 = ee9cae0 (PR #106: per-pipeline AOF batch flush + reader fast-path)
+#       p106 = ee9cae0 (PR #106: per-pipeline AOF batch flush + reader Option B)
 #       p94  = e817546 (PR #94: per-commit-batch page-cache flush, reference arm)
 #
 # Pre-registration: results/phase4/pr103_105_106_prereg.md
 #
 # Usage:
 #   scripts/bench_pr103_105_106.sh [options]
-#     --server-cpus <list>       CPU list for server arm (default: 0-7)
-#     --client-cpus <list>       CPU list for client driver (default: 8-15)
-#     --aof-dir <path>           Directory on a real block device for AOF files
-#     --volume-info <text>       Block device IOPS/throughput description
-#     --only <all|a|b|c>         Run all sub-campaigns or a single one (default: all)
-#     --blocks <B>               Interleaved arm-order blocks (default: 4)
-#     --reps-per-block <R>       Replicates per block per cell (default: 5; total = B*R = 20)
-#     --ops-103-p16 <N>          Ops/rep for #103 P=16 cells (default: 6000000)
-#     --ops-103-p1 <N>           Ops/rep for #103 P=1 cells (default: 1000000)
-#     --ops-105-p16 <N>          Ops/rep for #105 P=16 off/no/everysec/nopressure (default: 2000000)
-#     --ops-105-p1 <N>           Ops/rep for #105 P=1 off/no/everysec (default: 1000000)
-#     --ops-105-always <N>       Ops/rep for #105 P=16/P=1 always (default: 15000)
-#     --ops-106-p16 <N>          Ops/rep for #106 P=16 everysec/no/mix16 (default: 3000000)
-#     --ops-106-p16-off <N>      Ops/rep for #106 P=16 off control (default: 6000000)
-#     --ops-106-always <N>       Ops/rep for #106 P=16 always control (default: 15000)
-#     --ops-106-p1 <N>           Ops/rep for #106 P=1 everysec/no (default: 1500000)
-#     --strace-ops-p16 <N>       Ops/rep for untimed P=16 strace run (default: 100000)
-#     --strace-ops-p1 <N>        Ops/rep for untimed P=1 strace run (default: 50000)
-#     --n-keys <N>               Key count for timed cells (default: 50000)
-#     --evict-maxmemory <B>      maxmemory bytes for #105 evict_steady (default: 4194304)
-#     --min-free-gib <G>         Minimum free GiB required on AOF device (default: 20)
-#     --max-discards <D>         Max discarded blocks before aborting UNRUN (default: 2)
-#     --out-prefix <path>        Output prefix for .json, .md, and _artifacts/
-#                                (default: results/quick/pr103_105_106_bench)
-#     --allow-dirty              Permit running on a dirty git working tree (scratch only)
+#     --server-cpus <list>         CPU list for server arm (default: 0-7)
+#     --client-cpus <list>         CPU list for client driver (default: 8-15)
+#     --aof-dir <path>             Directory on a real block device for AOF files
+#     --volume-info <text>         Block device IOPS/throughput description
+#     --only <all|a|b|c>           Run all sub-campaigns or a single one (default: all)
+#     --blocks <B>                 Interleaved arm-order blocks (default: 4)
+#     --reps-per-block <R>         Replicates per block per cell (default: 5; total = B*R = 20)
+#     --ops-103-read-p16 <N>       Ops/rep for #103 read100 P=16 (default: 25000000)
+#     --ops-103-rw-p16 <N>         Ops/rep for #103 rw50 P=16 (default: 18000000)
+#     --ops-103-p1 <N>             Ops/rep for #103 P=1 cells (default: 2000000)
+#     --ops-105-p16 <N>            Ops/rep for #105 P=16 off/no/everysec (default: 750000)
+#     --ops-105-p1 <N>             Ops/rep for #105 P=1 off/no/everysec (default: 500000)
+#     --ops-105-nopressure <N>     Ops/rep for #105 no-pressure control (default: 6000000)
+#     --ops-105-always <N>         Ops/rep for #105 P=16/P=1 always (default: 15000)
+#     --ops-106-p16 <N>            Ops/rep for #106 P=16 everysec/no (default: 7500000)
+#     --ops-106-p16-off <N>        Ops/rep for #106 P=16 off control (default: 18000000)
+#     --ops-106-mix16 <N>          Ops/rep for #106 rw50_mix16 P=16 everysec (default: 30000000)
+#     --ops-106-always <N>         Ops/rep for #106 P=16 always control (default: 15000)
+#     --ops-106-p1 <N>             Ops/rep for #106 P=1 everysec/no (default: 3500000)
+#     --strace-ops-p16 <N>         Ops/rep for untimed P=16 strace run (default: 100000)
+#     --strace-ops-p1 <N>          Ops/rep for untimed P=1 strace run (default: 50000)
+#     --n-keys <N>                 Key count for timed cells (default: 50000)
+#     --evict-maxmemory <B>        maxmemory bytes for #105 evict_steady (default: 4194304)
+#     --min-free-gib <G>           Minimum free GiB required on AOF device (default: 20)
+#     --max-discards <D>           Max discarded blocks before aborting UNRUN (default: 2)
+#     --out-prefix <path>          Output prefix for .json, .md, and _artifacts/
+#                                  (default: results/quick/pr103_105_106_bench)
+#     --allow-dirty                Permit running on a dirty git working tree (scratch only)
 
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
@@ -48,15 +51,18 @@ VOLUME_INFO="gp3 3000 IOPS 125 MiB/s baseline"
 ONLY="all"
 BLOCKS=4
 REPS_PER_BLOCK=5
-OPS_103_P16=6000000
-OPS_103_P1=1000000
-OPS_105_P16=2000000
-OPS_105_P1=1000000
+OPS_103_READ_P16=25000000
+OPS_103_RW_P16=18000000
+OPS_103_P1=2000000
+OPS_105_P16=750000
+OPS_105_P1=500000
+OPS_105_NOPRESSURE=6000000
 OPS_105_ALWAYS=15000
-OPS_106_P16=3000000
-OPS_106_P16_OFF=6000000
+OPS_106_P16=7500000
+OPS_106_P16_OFF=18000000
+OPS_106_MIX16=30000000
 OPS_106_ALWAYS=15000
-OPS_106_P1=1500000
+OPS_106_P1=3500000
 STRACE_OPS_P16=100000
 STRACE_OPS_P1=50000
 STRACE_N_KEYS=1000
@@ -83,13 +89,16 @@ while [[ $# -gt 0 ]]; do
     --only) ONLY="$2"; shift 2 ;;
     --blocks) BLOCKS="$2"; shift 2 ;;
     --reps-per-block) REPS_PER_BLOCK="$2"; shift 2 ;;
-    --ops-103-p16) OPS_103_P16="$2"; shift 2 ;;
+    --ops-103-read-p16) OPS_103_READ_P16="$2"; shift 2 ;;
+    --ops-103-rw-p16) OPS_103_RW_P16="$2"; shift 2 ;;
     --ops-103-p1) OPS_103_P1="$2"; shift 2 ;;
     --ops-105-p16) OPS_105_P16="$2"; shift 2 ;;
     --ops-105-p1) OPS_105_P1="$2"; shift 2 ;;
+    --ops-105-nopressure) OPS_105_NOPRESSURE="$2"; shift 2 ;;
     --ops-105-always) OPS_105_ALWAYS="$2"; shift 2 ;;
     --ops-106-p16) OPS_106_P16="$2"; shift 2 ;;
     --ops-106-p16-off) OPS_106_P16_OFF="$2"; shift 2 ;;
+    --ops-106-mix16) OPS_106_MIX16="$2"; shift 2 ;;
     --ops-106-always) OPS_106_ALWAYS="$2"; shift 2 ;;
     --ops-106-p1) OPS_106_P1="$2"; shift 2 ;;
     --strace-ops-p16) STRACE_OPS_P16="$2"; shift 2 ;;
@@ -127,8 +136,31 @@ mkdir -p "$AOF_DIR"
 SERVER_PID=""
 CLIENT_PID=""
 STRACE_PID=""
+REPORT_WRITTEN=0
+ABORTED_UNRUN=0
+ABORT_REASON=""
+
+write_unrun_fallback() {
+  local reason="$1"
+  if [[ "$REPORT_WRITTEN" -eq 0 ]]; then
+    python3 - "$OUT_PREFIX" "$reason" "$ONLY" <<'PY' || true
+import json, sys
+out_prefix, reason, only = sys.argv[1:]
+rep = {"status": "UNRUN", "abort_reason": reason, "only": only}
+with open(f"{out_prefix}.json", "w") as f:
+    json.dump(rep, f, indent=2)
+with open(f"{out_prefix}.md", "w") as f:
+    f.write(f"# Combined EC2 Speed Campaign: PRs `#103`, `#105`, and `#106`\n\n**Status:** **`UNRUN`**\n\n- **Reason:** {reason}\n")
+PY
+    REPORT_WRITTEN=1
+  fi
+}
 
 cleanup() {
+  local rc=$?
+  if [[ "$rc" -ne 0 && "$REPORT_WRITTEN" -eq 0 ]]; then
+    write_unrun_fallback "${ABORT_REASON:-script aborted early with exit code $rc}"
+  fi
   if [[ -n "$CLIENT_PID" ]]; then
     kill "$CLIENT_PID" 2>/dev/null || true
     wait "$CLIENT_PID" 2>/dev/null || true
@@ -156,7 +188,8 @@ if git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
   if [[ -n "$(git status --porcelain)" ]]; then
     TREE_DIRTY=1
     if [[ "$ALLOW_DIRTY" -eq 0 ]]; then
-      echo "ERROR: git working tree is dirty; commit first or pass --allow-dirty." >&2
+      ABORT_REASON="git working tree is dirty; commit first or pass --allow-dirty"
+      echo "ERROR: ${ABORT_REASON}" >&2
       exit 1
     fi
   fi
@@ -165,7 +198,8 @@ fi
 # Verify AOF directory is on a real block device (not tmpfs/ramfs) and has >= MIN_FREE_GIB free.
 AOF_FSTYPE="$(stat -f -c %T "$AOF_DIR")"
 if [[ "$AOF_FSTYPE" == "tmpfs" || "$AOF_FSTYPE" == "ramfs" ]]; then
-  echo "ERROR: AOF directory $AOF_DIR is on $AOF_FSTYPE; real block device required." >&2
+  ABORT_REASON="AOF directory $AOF_DIR is on $AOF_FSTYPE; real block device required"
+  echo "ERROR: ${ABORT_REASON}" >&2
   exit 1
 fi
 check_free_gib() {
@@ -173,14 +207,16 @@ check_free_gib() {
 }
 FREE_GIB="$(check_free_gib)"
 if [[ "$FREE_GIB" -lt "$MIN_FREE_GIB" ]]; then
-  echo "ERROR: only ${FREE_GIB} GiB free on $AOF_DIR (minimum ${MIN_FREE_GIB} GiB required)." >&2
+  ABORT_REASON="only ${FREE_GIB} GiB free on $AOF_DIR (minimum ${MIN_FREE_GIB} GiB required)"
+  echo "ERROR: ${ABORT_REASON}" >&2
   exit 1
 fi
 
 # Verify strace is installed if Sub-campaign C will run.
 if [[ "$ONLY" == "all" || "$ONLY" == "c" ]]; then
   if ! command -v strace >/dev/null 2>&1; then
-    echo "ERROR: strace is required for Sub-campaign C syscall counters (AGENTS.md §8.1)." >&2
+    ABORT_REASON="strace is required for Sub-campaign C syscall counters (AGENTS.md §8.1)"
+    echo "ERROR: ${ABORT_REASON}" >&2
     exit 1
   fi
 fi
@@ -269,12 +305,14 @@ for _ in $(seq 1 18); do
   sleep 5
 done
 if [[ "$IDLE_OK" -eq 0 ]]; then
-  echo "ERROR: host loadavg ${LOAD_PRE} >= ${MAX_PRE_LOAD} after 90s post-build wait; aborting." >&2
+  ABORT_REASON="host loadavg ${LOAD_PRE} >= ${MAX_PRE_LOAD} after 90s post-build wait"
+  echo "ERROR: ${ABORT_REASON}" >&2
   exit 1
 fi
 FREE_GIB="$(check_free_gib)"
 if [[ "$FREE_GIB" -lt "$MIN_FREE_GIB" ]]; then
-  echo "ERROR: post-build free space ${FREE_GIB} GiB < ${MIN_FREE_GIB} GiB; aborting." >&2
+  ABORT_REASON="post-build free space ${FREE_GIB} GiB < ${MIN_FREE_GIB} GiB"
+  echo "ERROR: ${ABORT_REASON}" >&2
   exit 1
 fi
 echo "[campaign] Post-build idle check passed: load=${LOAD_PRE} (< ${MAX_PRE_LOAD}), free=${FREE_GIB} GiB, fs=${AOF_FSTYPE}"
@@ -394,8 +432,6 @@ stop_server() {
 
 PORT=16391
 DISCARDS=0
-ABORTED_UNRUN=0
-ABORT_REASON=""
 
 # Run one timed cell for one arm inside one block.
 # Args: sub_id block_idx arm cell_name workload key_shape pipeline fsync_mode ops maxmemory reader_conns seed_offset out_dir
@@ -429,7 +465,12 @@ run_one_cell() {
   local srv_log="$ART_DIR/logs/srv_${sub_id}_${arm}_b${blk}_${cell_name}.log"
   taskset -c "$SERVER_CPUS" "$srv_bin" "${srv_args[@]}" >"$srv_log" 2>&1 &
   SERVER_PID=$!
-  wait_port "$PORT"
+  if ! wait_port "$PORT"; then
+    ABORTED_UNRUN=1
+    ABORT_REASON="server failed to open port on ${sub_id}/${arm}/b${blk}/${cell_name}"
+    stop_server
+    return 2
+  fi
 
   local cell_json="$out_dir/${cell_name}.json"
   local cell_err="$ART_DIR/logs/cli_${sub_id}_${arm}_b${blk}_${cell_name}.err"
@@ -438,10 +479,10 @@ run_one_cell() {
     --workload "$workload"
     --key-shape "$key_shape"
     --n-keys "$N_KEYS"
-    --value-size 64
+    --value-bytes 64
     --conns 32
     --pipeline "$pipeline"
-    --ops "$ops"
+    --total-ops "$ops"
     --replicates "$REPS_PER_BLOCK"
     --seed-offset "$seed_offset"
   )
@@ -466,7 +507,9 @@ run_one_cell() {
     cat "$cell_err" >&2 || true
     stop_server
     rm -f "$aof_path"
-    exit 1
+    ABORTED_UNRUN=1
+    ABORT_REASON="client failed on ${sub_id}/${arm}/b${blk}/${cell_name}"
+    return 2
   fi
   CLIENT_PID=""
   stop_server
@@ -475,8 +518,10 @@ run_one_cell() {
   local aof_bytes=0
   if [[ "$fsync_mode" != "off" ]]; then
     if [[ ! -s "$aof_path" ]]; then
-      echo "ERROR: AOF file missing or empty for ${sub_id} ${arm} block ${blk} ${cell_name} (${aof_path})" >&2
-      exit 1
+      ABORTED_UNRUN=1
+      ABORT_REASON="AOF file missing or empty for ${sub_id}/${arm}/b${blk}/${cell_name}"
+      echo "ERROR: ${ABORT_REASON}" >&2
+      return 2
     fi
     aof_bytes="$(stat -c %s "$aof_path")"
     rm -f "$aof_path"
@@ -534,7 +579,11 @@ run_subcampaign() {
         fi
         for spec in "${cells[@]}"; do
           IFS='|' read -r cname wload kshape pipe fsync ops maxmem rconns <<< "$spec"
-          if ! run_one_cell "$sub_id" "$blk" "$arm" "$cname" "$wload" "$kshape" "$pipe" "$fsync" "$ops" "$maxmem" "$rconns" "$seed_offset" "$out_dir"; then
+          local rc=0
+          run_one_cell "$sub_id" "$blk" "$arm" "$cname" "$wload" "$kshape" "$pipe" "$fsync" "$ops" "$maxmem" "$rconns" "$seed_offset" "$out_dir" || rc=$?
+          if [[ "$rc" -eq 2 ]]; then
+            return 1
+          elif [[ "$rc" -eq 1 ]]; then
             blk_clean=0
           fi
         done
@@ -573,14 +622,14 @@ run_subcampaign() {
 
 # Sub-campaign A: PR #103 (p103 vs base, AOF off, 16 cells)
 CELLS_A=(
-  "read100_prefix37_p16|read100|prefix37|16|off|${OPS_103_P16}|0|0"
-  "read100_seq8_p16|read100|seq8|16|off|${OPS_103_P16}|0|0"
-  "read100_seq16_p16|read100|seq16|16|off|${OPS_103_P16}|0|0"
-  "read100_seq24_p16|read100|seq24|16|off|${OPS_103_P16}|0|0"
-  "rw50_prefix37_p16|rw50|prefix37|16|off|${OPS_103_P16}|0|0"
-  "rw50_seq8_p16|rw50|seq8|16|off|${OPS_103_P16}|0|0"
-  "rw50_seq16_p16|rw50|seq16|16|off|${OPS_103_P16}|0|0"
-  "rw50_seq24_p16|rw50|seq24|16|off|${OPS_103_P16}|0|0"
+  "read100_prefix37_p16|read100|prefix37|16|off|${OPS_103_READ_P16}|0|0"
+  "read100_seq8_p16|read100|seq8|16|off|${OPS_103_READ_P16}|0|0"
+  "read100_seq16_p16|read100|seq16|16|off|${OPS_103_READ_P16}|0|0"
+  "read100_seq24_p16|read100|seq24|16|off|${OPS_103_READ_P16}|0|0"
+  "rw50_prefix37_p16|rw50|prefix37|16|off|${OPS_103_RW_P16}|0|0"
+  "rw50_seq8_p16|rw50|seq8|16|off|${OPS_103_RW_P16}|0|0"
+  "rw50_seq16_p16|rw50|seq16|16|off|${OPS_103_RW_P16}|0|0"
+  "rw50_seq24_p16|rw50|seq24|16|off|${OPS_103_RW_P16}|0|0"
   "read100_prefix37_p1|read100|prefix37|1|off|${OPS_103_P1}|0|0"
   "read100_seq8_p1|read100|seq8|1|off|${OPS_103_P1}|0|0"
   "read100_seq16_p1|read100|seq16|1|off|${OPS_103_P1}|0|0"
@@ -601,7 +650,7 @@ CELLS_B=(
   "evict_p1_no|evict_steady|prefix37|1|no|${OPS_105_P1}|${EVICT_MAXMEMORY}|0"
   "evict_p1_everysec|evict_steady|prefix37|1|everysec|${OPS_105_P1}|${EVICT_MAXMEMORY}|0"
   "evict_p1_always|evict_steady|prefix37|1|always|${OPS_105_ALWAYS}|${EVICT_MAXMEMORY}|0"
-  "evict_nopressure_p16_everysec|evict_steady|prefix37|16|everysec|${OPS_105_P16}|0|0"
+  "evict_nopressure_p16_everysec|evict_steady|prefix37|16|everysec|${OPS_105_NOPRESSURE}|0|0"
 )
 
 # Sub-campaign C: PR #106 (base vs p94 vs p106, 7 timed cells + 6 untimed strace runs)
@@ -612,7 +661,7 @@ CELLS_C=(
   "rw50_p16_off|rw50|prefix37|16|off|${OPS_106_P16_OFF}|0|0"
   "rw50_p1_everysec|rw50|prefix37|1|everysec|${OPS_106_P1}|0|0"
   "rw50_p1_no|rw50|prefix37|1|no|${OPS_106_P1}|0|0"
-  "rw50_mix16_p16_everysec|rw50|prefix37|16|everysec|${OPS_106_P16}|0|16"
+  "rw50_mix16_p16_everysec|rw50|prefix37|16|everysec|${OPS_106_MIX16}|0|16"
 )
 
 if [[ "$ONLY" == "all" || "$ONLY" == "a" ]]; then
@@ -643,15 +692,23 @@ run_strace_cell() {
     --bind 127.0.0.1 --port "$PORT" --aof "$aof_path" --fsync everysec \
     >"$srv_log" 2>&1 &
   STRACE_PID=$!
-  wait_port "$PORT"
+  if ! wait_port "$PORT"; then
+    ABORTED_UNRUN=1
+    ABORT_REASON="strace server failed to open port for ${arm}/${tag}"
+    return 1
+  fi
 
-  taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
+  if ! taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
     --host 127.0.0.1 --port "$PORT" \
     --workload rw50 --key-shape prefix37 \
-    --n-keys "$STRACE_N_KEYS" --value-size 64 \
+    --n-keys "$STRACE_N_KEYS" --value-bytes 64 \
     --conns 32 --pipeline "$pipeline" \
-    --ops "$ops" --replicates 2 --seed-offset 99901 \
-    >"$bench_out"
+    --total-ops "$ops" --replicates 2 --seed-offset 99901 \
+    >"$bench_out"; then
+    ABORTED_UNRUN=1
+    ABORT_REASON="strace client failed for ${arm}/${tag}"
+    return 1
+  fi
 
   # Signal child server PID so strace flushes its summary cleanly.
   local child_pid=""
@@ -675,17 +732,17 @@ run_strace_cell() {
   STRACE_PID=""
 
   if [[ ! -s "$aof_path" ]]; then
-    echo "ERROR: strace AOF file missing or empty: $aof_path" >&2
-    exit 1
+    ABORTED_UNRUN=1
+    ABORT_REASON="strace AOF file missing or empty: $aof_path"
+    return 1
   fi
 
-  python3 - "$arm" "$tag" "$aof_path" "$strace_out" "$STRACE_N_KEYS" "$ART_DIR/logs/syscalls.jsonl" <<'PY'
+  if ! python3 - "$arm" "$tag" "$aof_path" "$strace_out" "$STRACE_N_KEYS" "$ART_DIR/logs/syscalls.jsonl" <<'PY'
 import json, os, re, sys
 
 arm, tag, aof_path, strace_out, strace_n_keys, out_jsonl = sys.argv[1:]
 aof_bytes = os.path.getsize(aof_path)
 
-# Count exact SET records in RESP AOF.
 actual_sets = 0
 with open(aof_path, "rb") as f:
     data = f.read()
@@ -736,22 +793,33 @@ with open(out_jsonl, "a") as f:
     f.write(json.dumps(rec) + "\n")
 print(f"[campaign] strace {arm}/{tag}: write_calls={write_calls}, actual_sets={actual_sets}, writes/SET={rec['writes_per_set']:.5f}")
 PY
+  then
+    ABORTED_UNRUN=1
+    ABORT_REASON="strace parse failed for ${arm}/${tag}"
+    rm -f "$aof_path"
+    return 1
+  fi
   rm -f "$aof_path"
+  return 0
 }
 
 if [[ "$ABORTED_UNRUN" -eq 0 && ( "$ONLY" == "all" || "$ONLY" == "c" ) ]]; then
   echo "[campaign] Running dedicated untimed strace AOF-fd write(2) counters for Sub-campaign C..."
   for arm in base p94 p106; do
-    run_strace_cell "$arm" "p16" 16 "$STRACE_OPS_P16"
-    run_strace_cell "$arm" "p1" 1 "$STRACE_OPS_P1"
+    run_strace_cell "$arm" "p16" 16 "$STRACE_OPS_P16" || break
+    run_strace_cell "$arm" "p1" 1 "$STRACE_OPS_P1" || break
   done
 fi
 
 # Generate final JSON and Markdown report (4-block paired t primary, BCa 95% descriptive).
-CPU_MODEL="$(awk -F: '/model name/{print $2; exit}' /proc/cpuinfo | xargs || echo unknown)"
+CPU_MODEL="$(awk -F: '/model name/{print $2; exit}' /proc/cpuinfo | xargs || true)"
+if [[ -z "$CPU_MODEL" ]]; then
+  CPU_MODEL="$(uname -m)"
+fi
 RAM_GIB="$(awk '/MemTotal/{printf "%d", $2/1048576}' /proc/meminfo || echo 0)"
 KERNEL_VER="$(uname -r)"
 
+REPORT_WRITTEN=1
 python3 - \
   "$ART_DIR" "$OUT_PREFIX" "$ONLY" "$BLOCKS" "$REPS_PER_BLOCK" \
   "$N_KEYS" "$EVICT_MAXMEMORY" "$SERVER_CPUS" "$CLIENT_CPUS" \
@@ -779,7 +847,6 @@ max_discards = int(max_discards_s)
 aborted = int(aborted_s) == 1
 tree_dirty = int(tree_dirty_s) == 1
 
-# Exact Student-t 95% two-sided critical values for df = 1..10
 T_CRIT_95 = {
     1: 12.7062047364, 2: 4.3026527299, 3: 3.1824463053, 4: 2.7764451052,
     5: 2.5705818366, 6: 2.4469118488, 7: 2.3646242510, 8: 2.3060041350,
@@ -801,7 +868,6 @@ def norm_cdf(x):
     return 0.5 * (1.0 + math.erf(x / math.sqrt(2.0)))
 
 def norm_ppf(p):
-    # Beasley-Springer-Moro approximation
     if p <= 0.0:
         return -8.0
     if p >= 1.0:
@@ -859,16 +925,16 @@ def bca_ratio_ci(num_vals, den_vals, seed=42, n_boot=2000):
     hi = boots[min(n_boot - 1, max(0, int(hi_p * n_boot)))]
     return {"mean": theta_hat, "lo": lo, "hi": hi}
 
-# Deterministic shard distribution table for Sub-campaign A (N=n_keys, 16 shards).
+# Deterministic shard distribution table matching fair_comparative_bench.rs:format_key_shape exactly.
 def format_key_shape(shape, idx):
     if shape == "prefix37":
         return f"org:{idx % 64:04d}:user:{(idx // 64) % 4096:06d}:session:{idx:08d}".encode()
     if shape == "seq8":
         return f"{idx:08d}".encode()
     if shape == "seq16":
-        return f"session:{idx:08d}".encode()
+        return f"key:{idx:012d}".encode()
     if shape == "seq24":
-        return f"acct:0000:id:{idx:011d}".encode()
+        return f"key:seq:{idx:016d}".encode()
     raise ValueError(shape)
 
 def shard_hash(key, avalanche, shard_mask=15):
@@ -909,6 +975,8 @@ if only in ("all", "a"):
                 "empty_shards": sum(1 for c in counts if c == 0),
             }
 
+integrity_errors = []
+
 def load_cell_series(sub_id, arm, cell_name):
     reps_qps, reps_p99 = [], []
     reps_rqps, reps_rp99, reps_wqps, reps_wp99, reps_ov = [], [], [], [], []
@@ -922,6 +990,9 @@ def load_cell_series(sub_id, arm, cell_name):
     for blk in range(blocks):
         p = os.path.join(art_dir, "raw", sub_id, arm, f"block_{blk}", f"{cell_name}.json")
         mp = os.path.join(art_dir, "raw", sub_id, arm, f"block_{blk}", f"{cell_name}_meta.json")
+        if not os.path.exists(p) or not os.path.exists(mp):
+            integrity_errors.append(f"missing arm JSON: {sub_id}/{arm}/block_{blk}/{cell_name}")
+            return None
         with open(p) as f:
             d = json.load(f)
         with open(mp) as f:
@@ -931,11 +1002,11 @@ def load_cell_series(sub_id, arm, cell_name):
         reps_qps.extend(rq)
         reps_p99.extend(rp)
         blk_qps.append(statistics.fmean(rq))
-        blk_rsum.append(d["reply_length_sum"])
+        blk_rsum.append(d["checksum"])
         err_total += int(d.get("error_replies", 0))
         oom_total += int(d.get("oom_errors", 0))
         other_err_total += int(d.get("other_errors", 0))
-        if "replicates_reader_qps" in d and d["replicates_reader_qps"]:
+        if int(m.get("reader_conns", 0)) > 0 and d.get("replicates_reader_qps"):
             reps_rqps.extend(d["replicates_reader_qps"])
             reps_rp99.extend(d["replicates_reader_p99_us"])
             reps_wqps.extend(d["replicates_writer_qps"])
@@ -946,15 +1017,15 @@ def load_cell_series(sub_id, arm, cell_name):
         aof_b = int(m["aof_bytes"])
         aof_bytes_blocks.append(aof_b)
         if m["fsync"] != "off":
-            total_sets = int(m["n_keys"]) + (1 + int(m["replicates"])) * int(m["ops"])
-            aof_bps_blocks.append(aof_b / total_sets)
+            total_sets = int(d["total_sets_executed"]) + int(m["n_keys"])
+            aof_bps_blocks.append(aof_b / total_sets if total_sets > 0 else 0.0)
     out = {
         "qps_mean": statistics.fmean(reps_qps),
         "p99_mean_us": statistics.fmean(reps_p99),
         "replicates_qps": reps_qps,
         "replicates_p99_us": reps_p99,
         "block_qps": blk_qps,
-        "block_reply_length_sum": blk_rsum,
+        "block_checksum": blk_rsum,
         "error_replies": err_total,
         "oom_errors": oom_total,
         "other_errors": other_err_total,
@@ -976,13 +1047,13 @@ def load_cell_series(sub_id, arm, cell_name):
         })
     return out
 
-integrity_errors = []
-
 def compare_pair(sub_id, num_arm, den_arm, cell_names, non_comparable_rsum=()):
     res = {}
     for cname in cell_names:
         num = load_cell_series(sub_id, num_arm, cname)
         den = load_cell_series(sub_id, den_arm, cname)
+        if num is None or den is None:
+            continue
         if num["error_replies"] > 0 or den["error_replies"] > 0:
             integrity_errors.append(
                 f"{sub_id}/{cname}: non-zero error_replies ({num_arm}={num['error_replies']}, {den_arm}={den['error_replies']})"
@@ -990,9 +1061,9 @@ def compare_pair(sub_id, num_arm, den_arm, cell_names, non_comparable_rsum=()):
         if cname in non_comparable_rsum:
             rsum_status = "NOT_COMPARABLE"
         else:
-            if num["block_reply_length_sum"] != den["block_reply_length_sum"]:
+            if num["block_checksum"] != den["block_checksum"]:
                 integrity_errors.append(
-                    f"{sub_id}/{cname}: reply_length_sum mismatch ({num_arm}={num['block_reply_length_sum']} vs {den_arm}={den['block_reply_length_sum']})"
+                    f"{sub_id}/{cname}: checksum mismatch ({num_arm}={num['block_checksum']} vs {den_arm}={den['block_checksum']})"
                 )
                 rsum_status = "MISMATCH"
             else:
@@ -1048,6 +1119,8 @@ if not aborted:
                 for line in f:
                     if line.strip():
                         syscalls.append(json.loads(line))
+        if len(syscalls) != 6:
+            integrity_errors.append(f"expected 6 strace syscall records for Sub-campaign C, got {len(syscalls)}")
 
 status = "PASS"
 if aborted or integrity_errors:
@@ -1093,7 +1166,6 @@ report = {
 with open(f"{out_prefix}.json", "w") as f:
     json.dump(report, f, indent=2)
 
-# Write Markdown summary with explicit provenance captions.
 prov = f"*(measured: {cpu_model} {nproc_s} logical CPUs, client {client_sha[:7]}, base {base_sha[:7]})*"
 md = [
     "# Combined EC2 Speed Campaign: PRs `#103`, `#105`, and `#106`",
@@ -1105,6 +1177,8 @@ md = [
     "**Pre-registration:** [`results/phase4/pr103_105_106_prereg.md`](pr103_105_106_prereg.md)  ",
     "",
 ]
+if abort_reason:
+    md += ["## Abort Reason", f"- {abort_reason}", ""]
 if integrity_errors:
     md.append("## Integrity Errors")
     for e in integrity_errors:
@@ -1126,10 +1200,10 @@ if shard_balance:
     for shape, arms_d in shard_balance.items():
         for aname in ("base", "p103"):
             s = arms_d[aname]
-            md.append(f"| `{shape}` | `{aname}` | `{s['min']}` | `{s['max']}` | `{s['max_over_mean']:.3f}x` | `{s['empty_shards']}` |")
+            md.append(f"| `{shape}` | `{aname}` | `{s['min']}` | `{s['max']}` | `{s['max_over_mean']:.3f}` | `{s['empty_shards']}` |")
     md.append("")
 
-if "p103_vs_base" in comparisons:
+if "p103_vs_base" in comparisons and comparisons["p103_vs_base"]:
     md += [
         "## Sub-campaign A — PR `#103` (`p103` vs `base`, AOF off)",
         "",
@@ -1148,7 +1222,7 @@ if "p103_vs_base" in comparisons:
         )
     md.append("")
 
-if "p105_vs_base" in comparisons:
+if "p105_vs_base" in comparisons and comparisons["p105_vs_base"]:
     md += [
         "## Sub-campaign B — PR `#105` (`p105` vs `base`, `evict_steady`)",
         "",
@@ -1167,7 +1241,7 @@ if "p105_vs_base" in comparisons:
         )
     md.append("")
 
-if "p106_vs_base" in comparisons and "p106_vs_p94" in comparisons:
+if "p106_vs_base" in comparisons and "p106_vs_p94" in comparisons and comparisons["p106_vs_base"]:
     md += [
         "## Sub-campaign C — PR `#106` (`p106` vs `base` and `p106` vs `p94`)",
         "",
@@ -1177,6 +1251,8 @@ if "p106_vs_base" in comparisons and "p106_vs_p94" in comparisons:
         "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for cname in CELLS_C_NAMES:
+        if cname not in comparisons["p106_vs_base"] or cname not in comparisons["p106_vs_p94"]:
+            continue
         eb = comparisons["p106_vs_base"][cname]
         e94 = comparisons["p106_vs_p94"][cname]
         b, p94_d, p106_d = eb["base"], e94["p94"], eb["p106"]
@@ -1186,21 +1262,22 @@ if "p106_vs_base" in comparisons and "p106_vs_p94" in comparisons:
             f"{fmt_ci(eb['ratio_block_t_95'])} | {fmt_ci(e94['ratio_block_t_95'])} | `{errs}` | `{eb['reply_length_sum_status']}` |"
         )
     md.append("")
-    mix_b = comparisons["p106_vs_base"]["rw50_mix16_p16_everysec"]
-    mix_94 = comparisons["p106_vs_p94"]["rw50_mix16_p16_everysec"]
-    md += [
-        "### Mixed Reader/Writer Breakdown (`rw50_mix16_p16_everysec`, `--reader-conns 16`)",
-        "",
-        prov,
-        "",
-        "| Metric | `base` | `p94` | `p106` | `p106/base` 4-block `t` 95% | `p106/p94` 4-block `t` 95% |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: |",
-        f"| Reader QPS | `{mix_b['base']['reader_qps_mean']/1e6:.3f}M` | `{mix_94['p94']['reader_qps_mean']/1e6:.3f}M` | `{mix_b['p106']['reader_qps_mean']/1e6:.3f}M` | {fmt_ci(mix_b['reader_ratio_block_t_95'])} | {fmt_ci(mix_94['reader_ratio_block_t_95'])} |",
-        f"| Writer QPS | `{mix_b['base']['writer_qps_mean']/1e6:.3f}M` | `{mix_94['p94']['writer_qps_mean']/1e6:.3f}M` | `{mix_b['p106']['writer_qps_mean']/1e6:.3f}M` | {fmt_ci(mix_b['writer_ratio_block_t_95'])} | {fmt_ci(mix_94['writer_ratio_block_t_95'])} |",
-        f"| Reader p99 (`us`) | `{mix_b['base']['reader_p99_mean_us']:.1f}` | `{mix_94['p94']['reader_p99_mean_us']:.1f}` | `{mix_b['p106']['reader_p99_mean_us']:.1f}` | — | — |",
-        f"| Overlap ratio | `{mix_b['base']['overlap_ratio_mean']:.3f}` | `{mix_94['p94']['overlap_ratio_mean']:.3f}` | `{mix_b['p106']['overlap_ratio_mean']:.3f}` | — | — |",
-        "",
-    ]
+    if "rw50_mix16_p16_everysec" in comparisons["p106_vs_base"] and "rw50_mix16_p16_everysec" in comparisons["p106_vs_p94"]:
+        mix_b = comparisons["p106_vs_base"]["rw50_mix16_p16_everysec"]
+        mix_94 = comparisons["p106_vs_p94"]["rw50_mix16_p16_everysec"]
+        md += [
+            "### Mixed Reader/Writer Breakdown (`rw50_mix16_p16_everysec`, `--reader-conns 16`)",
+            "",
+            prov,
+            "",
+            "| Metric | `base` | `p94` | `p106` | `p106/base` 4-block `t` 95% | `p106/p94` 4-block `t` 95% |",
+            "| :--- | :---: | :---: | :---: | :---: | :---: |",
+            f"| Reader QPS | `{mix_b['base']['reader_qps_mean']/1e6:.3f}M` | `{mix_94['p94']['reader_qps_mean']/1e6:.3f}M` | `{mix_b['p106']['reader_qps_mean']/1e6:.3f}M` | {fmt_ci(mix_b['reader_ratio_block_t_95'])} | {fmt_ci(mix_94['reader_ratio_block_t_95'])} |",
+            f"| Writer QPS | `{mix_b['base']['writer_qps_mean']/1e6:.3f}M` | `{mix_94['p94']['writer_qps_mean']/1e6:.3f}M` | `{mix_b['p106']['writer_qps_mean']/1e6:.3f}M` | {fmt_ci(mix_b['writer_ratio_block_t_95'])} | {fmt_ci(mix_94['writer_ratio_block_t_95'])} |",
+            f"| Reader p99 (`us`) | `{mix_b['base']['reader_p99_mean_us']:.1f}` | `{mix_94['p94']['reader_p99_mean_us']:.1f}` | `{mix_b['p106']['reader_p99_mean_us']:.1f}` | — | — |",
+            f"| Overlap ratio | `{mix_b['base']['overlap_ratio_mean']:.3f}` | `{mix_94['p94']['overlap_ratio_mean']:.3f}` | `{mix_b['p106']['overlap_ratio_mean']:.3f}` | — | — |",
+            "",
+        ]
 
 if syscalls:
     md += [
