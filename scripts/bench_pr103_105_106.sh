@@ -978,7 +978,7 @@ if only in ("all", "a"):
 integrity_errors = []
 
 def load_cell_series(sub_id, arm, cell_name):
-    reps_qps, reps_p99 = [], []
+    reps_qps, reps_p99, reps_secs = [], [], []
     reps_rqps, reps_rp99, reps_wqps, reps_wp99, reps_ov = [], [], [], [], []
     blk_qps, blk_rqps, blk_wqps = [], [], []
     blk_rsum = []
@@ -987,6 +987,7 @@ def load_cell_series(sub_id, arm, cell_name):
     other_err_total = 0
     aof_bytes_blocks = []
     aof_bps_blocks = []
+    fsync_mode = "off"
     for blk in range(blocks):
         p = os.path.join(art_dir, "raw", sub_id, arm, f"block_{blk}", f"{cell_name}.json")
         mp = os.path.join(art_dir, "raw", sub_id, arm, f"block_{blk}", f"{cell_name}_meta.json")
@@ -997,10 +998,17 @@ def load_cell_series(sub_id, arm, cell_name):
             d = json.load(f)
         with open(mp) as f:
             m = json.load(f)
+        fsync_mode = m["fsync"]
         rq = d["replicates_qps"]
         rp = d["replicates_p99_us"]
+        # Effective ops per replicate (driver rounds total_ops to conns * pipeline).
+        conns = int(d.get("conns", 32))
+        pipe = int(d.get("pipeline", 1))
+        raw_ops = int(d.get("total_ops", m["ops"]))
+        eff_ops = max(pipe, raw_ops // conns) // pipe * pipe * conns
         reps_qps.extend(rq)
         reps_p99.extend(rp)
+        reps_secs.extend([(eff_ops / q) if q > 0 else 0.0 for q in rq])
         blk_qps.append(statistics.fmean(rq))
         blk_rsum.append(d["checksum"])
         err_total += int(d.get("error_replies", 0))
@@ -1020,10 +1028,14 @@ def load_cell_series(sub_id, arm, cell_name):
             total_sets = int(d["total_sets_executed"]) + int(m["n_keys"])
             aof_bps_blocks.append(aof_b / total_sets if total_sets > 0 else 0.0)
     out = {
+        "fsync": fsync_mode,
         "qps_mean": statistics.fmean(reps_qps),
         "p99_mean_us": statistics.fmean(reps_p99),
+        "rep_secs_min": min(reps_secs) if reps_secs else 0.0,
+        "rep_secs_mean": statistics.fmean(reps_secs) if reps_secs else 0.0,
         "replicates_qps": reps_qps,
         "replicates_p99_us": reps_p99,
+        "replicates_secs": reps_secs,
         "block_qps": blk_qps,
         "block_checksum": blk_rsum,
         "error_replies": err_total,
@@ -1047,6 +1059,8 @@ def load_cell_series(sub_id, arm, cell_name):
         })
     return out
 
+window_flags = []
+
 def compare_pair(sub_id, num_arm, den_arm, cell_names, non_comparable_rsum=()):
     res = {}
     for cname in cell_names:
@@ -1068,10 +1082,21 @@ def compare_pair(sub_id, num_arm, den_arm, cell_names, non_comparable_rsum=()):
                 rsum_status = "MISMATCH"
             else:
                 rsum_status = "EXACT_MATCH"
+        min_win = min(num["rep_secs_min"], den["rep_secs_min"])
+        if num["fsync"] == "everysec":
+            wflag = "UNDER_5S" if min_win < 5.0 else "OK"
+        elif sub_id == "a_pr103":
+            wflag = "UNDER_2S" if min_win < 2.0 else "OK"
+        else:
+            wflag = "N/A"
+        if wflag in ("UNDER_5S", "UNDER_2S"):
+            window_flags.append(f"{sub_id}/{cname} ({num_arm} vs {den_arm}): min_rep_secs={min_win:.2f}s [{wflag}]")
         entry = {
             num_arm: num,
             den_arm: den,
             "reply_length_sum_status": rsum_status,
+            "window_min_secs": min_win,
+            "window_flag": wflag,
             "ratio_block_t_95": block_t_ratio_ci(num["block_qps"], den["block_qps"]),
             "ratio_bca_95_descriptive": bca_ratio_ci(num["replicates_qps"], den["replicates_qps"]),
         }
@@ -1159,6 +1184,7 @@ report = {
         "evict_maxmemory": evict_mm,
     },
     "shard_balance": shard_balance,
+    "window_flags": window_flags,
     "comparisons": comparisons,
     "syscalls": syscalls,
 }
@@ -1209,16 +1235,17 @@ if "p103_vs_base" in comparisons and comparisons["p103_vs_base"]:
         "",
         prov,
         "",
-        "| Cell | `base` QPS | `p103` QPS | `p103/base` 4-block `t` 95% (primary) | `p103/base` BCa 95% (descriptive) | `base` p99 (`us`) | `p103` p99 (`us`) | Errors | Checksum |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Cell | `base` QPS | `p103` QPS | `p103/base` 4-block `t` 95% (primary) | `p103/base` BCa 95% (descriptive) | `base` p99 (`us`) | `p103` p99 (`us`) | Min/Mean Win (`s`) | Flag | Errors | Checksum |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for cname, e in comparisons["p103_vs_base"].items():
         b, p = e["base"], e["p103"]
         errs = f"{b['error_replies']}/{p['error_replies']}"
+        wstr = f"{e['window_min_secs']:.2f}/{min(b['rep_secs_mean'], p['rep_secs_mean']):.2f}"
         md.append(
             f"| `{cname}` | `{b['qps_mean']/1e6:.3f}M` | `{p['qps_mean']/1e6:.3f}M` | "
             f"{fmt_ci(e['ratio_block_t_95'])} | {fmt_ci(e['ratio_bca_95_descriptive'])} | "
-            f"`{b['p99_mean_us']:.1f}` | `{p['p99_mean_us']:.1f}` | `{errs}` | `{e['reply_length_sum_status']}` |"
+            f"`{b['p99_mean_us']:.1f}` | `{p['p99_mean_us']:.1f}` | `{wstr}` | `{e['window_flag']}` | `{errs}` | `{e['reply_length_sum_status']}` |"
         )
     md.append("")
 
@@ -1228,16 +1255,17 @@ if "p105_vs_base" in comparisons and comparisons["p105_vs_base"]:
         "",
         prov,
         "",
-        "| Cell | `base` QPS | `p105` QPS | `p105/base` 4-block `t` 95% (primary) | `p105/base` BCa 95% (descriptive) | `base` AOF B/SET | `p105` AOF B/SET | Errors | Checksum |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Cell | `base` QPS | `p105` QPS | `p105/base` 4-block `t` 95% (primary) | `p105/base` BCa 95% (descriptive) | `base` AOF B/SET | `p105` AOF B/SET | Min/Mean Win (`s`) | Flag | Errors | Checksum |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for cname, e in comparisons["p105_vs_base"].items():
         b, p = e["base"], e["p105"]
         errs = f"{b['error_replies']}/{p['error_replies']}"
+        wstr = f"{e['window_min_secs']:.2f}/{min(b['rep_secs_mean'], p['rep_secs_mean']):.2f}"
         md.append(
             f"| `{cname}` | `{b['qps_mean']/1e6:.3f}M` | `{p['qps_mean']/1e6:.3f}M` | "
             f"{fmt_ci(e['ratio_block_t_95'])} | {fmt_ci(e['ratio_bca_95_descriptive'])} | "
-            f"`{b['aof_bytes_per_set_mean']:.1f}` | `{p['aof_bytes_per_set_mean']:.1f}` | `{errs}` | `{e['reply_length_sum_status']}` |"
+            f"`{b['aof_bytes_per_set_mean']:.1f}` | `{p['aof_bytes_per_set_mean']:.1f}` | `{wstr}` | `{e['window_flag']}` | `{errs}` | `{e['reply_length_sum_status']}` |"
         )
     md.append("")
 
@@ -1247,8 +1275,8 @@ if "p106_vs_base" in comparisons and "p106_vs_p94" in comparisons and comparison
         "",
         prov,
         "",
-        "| Cell | `base` QPS | `p94` QPS | `p106` QPS | `p106/base` 4-block `t` 95% | `p106/p94` 4-block `t` 95% | Errors | Checksum |",
-        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+        "| Cell | `base` QPS | `p94` QPS | `p106` QPS | `p106/base` 4-block `t` 95% | `p106/p94` 4-block `t` 95% | Min Win (`s`) | Flag | Errors | Checksum |",
+        "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
     ]
     for cname in CELLS_C_NAMES:
         if cname not in comparisons["p106_vs_base"] or cname not in comparisons["p106_vs_p94"]:
@@ -1257,9 +1285,11 @@ if "p106_vs_base" in comparisons and "p106_vs_p94" in comparisons and comparison
         e94 = comparisons["p106_vs_p94"][cname]
         b, p94_d, p106_d = eb["base"], e94["p94"], eb["p106"]
         errs = f"{b['error_replies']}/{p94_d['error_replies']}/{p106_d['error_replies']}"
+        min_win3 = min(eb["window_min_secs"], e94["window_min_secs"])
+        wflag3 = "UNDER_5S" if (eb["window_flag"] == "UNDER_5S" or e94["window_flag"] == "UNDER_5S") else eb["window_flag"]
         md.append(
             f"| `{cname}` | `{b['qps_mean']/1e6:.3f}M` | `{p94_d['qps_mean']/1e6:.3f}M` | `{p106_d['qps_mean']/1e6:.3f}M` | "
-            f"{fmt_ci(eb['ratio_block_t_95'])} | {fmt_ci(e94['ratio_block_t_95'])} | `{errs}` | `{eb['reply_length_sum_status']}` |"
+            f"{fmt_ci(eb['ratio_block_t_95'])} | {fmt_ci(e94['ratio_block_t_95'])} | `{min_win3:.2f}` | `{wflag3}` | `{errs}` | `{eb['reply_length_sum_status']}` |"
         )
     md.append("")
     if "rw50_mix16_p16_everysec" in comparisons["p106_vs_base"] and "rw50_mix16_p16_everysec" in comparisons["p106_vs_p94"]:
