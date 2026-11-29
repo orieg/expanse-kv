@@ -825,3 +825,185 @@ async fn handle_metrics_conn(mut stream: TcpStream, state: Arc<ServerState>) {
     );
     let _write_res = stream.write_all(response.as_bytes()).await;
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::VecDeque;
+    use std::pin::Pin;
+    use std::sync::Mutex;
+    use std::task::{Context, Poll, Waker};
+
+    /// In-memory `AsyncRead + AsyncWrite` stream modelling a user-space
+    /// buffered TLS layer (`tokio-rustls`): `poll_write` only stages bytes in
+    /// `staged`, and those bytes become visible to the client ONLY when
+    /// `poll_flush` runs. `poll_shutdown` records `shutdown_called`.
+    struct SharedPipe {
+        c2s: VecDeque<u8>,
+        c2s_eof: bool,
+        c2s_waker: Option<Waker>,
+        staged: Vec<u8>,
+        flushed: VecDeque<u8>,
+        flushed_waker: Option<Waker>,
+        shutdown_called: bool,
+    }
+
+    struct BufferedServerStream(Arc<Mutex<SharedPipe>>);
+
+    impl AsyncRead for BufferedServerStream {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut tokio::io::ReadBuf<'_>,
+        ) -> Poll<std::io::Result<()>> {
+            let mut pipe = self.0.lock().unwrap();
+            if !pipe.c2s.is_empty() {
+                let n = pipe.c2s.len().min(buf.remaining());
+                for _ in 0..n {
+                    if let Some(b) = pipe.c2s.pop_front() {
+                        buf.put_slice(&[b]);
+                    }
+                }
+                return Poll::Ready(Ok(()));
+            }
+            if pipe.c2s_eof {
+                return Poll::Ready(Ok(()));
+            }
+            pipe.c2s_waker = Some(cx.waker().clone());
+            Poll::Pending
+        }
+    }
+
+    impl AsyncWrite for BufferedServerStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<std::io::Result<usize>> {
+            let mut pipe = self.0.lock().unwrap();
+            pipe.staged.extend_from_slice(buf);
+            Poll::Ready(Ok(buf.len()))
+        }
+
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let mut pipe = self.0.lock().unwrap();
+            if !pipe.staged.is_empty() {
+                let drained: Vec<u8> = std::mem::take(&mut pipe.staged);
+                pipe.flushed.extend(drained);
+                if let Some(w) = pipe.flushed_waker.take() {
+                    w.wake();
+                }
+            }
+            Poll::Ready(Ok(()))
+        }
+
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+            let mut pipe = self.0.lock().unwrap();
+            pipe.shutdown_called = true;
+            if let Some(w) = pipe.flushed_waker.take() {
+                w.wake();
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    fn new_pipe() -> (Arc<Mutex<SharedPipe>>, BufferedServerStream) {
+        let shared = Arc::new(Mutex::new(SharedPipe {
+            c2s: VecDeque::new(),
+            c2s_eof: false,
+            c2s_waker: None,
+            staged: Vec::new(),
+            flushed: VecDeque::new(),
+            flushed_waker: None,
+            shutdown_called: false,
+        }));
+        (Arc::clone(&shared), BufferedServerStream(shared))
+    }
+
+    fn client_send(pipe: &Arc<Mutex<SharedPipe>>, data: &[u8]) {
+        let mut p = pipe.lock().unwrap();
+        p.c2s.extend(data);
+        if let Some(w) = p.c2s_waker.take() {
+            w.wake();
+        }
+    }
+
+    async fn client_read_exact(pipe: &Arc<Mutex<SharedPipe>>, want: usize) -> Vec<u8> {
+        tokio::time::timeout(
+            Duration::from_secs(2),
+            std::future::poll_fn(|cx| {
+                let mut p = pipe.lock().unwrap();
+                if p.flushed.len() >= want {
+                    let out: Vec<u8> = p.flushed.drain(..want).collect();
+                    return Poll::Ready(out);
+                }
+                p.flushed_waker = Some(cx.waker().clone());
+                Poll::Pending
+            }),
+        )
+        .await
+        .expect("timed out waiting for flushed bytes (missing stream.flush())")
+    }
+
+    #[test]
+    fn handle_resp_conn_flushes_every_reply_max_query_error_and_pre_close_deterministically() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_io()
+            .enable_time()
+            .build()
+            .unwrap();
+        let local = LocalSet::new();
+        rt.block_on(local.run_until(async {
+            // 1. Normal reply + pre-close QUIT reply + TLS shutdown (close_notify).
+            let state = Arc::new(ServerState::from_config(&ServerConfig::default()).unwrap());
+            let (pipe, server_stream) = new_pipe();
+            let srv =
+                tokio::task::spawn_local(handle_resp_conn(server_stream, Arc::clone(&state), 1, 0));
+
+            // Send PING and require +PONG\r\n to become readable with NO further input.
+            client_send(&pipe, b"*1\r\n$4\r\nPING\r\n");
+            let pong = client_read_exact(&pipe, 7).await;
+            assert_eq!(pong, b"+PONG\r\n");
+
+            // Send SET + QUIT: both replies must flush and shutdown() must be called.
+            client_send(
+                &pipe,
+                b"*3\r\n$3\r\nSET\r\n$1\r\nk\r\n$1\r\nv\r\n*1\r\n$4\r\nQUIT\r\n",
+            );
+            let replies = client_read_exact(&pipe, 10).await;
+            assert_eq!(replies, b"+OK\r\n+OK\r\n");
+            tokio::time::timeout(Duration::from_secs(2), srv)
+                .await
+                .expect("server task did not exit after QUIT")
+                .unwrap();
+            assert!(
+                pipe.lock().unwrap().shutdown_called,
+                "handle_resp_conn must call stream.shutdown() on clean close"
+            );
+
+            // 2. Max-query error path (unauthenticated > 64 KiB): error reply must flush.
+            let auth_cfg = ServerConfig {
+                requirepass: Some("secret".to_string()),
+                ..ServerConfig::default()
+            };
+            let auth_state = Arc::new(ServerState::from_config(&auth_cfg).unwrap());
+            let (pipe2, server_stream2) = new_pipe();
+            let srv2 = tokio::task::spawn_local(handle_resp_conn(
+                server_stream2,
+                Arc::clone(&auth_state),
+                2,
+                0,
+            ));
+
+            let oversized = vec![b'X'; MAX_PRE_AUTH_QUERY_BYTES + 128];
+            client_send(&pipe2, &oversized);
+            let err_reply = client_read_exact(&pipe2, 32).await;
+            assert_eq!(err_reply, b"-ERR max query buffer exceeded\r\n");
+            tokio::time::timeout(Duration::from_secs(2), srv2)
+                .await
+                .expect("server task did not exit after max-query error")
+                .unwrap();
+            assert!(pipe2.lock().unwrap().shutdown_called);
+        }));
+    }
+}
