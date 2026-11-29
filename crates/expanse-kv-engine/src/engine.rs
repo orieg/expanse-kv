@@ -228,12 +228,16 @@ pub enum EngineError {
     ConflictingOptions,
     /// Bitmap offset exceeded Redis's 32-bit limit (`2^32 - 1`).
     BitOffsetOutOfRange,
+    /// Memory budget exceeded while deferred eviction logging is active;
+    /// caller must run [`Engine::evict_to_headroom`] under exclusive write
+    /// isolation and log eviction `DEL`s before retrying the mutation.
+    EvictionNeeded,
 }
 
 impl EngineError {
     /// Complete list of [`EngineError`] variants for exhaustive replay error
     /// classification.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::WrongType,
         Self::NotAnInteger,
         Self::Overflow,
@@ -241,6 +245,7 @@ impl EngineError {
         Self::Oom,
         Self::ConflictingOptions,
         Self::BitOffsetOutOfRange,
+        Self::EvictionNeeded,
     ];
 
     /// Returns `true` for errors that can legitimately occur during AOF replay
@@ -254,7 +259,8 @@ impl EngineError {
             Self::Oom
             | Self::InvalidScore
             | Self::ConflictingOptions
-            | Self::BitOffsetOutOfRange => false,
+            | Self::BitOffsetOutOfRange
+            | Self::EvictionNeeded => false,
         }
     }
 }
@@ -275,6 +281,7 @@ impl fmt::Display for EngineError {
             Self::BitOffsetOutOfRange => {
                 f.write_str("ERR bit offset is not an integer or out of range")
             }
+            Self::EvictionNeeded => f.write_str("ERR eviction required before mutation"),
         }
     }
 }
@@ -337,6 +344,14 @@ pub struct Engine {
     clock_override_ms: AtomicU64,
     /// Round-robin starting shard cursor for [`Self::active_expire_cycle`].
     expire_cursor: std::sync::atomic::AtomicUsize,
+    /// When `true` (AOF enabled during live serving), mutating commands return
+    /// [`EngineError::EvictionNeeded`] instead of evicting inline, allowing the
+    /// server router to evict under exclusive `tx_gate` and log eviction `DEL`s
+    /// in strict apply order before executing the mutation.
+    defer_eviction: std::sync::atomic::AtomicBool,
+    /// Optional collector recording keys evicted inline during AOF replay
+    /// (`None` during normal serving for zero overhead).
+    replay_evicted: Mutex<Option<Vec<Vec<u8>>>>,
 }
 
 impl Default for Engine {
@@ -364,7 +379,55 @@ impl Engine {
             next_bitmap_id: AtomicU32::new(1),
             clock_override_ms: AtomicU64::new(0),
             expire_cursor: std::sync::atomic::AtomicUsize::new(0),
+            defer_eviction: std::sync::atomic::AtomicBool::new(false),
+            replay_evicted: Mutex::new(None),
         }
+    }
+
+    /// Enables or disables deferred eviction mode (used when AOF is active so
+    /// the router can log eviction `DEL`s in apply order before the mutation).
+    pub fn set_defer_eviction(&self, defer: bool) {
+        self.defer_eviction.store(defer, Ordering::Release);
+    }
+
+    /// Enables recording of inline-evicted keys (used during AOF replay).
+    pub fn enable_eviction_tracking(&self) {
+        let mut guard = self
+            .replay_evicted
+            .lock()
+            .expect("replay evicted lock poisoned");
+        *guard = Some(Vec::new());
+    }
+
+    /// Disables eviction tracking and returns all recorded evicted keys in order.
+    #[must_use]
+    pub fn take_tracked_evictions(&self) -> Vec<Vec<u8>> {
+        self.replay_evicted
+            .lock()
+            .expect("replay evicted lock poisoned")
+            .take()
+            .unwrap_or_default()
+    }
+
+    /// Configured `maxmemory` limit in bytes (`0` = unbounded).
+    #[inline]
+    #[must_use]
+    pub const fn max_memory(&self) -> usize {
+        self.config.max_memory
+    }
+
+    /// Configured [`EvictionPolicy`].
+    #[inline]
+    #[must_use]
+    pub const fn eviction_policy(&self) -> EvictionPolicy {
+        self.config.eviction_policy
+    }
+
+    /// Returns the shard index for `key`.
+    #[inline]
+    #[must_use]
+    pub fn shard_idx_for_key(&self, key: &[u8]) -> usize {
+        self.shard_idx(key)
     }
 
     #[inline]
@@ -626,6 +689,65 @@ impl Engine {
         expired_count
     }
 
+    /// Evicts keys across shards starting from `start_shard` down to a small
+    /// headroom margin below `max_memory` (`headroom = (limit / 64).min(65_536)`),
+    /// returning `(evicted_keys, status)` so the caller can append `DEL` records
+    /// to the AOF for every key removed from memory (even if `status` is
+    /// `Err(EngineError::Oom)` after exhausting evictable keys).
+    ///
+    /// Caller MUST hold exclusive write isolation (`tx_gate.write()`) and MUST
+    /// NOT hold any shard `mutation_lock`.
+    pub fn evict_to_headroom(&self, start_shard: usize) -> (Vec<Vec<u8>>, Result<(), EngineError>) {
+        let limit = self.config.max_memory;
+        if limit == 0 || self.mem_used() <= limit {
+            return (Vec::new(), Ok(()));
+        }
+        if self.config.eviction_policy == EvictionPolicy::NoEviction {
+            return (Vec::new(), Err(EngineError::Oom));
+        }
+        // Fraction-bounded headroom (at most 1/64 of max_memory, capped at 64 KiB)
+        // so tiny max_memory limits never underflow or evict the entire keyspace.
+        let headroom = (limit / 64).min(65_536);
+        let target = limit.saturating_sub(headroom);
+        let mut evicted = Vec::new();
+        let n = self.shards.len();
+
+        // Loop passes across all shards until `mem_used() <= target` or a full
+        // pass evicts zero keys.
+        loop {
+            let before_len = evicted.len();
+            for offset in 0..n {
+                if self.mem_used() <= target {
+                    return (evicted, Ok(()));
+                }
+                let sid = (start_shard + offset) & self.shard_mask;
+                let _guard = self.shards[sid]
+                    .mutation_lock
+                    .lock()
+                    .expect("mutation lock poisoned");
+                if self
+                    .enforce_memory_limit_locked_into(sid, target, Some(&mut evicted))
+                    .is_ok()
+                    && self.mem_used() <= target
+                {
+                    return (evicted, Ok(()));
+                }
+            }
+            if self.mem_used() <= target {
+                return (evicted, Ok(()));
+            }
+            if evicted.len() == before_len {
+                break;
+            }
+        }
+
+        if self.mem_used() <= limit {
+            (evicted, Ok(()))
+        } else {
+            (evicted, Err(EngineError::Oom))
+        }
+    }
+
     /// Evicts across all shards (starting from `start_shard`) when `max_memory`
     /// is exceeded. Caller MUST NOT hold any shard `mutation_lock`.
     fn enforce_memory_limit_cross_shard(&self, start_shard: usize) -> Result<(), EngineError> {
@@ -635,6 +757,9 @@ impl Engine {
         }
         if self.config.eviction_policy == EvictionPolicy::NoEviction {
             return Err(EngineError::Oom);
+        }
+        if self.defer_eviction.load(Ordering::Acquire) {
+            return Err(EngineError::EvictionNeeded);
         }
         let n = self.shards.len();
         for offset in 0..n {
@@ -646,7 +771,10 @@ impl Engine {
                 .mutation_lock
                 .lock()
                 .expect("mutation lock poisoned");
-            if self.enforce_memory_limit_locked(sid).is_ok() {
+            if self
+                .enforce_memory_limit_locked_into(sid, limit, None)
+                .is_ok()
+            {
                 return Ok(());
             }
         }
@@ -664,12 +792,47 @@ impl Engine {
         if limit == 0 || self.mem_used() <= limit {
             return Ok(());
         }
+        if self.config.eviction_policy == EvictionPolicy::NoEviction {
+            return Err(EngineError::Oom);
+        }
+        if self.defer_eviction.load(Ordering::Acquire) {
+            return Err(EngineError::EvictionNeeded);
+        }
+        self.enforce_memory_limit_locked_into(shard_idx, limit, None)
+    }
+
+    fn record_inline_evicted(&self, key: &[u8], out: &mut Option<&mut Vec<Vec<u8>>>) {
+        if let Some(vec) = out.as_deref_mut() {
+            vec.push(key.to_vec());
+            return;
+        }
+        let mut guard = self
+            .replay_evicted
+            .lock()
+            .expect("replay evicted lock poisoned");
+        if let Some(ref mut tracked) = *guard {
+            tracked.push(key.to_vec());
+        }
+    }
+
+    /// Evicts up to 64 keys from `shard_idx` until `mem_used() <= target_mem`.
+    /// Caller MUST hold `shard.mutation_lock` for `shard_idx`.
+    fn enforce_memory_limit_locked_into(
+        &self,
+        shard_idx: usize,
+        target_mem: usize,
+        mut out: Option<&mut Vec<Vec<u8>>>,
+    ) -> Result<(), EngineError> {
+        let limit = self.config.max_memory;
+        if limit == 0 || self.mem_used() <= target_mem {
+            return Ok(());
+        }
         let shard = &self.shards[shard_idx];
         match self.config.eviction_policy {
             EvictionPolicy::NoEviction => Err(EngineError::Oom),
             EvictionPolicy::VolatileTtl => {
                 for _ in 0..64 {
-                    if self.mem_used() <= limit {
+                    if self.mem_used() <= target_mem {
                         return Ok(());
                     }
                     let batch = scan_prefix_batch(&shard.ttl, &[], None, 1);
@@ -677,11 +840,13 @@ impl Engine {
                         return Err(EngineError::Oom);
                     };
                     shard.ttl.remove(&tk);
-                    if let Ok((_, key)) = decode_ttl_key(&tk) {
-                        self.delete_key_locked(key);
+                    if let Ok((_, key)) = decode_ttl_key(&tk)
+                        && self.delete_key_locked(key)
+                    {
+                        self.record_inline_evicted(key, &mut out);
                     }
                 }
-                if self.mem_used() <= limit {
+                if self.mem_used() <= target_mem {
                     Ok(())
                 } else {
                     Err(EngineError::Oom)
@@ -689,7 +854,7 @@ impl Engine {
             }
             EvictionPolicy::AllKeysLru => {
                 for _ in 0..64 {
-                    if self.mem_used() <= limit {
+                    if self.mem_used() <= target_mem {
                         return Ok(());
                     }
                     // Advance the shard's rotating key bookmark by up to 16 keys
@@ -766,9 +931,11 @@ impl Engine {
                     lru_state.pool = refreshed;
                     drop(lru_state);
 
-                    self.delete_key_locked(&vkey);
+                    if self.delete_key_locked(&vkey) {
+                        self.record_inline_evicted(&vkey, &mut out);
+                    }
                 }
-                if self.mem_used() <= limit {
+                if self.mem_used() <= target_mem {
                     Ok(())
                 } else {
                     Err(EngineError::Oom)

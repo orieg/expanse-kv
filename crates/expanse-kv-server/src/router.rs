@@ -1,7 +1,7 @@
 //! RESP2/RESP3 command router, per-connection state (`MULTI`/`EXEC`, `AUTH`,
 //! `HELLO`), and AOF persistence integration (`docs/PRD.md` §4.2, §7 Phase 3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -11,7 +11,7 @@ use expanse_kv_core::resp::{
     encode_simple_error, encode_simple_string,
 };
 use expanse_kv_engine::{
-    Engine, EngineError, EngineReader, KeyType, LexBound, ScoreBound, SetOptions,
+    Engine, EngineError, EngineReader, EvictionPolicy, KeyType, LexBound, ScoreBound, SetOptions,
 };
 use expanse_kv_persist::aof::{
     AofError, AofWriter, FsyncPolicy, encode_aof_command, is_aof_mutating_command, replay_aof,
@@ -227,6 +227,134 @@ type AofIoFaultHook =
 
 const AOF_FAULTED_ERR: &[u8] = b"ERR AOF is in error state; run BGREWRITEAOF to recover";
 
+/// Maximum keys per chunked `DEL` AOF frame emitted for eviction deletes so a
+/// single RESP array never exceeds parser argument or frame size limits.
+const EVICTION_DEL_CHUNK_MAX_KEYS: usize = 128;
+const EVICTION_DEL_CHUNK_MAX_BYTES: usize = 64 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetOutcome {
+    Mutated,
+    NoOp,
+    EvictionNeeded,
+}
+
+#[inline]
+fn is_evicting_command(cmd: &[u8]) -> bool {
+    matches!(
+        cmd,
+        b"SET"
+            | b"MSET"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"DECRBY"
+            | b"HSET"
+            | b"ZADD"
+            | b"SETBIT"
+    )
+}
+
+/// Encodes `keys` into one or more plain RESP `DEL k1 ... kN` commands bounded
+/// by [`EVICTION_DEL_CHUNK_MAX_KEYS`] and [`EVICTION_DEL_CHUNK_MAX_BYTES`],
+/// returning the number of `DEL` commands appended to `out`.
+fn encode_eviction_dels(keys: &[Vec<u8>], out: &mut Vec<u8>) -> u64 {
+    if keys.is_empty() {
+        return 0;
+    }
+    let mut cmds = 0u64;
+    let mut chunk: Vec<&[u8]> = Vec::with_capacity(EVICTION_DEL_CHUNK_MAX_KEYS + 1);
+    chunk.push(b"DEL");
+    let mut chunk_bytes = 0usize;
+
+    for k in keys {
+        if chunk.len() > 1
+            && (chunk.len() > EVICTION_DEL_CHUNK_MAX_KEYS
+                || chunk_bytes.saturating_add(k.len()) > EVICTION_DEL_CHUNK_MAX_BYTES)
+        {
+            encode_aof_command(&chunk, out);
+            cmds += 1;
+            chunk.truncate(1);
+            chunk_bytes = 0;
+        }
+        chunk.push(k.as_slice());
+        chunk_bytes = chunk_bytes.saturating_add(k.len());
+    }
+    if chunk.len() > 1 {
+        encode_aof_command(&chunk, out);
+        cmds += 1;
+    }
+    cmds
+}
+
+/// Encodes a single live key's current in-memory state (`SET`, `HSET`, `ZADD`,
+/// `SETBIT`, plus optional `PEXPIREAT`) into `out` as plain RESP commands.
+fn encode_key_state_for_aof(
+    engine: &Engine,
+    key: &[u8],
+    now_ms: u64,
+    out: &mut Vec<u8>,
+) -> Result<u64, String> {
+    let Some(ktype) = engine.key_type(key) else {
+        return Ok(0);
+    };
+    let mut cmds = 0u64;
+    let pttl = engine.pttl(key);
+    match ktype {
+        KeyType::String => {
+            if let Some(val) = engine
+                .get(key)
+                .map_err(|e| format!("engine read error encoding key state: {e}"))?
+            {
+                encode_aof_command(&[b"SET", key, &val], out);
+                cmds += 1;
+            }
+        }
+        KeyType::Hash => {
+            let mut hcur: Option<Vec<u8>> = None;
+            loop {
+                let hp = engine
+                    .hscan(key, hcur.as_deref(), 256)
+                    .map_err(|e| format!("engine hscan error encoding key state: {e}"))?;
+                for (f, v) in hp.items {
+                    encode_aof_command(&[b"HSET", key, &f, &v], out);
+                    cmds += 1;
+                }
+                hcur = hp.next_cursor;
+                if hcur.is_none() {
+                    break;
+                }
+            }
+        }
+        KeyType::ZSet => {
+            let items = engine
+                .zrange_by_rank(key, 0, -1, false)
+                .map_err(|e| format!("engine zrange error encoding key state: {e}"))?;
+            for (m, s) in items {
+                let s_str = format_score(s);
+                encode_aof_command(&[b"ZADD", key, s_str.as_bytes(), &m], out);
+                cmds += 1;
+            }
+        }
+        KeyType::Bitmap => {
+            let bits = engine
+                .bitmap_set_offsets(key)
+                .map_err(|e| format!("engine bitmap error encoding key state: {e}"))?;
+            for off in bits {
+                let off_s = off.to_string();
+                encode_aof_command(&[b"SETBIT", key, off_s.as_bytes(), b"1"], out);
+                cmds += 1;
+            }
+        }
+    }
+    if pttl > 0 && cmds > 0 {
+        let exp_s = now_ms.saturating_add(pttl as u64).to_string();
+        encode_aof_command(&[b"PEXPIREAT", key, exp_s.as_bytes()], out);
+        cmds += 1;
+    }
+    Ok(cmds)
+}
+
 enum AofLogMode<'a> {
     None,
     Direct,
@@ -344,6 +472,9 @@ pub struct ServerState {
     /// acquired while holding `aof` or `aof_key_gate`, and never held across
     /// engine calls.
     pub cursors: Mutex<CursorTable>,
+    /// Number of times a live command entered the exclusive eviction-logging
+    /// slow path (for measuring steady-state slow-path frequency).
+    pub aof_eviction_slow_path_total: AtomicU64,
     /// Test-only deterministic hook invoked immediately after
     /// `AofSeqTicket::acquire` and before engine mutation to test per-key
     /// `AofKeyGate` serialization against sequence-inversion races.
@@ -380,6 +511,7 @@ impl ServerState {
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
             cursors: Mutex::new(CursorTable::new()),
+            aof_eviction_slow_path_total: AtomicU64::new(0),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -463,7 +595,13 @@ impl ServerState {
 
         let aof = match &config.aof_path {
             Some(path) => {
+                let mut replay_evicted: Vec<Vec<u8>> = Vec::new();
                 if path.exists() {
+                    let track_evictions = config.engine.max_memory > 0
+                        && config.engine.eviction_policy != EvictionPolicy::NoEviction;
+                    if track_evictions {
+                        temp.engine.enable_eviction_tracking();
+                    }
                     let mut replay_state = ConnState::new(true);
                     let mut sink = Vec::new();
                     let mut reader = temp.engine.reader();
@@ -507,6 +645,9 @@ impl ServerState {
                         Ok(())
                     })
                     .map_err(|e| format!("failed to replay AOF `{}`: {e}", path.display()))?;
+                    if track_evictions {
+                        replay_evicted = temp.engine.take_tracked_evictions();
+                    }
                     if state_errors > 0
                         && let Some((first_idx, first_msg)) = first_state_err
                     {
@@ -516,8 +657,61 @@ impl ServerState {
                         );
                     }
                 }
-                let writer = AofWriter::open(path, config.fsync_policy)
+                let mut writer = AofWriter::open(path, config.fsync_policy)
                     .map_err(|e| format!("failed to open AOF `{}`: {e}", path.display()))?;
+
+                // Close the two-restart replay gap: if replaying an older log
+                // triggered in-memory evictions, reconcile the AOF on disk
+                // (and fsync) before accepting any client connections.
+                if !replay_evicted.is_empty() {
+                    let mut seen = HashSet::with_capacity(replay_evicted.len());
+                    let mut absent = Vec::new();
+                    let mut rebuilt = Vec::new();
+                    for k in replay_evicted {
+                        if seen.insert(k.clone()) {
+                            if temp.engine.key_type(&k).is_none() {
+                                absent.push(k);
+                            } else {
+                                rebuilt.push(k);
+                            }
+                        }
+                    }
+                    let mut reconcile_buf = Vec::new();
+                    let _reconcile_del_cmds = encode_eviction_dels(&absent, &mut reconcile_buf);
+                    let now_ms = temp.engine.now_ms();
+                    for k in &rebuilt {
+                        // A key evicted mid-replay and partially rebuilt by
+                        // later records still has its pre-eviction fields in
+                        // the log; emit an atomic MULTI { DEL k; <live state> }
+                        // EXEC so a subsequent restart reproduces exact live
+                        // state without reviving stale fields.
+                        let mut key_state = Vec::new();
+                        let state_cmds =
+                            encode_key_state_for_aof(&temp.engine, k, now_ms, &mut key_state)?;
+                        encode_aof_command(&[b"MULTI"], &mut reconcile_buf);
+                        encode_aof_command(&[b"DEL", k.as_slice()], &mut reconcile_buf);
+                        if state_cmds > 0 {
+                            reconcile_buf.extend_from_slice(&key_state);
+                        }
+                        encode_aof_command(&[b"EXEC"], &mut reconcile_buf);
+                    }
+                    if !reconcile_buf.is_empty() {
+                        writer
+                            .append_raw_buffered(&reconcile_buf)
+                            .and_then(|()| writer.flush_and_sync())
+                            .map_err(|e| {
+                                format!(
+                                    "failed to persist replay eviction reconciliation to AOF `{}`: {e}",
+                                    path.display()
+                                )
+                            })?;
+                    }
+                }
+
+                // Enable deferred eviction logging for live serving when AOF
+                // is active (leaving AOF-off servers on the unchanged inline
+                // eviction path with zero extra overhead).
+                temp.engine.set_defer_eviction(true);
                 Some(Mutex::new(AofCommitState::new(writer)))
             }
             None => None,
@@ -536,6 +730,7 @@ impl ServerState {
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
             cursors: Mutex::new(CursorTable::new()),
+            aof_eviction_slow_path_total: AtomicU64::new(0),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -682,6 +877,15 @@ impl ServerState {
         let mut guard = aof_mutex
             .lock()
             .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+        // Drain any in-flight AOF sequence tickets that already released
+        // `tx_gate` before committing (e.g. the eviction slow path) so they
+        // finish appending to the old AOF before we scan and swap writers.
+        while guard.next_emit_seq < self.aof_next_seq.load(Ordering::Acquire) {
+            guard = self
+                .aof_cond
+                .wait(guard)
+                .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+        }
         let target_path = guard.writer.path().to_path_buf();
         let now_ms = self.engine.now_ms();
         let (_written, new_writer) =
@@ -862,44 +1066,51 @@ impl ServerState {
                     return;
                 }
                 b"SET" => {
-                    let _rg = self.tx_gate.read(conn.worker_stripe);
-                    if self.aof_faulted.load(Ordering::Acquire) {
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        encode_simple_error(AOF_FAULTED_ERR, out);
-                        return;
-                    }
                     let reply_start = out.len();
-                    // Hold this key's AOF stripe and assign a pre-visibility
-                    // global sequence ticket BEFORE engine mutation so both
-                    // same-key apply order and cross-key causal order are
-                    // preserved without serializing distinct-key mutations.
-                    let _key_guard = if self.aof.is_some() && args.len() >= 2 {
-                        self.aof_key_gate.lock_single(args[1])
-                    } else {
-                        AofKeyGuard::None
-                    };
-                    let seq_ticket = if self.aof.is_some() {
-                        AofSeqTicket::acquire(self)
-                    } else {
-                        AofSeqTicket::none(self)
-                    };
-                    #[cfg(test)]
-                    if self.aof.is_some()
-                        && let Some(ref hook) = self.aof_pre_apply_hook
-                    {
-                        hook(args);
-                    }
-                    let mutated = self.handle_set(args, conn.resp3, reader, out, true);
-                    if mutated {
+                    let outcome = {
+                        let _rg = self.tx_gate.read(conn.worker_stripe);
+                        if self.aof_faulted.load(Ordering::Acquire) {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(AOF_FAULTED_ERR, out);
+                            return;
+                        }
+                        // Hold this key's AOF stripe and assign a pre-visibility
+                        // global sequence ticket BEFORE engine mutation so both
+                        // same-key apply order and cross-key causal order are
+                        // preserved without serializing distinct-key mutations.
+                        let _key_guard = if self.aof.is_some() && args.len() >= 2 {
+                            self.aof_key_gate.lock_single(args[1])
+                        } else {
+                            AofKeyGuard::None
+                        };
+                        let seq_ticket = if self.aof.is_some() {
+                            AofSeqTicket::acquire(self)
+                        } else {
+                            AofSeqTicket::none(self)
+                        };
                         #[cfg(test)]
-                        if let Some(ref hook) = self.aof_pre_append_hook {
+                        if self.aof.is_some()
+                            && let Some(ref hook) = self.aof_pre_apply_hook
+                        {
                             hook(args);
                         }
-                        if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
-                            out.truncate(reply_start);
-                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            encode_simple_error(e.as_bytes(), out);
+                        let outcome = self.handle_set(args, conn.resp3, reader, out, true);
+                        if outcome == SetOutcome::Mutated {
+                            #[cfg(test)]
+                            if let Some(ref hook) = self.aof_pre_append_hook {
+                                hook(args);
+                            }
+                            if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
+                                out.truncate(reply_start);
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(e.as_bytes(), out);
+                            }
                         }
+                        outcome
+                    };
+                    if outcome == SetOutcome::EvictionNeeded {
+                        out.truncate(reply_start);
+                        self.dispatch_with_eviction_slow_path(args, conn, reader, out);
                     }
                     return;
                 }
@@ -997,14 +1208,19 @@ impl ServerState {
                     encode_array_header(queued.len(), out);
                     for qcmd in &queued {
                         let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
+                        self.evict_before_tx_cmd(&refs, &mut tx_aof_sink);
                         // Buffer mutated commands into `tx_aof_sink` so they commit
                         // atomically inside a single `MULTI ... EXEC` AOF frame.
-                        self.dispatch_direct_inner(
+                        let needs_evict = self.dispatch_direct_inner(
                             &refs,
                             conn,
                             reader,
                             out,
                             AofLogMode::InTx(&mut tx_aof_sink),
+                        );
+                        debug_assert!(
+                            !needs_evict,
+                            "pre-eviction under tx_gate.write() must not return EvictionNeeded"
                         );
                     }
                     if tx_aof_sink.1 > 0 {
@@ -1036,12 +1252,17 @@ impl ServerState {
                             continue;
                         }
                         let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
-                        self.dispatch_direct_inner(
+                        self.evict_before_tx_cmd(&refs, &mut tx_aof_sink);
+                        let needs_evict = self.dispatch_direct_inner(
                             &refs,
                             conn,
                             reader,
                             &mut replies[idx],
                             AofLogMode::InTx(&mut tx_aof_sink),
+                        );
+                        debug_assert!(
+                            !needs_evict,
+                            "pre-eviction under tx_gate.write() must not return EvictionNeeded"
                         );
                     }
                     if tx_aof_sink.1 > 0 {
@@ -1147,10 +1368,11 @@ impl ServerState {
     /// successful `BGREWRITEAOF` atomically rewrites the full live state into a
     /// clean AOF file and clears the fault state; a restart without a prior
     /// rewrite drops the unlogged in-memory change (and truncates any trailing
-    /// partial frame cleanly at EOF). Passive/active TTL expiry deletes and
-    /// `maxmemory` eviction deletes are not logged to the AOF (TTL expiry is
-    /// persisted via absolute `PXAT`/`PEXPIREAT` timestamps; eviction remains
-    /// in-memory only).
+    /// partial frame cleanly at EOF). `maxmemory` eviction deletes are logged
+    /// to the AOF as plain RESP `DEL` commands in apply order before the
+    /// causing mutation; passive/active TTL expiry deletes remain unlogged
+    /// because TTL expiry is persisted via absolute `PXAT`/`PEXPIREAT`
+    /// timestamps.
     fn commit_aof_ordered(
         &self,
         seq: u64,
@@ -1320,10 +1542,93 @@ impl ServerState {
                 }
                 st.waiter_results.insert(dseq, dres);
             }
-            self.aof_cond.notify_all();
         }
+        self.aof_cond.notify_all();
 
         own_result
+    }
+
+    /// Runs pre-command headroom eviction while `tx_gate.write()` is already
+    /// held (inside `MULTI`/`EXEC` or `dispatch_with_eviction_slow_path`),
+    /// buffering plain RESP `DEL` commands into `tx_aof_sink` immediately
+    /// before the causing command.
+    fn evict_before_tx_cmd(&self, args: &[&[u8]], tx_aof_sink: &mut (Vec<u8>, u64)) {
+        if self.aof.is_none()
+            || args.is_empty()
+            || self.engine.max_memory() == 0
+            || self.engine.eviction_policy() == EvictionPolicy::NoEviction
+            || self.engine.mem_used() <= self.engine.max_memory()
+        {
+            return;
+        }
+        let mut cmd_buf = [0u8; 24];
+        let cmd = uppercase_stack(args[0], &mut cmd_buf);
+        if !is_evicting_command(cmd) {
+            return;
+        }
+        let start_shard = args.get(1).map_or(0, |k| self.engine.shard_idx_for_key(k));
+        let (evicted, _res) = self.engine.evict_to_headroom(start_shard);
+        if !evicted.is_empty() {
+            tx_aof_sink.1 += encode_eviction_dels(&evicted, &mut tx_aof_sink.0);
+        }
+    }
+
+    /// Exclusive eviction-logging slow path entered when a live AOF-enabled
+    /// command hits [`EngineError::EvictionNeeded`] on the concurrent
+    /// `tx_gate.read()` path.
+    ///
+    /// Acquires `tx_gate.write()` (after all read/stripe locks have been
+    /// dropped), evicts down to headroom, applies the causing command in
+    /// memory, reserves a pre-visibility [`AofSeqTicket`] for `[DEL ...] || [cmd]`,
+    /// **drops `tx_gate.write()` BEFORE waiting on `aof_mutex` / `fsync`** so
+    /// group commit under `FsyncPolicy::Always` is preserved, and commits both
+    /// frames in strict sequence order.
+    fn dispatch_with_eviction_slow_path(
+        &self,
+        args: &[&[u8]],
+        conn: &mut ConnState,
+        reader: &mut EngineReader<'_>,
+        out: &mut Vec<u8>,
+    ) {
+        self.aof_eviction_slow_path_total
+            .fetch_add(1, Ordering::Relaxed);
+        let reply_start = out.len();
+        let tx_write = self.tx_gate.write();
+        if self.aof_faulted.load(Ordering::Acquire) {
+            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            encode_simple_error(AOF_FAULTED_ERR, out);
+            return;
+        }
+        let mut tx_sink: (Vec<u8>, u64) = (Vec::new(), 0);
+        self.evict_before_tx_cmd(args, &mut tx_sink);
+
+        // Acquire the sequence ticket WHILE holding `tx_gate.write()` so every
+        // subsequent writer on any evicted key gets a strictly higher sequence
+        // number, then release `tx_gate.write()` before committing / fsyncing.
+        let seq_ticket = if self.aof.is_some() {
+            AofSeqTicket::acquire(self)
+        } else {
+            AofSeqTicket::none(self)
+        };
+        let needs_evict =
+            self.dispatch_direct_inner(args, conn, reader, out, AofLogMode::InTx(&mut tx_sink));
+        debug_assert!(
+            !needs_evict,
+            "pre-eviction under tx_gate.write() must not return EvictionNeeded"
+        );
+        drop(tx_write);
+
+        if tx_sink.1 > 0 {
+            #[cfg(test)]
+            if let Some(ref hook) = self.aof_pre_append_hook {
+                hook(args);
+            }
+            if let Err(e) = seq_ticket.commit_raw(&tx_sink.0, tx_sink.1) {
+                out.truncate(reply_start);
+                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                encode_simple_error(e.as_bytes(), out);
+            }
+        }
     }
 
     fn dispatch_direct(
@@ -1334,12 +1639,16 @@ impl ServerState {
         out: &mut Vec<u8>,
         log_aof: bool,
     ) {
+        let reply_start = out.len();
         let mode = if log_aof {
             AofLogMode::Direct
         } else {
             AofLogMode::None
         };
-        self.dispatch_direct_inner(args, conn, reader, out, mode);
+        if self.dispatch_direct_inner(args, conn, reader, out, mode) {
+            out.truncate(reply_start);
+            self.dispatch_with_eviction_slow_path(args, conn, reader, out);
+        }
     }
 
     fn dispatch_direct_inner(
@@ -1348,12 +1657,12 @@ impl ServerState {
         conn: &mut ConnState,
         reader: &mut EngineReader<'_>,
         out: &mut Vec<u8>,
-        mode: AofLogMode<'_>,
-    ) {
+        mut mode: AofLogMode<'_>,
+    ) -> bool {
         let log_aof = !matches!(mode, AofLogMode::None);
         let in_tx = matches!(mode, AofLogMode::InTx(_));
         if args.is_empty() {
-            return;
+            return false;
         }
         let reply_start = out.len();
         let mut cmd_buf = [0u8; 24];
@@ -1365,11 +1674,11 @@ impl ServerState {
             CommandArityCheck::WrongArity => {
                 let lower = String::from_utf8_lossy(cmd).to_ascii_lowercase();
                 self.err_arity(&lower, out);
-                return;
+                return false;
             }
             CommandArityCheck::Unknown => {
                 self.err_unknown_command(args[0], out);
-                return;
+                return false;
             }
         }
         let mut mutated = false;
@@ -1401,7 +1710,7 @@ impl ServerState {
         {
             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
             encode_simple_error(AOF_FAULTED_ERR, out);
-            return;
+            return false;
         }
 
         // Hold per-key AOF stripe lock(s) across both engine mutation and
@@ -1617,7 +1926,16 @@ impl ServerState {
                 // client commands (`log_aof == true`) while keeping legacy
                 // permissive parsing on AOF replay (`log_aof == false`) so logs
                 // written by earlier binaries still load cleanly.
-                mutated = self.handle_set(args, conn.resp3, reader, out, log_aof);
+                match self.handle_set(args, conn.resp3, reader, out, log_aof) {
+                    SetOutcome::Mutated => mutated = true,
+                    SetOutcome::NoOp => {}
+                    SetOutcome::EvictionNeeded => {
+                        if !in_tx && log_aof && self.aof.is_some() {
+                            return true;
+                        }
+                        self.err_engine(EngineError::Oom, out);
+                    }
+                }
             }
             b"MGET" => {
                 if args.len() < 2 {
@@ -1644,12 +1962,50 @@ impl ServerState {
                         pairs.push((args[i], args[i + 1]));
                         i += 2;
                     }
-                    match self.engine.mset(&pairs) {
-                        Ok(()) => {
-                            mutated = true;
-                            encode_simple_string(b"OK", out);
+                    if in_tx && self.aof.is_some() {
+                        // Already under `tx_gate.write()` (EXEC or eviction slow path):
+                        // evict before any pair that crosses maxmemory and log DELs
+                        // immediately ahead of the MSET command.
+                        if let AofLogMode::InTx(ref mut sink) = mode {
+                            let mut err_out = None;
+                            for &(k, v) in &pairs {
+                                self.evict_before_tx_cmd(&[b"SET", k], sink);
+                                if let Err(e) = self.engine.set(k, v, SetOptions::default()) {
+                                    err_out = Some(if e == EngineError::EvictionNeeded {
+                                        EngineError::Oom
+                                    } else {
+                                        e
+                                    });
+                                    break;
+                                }
+                            }
+                            if let Some(e) = err_out {
+                                self.err_engine(e, out);
+                            } else {
+                                mutated = true;
+                                encode_simple_string(b"OK", out);
+                            }
                         }
-                        Err(e) => self.err_engine(e, out),
+                    } else {
+                        match self.engine.mset(&pairs) {
+                            Ok(()) => {
+                                mutated = true;
+                                encode_simple_string(b"OK", out);
+                            }
+                            Err(EngineError::EvictionNeeded)
+                                if !in_tx && log_aof && self.aof.is_some() =>
+                            {
+                                return true;
+                            }
+                            Err(e) => self.err_engine(
+                                if e == EngineError::EvictionNeeded {
+                                    EngineError::Oom
+                                } else {
+                                    e
+                                },
+                                out,
+                            ),
+                        }
                     }
                 }
             }
@@ -1662,7 +2018,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(v, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -1675,7 +2043,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(v, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -1688,7 +2068,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(v, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 } else {
                     self.err_engine(EngineError::NotAnInteger, out);
@@ -1704,7 +2096,19 @@ impl ServerState {
                                 mutated = true;
                                 encode_integer(v, out);
                             }
-                            Err(e) => self.err_engine(e, out),
+                            Err(EngineError::EvictionNeeded)
+                                if !in_tx && log_aof && self.aof.is_some() =>
+                            {
+                                return true;
+                            }
+                            Err(e) => self.err_engine(
+                                if e == EngineError::EvictionNeeded {
+                                    EngineError::Oom
+                                } else {
+                                    e
+                                },
+                                out,
+                            ),
                         },
                         None => self.err_engine(EngineError::Overflow, out),
                     }
@@ -1894,7 +2298,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(added as i64, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -1919,7 +2335,7 @@ impl ServerState {
                             Ok(v) => vals.push(v),
                             Err(e) => {
                                 self.err_engine(e, out);
-                                return;
+                                return false;
                             }
                         }
                     }
@@ -1985,7 +2401,7 @@ impl ServerState {
                             }
                             Err(e) => {
                                 self.err_engine(e, out);
-                                return;
+                                return false;
                             }
                         }
                     }
@@ -2016,7 +2432,7 @@ impl ServerState {
                             Some(score) => pairs.push((score, args[i + 1])),
                             None => {
                                 self.err_engine(EngineError::InvalidScore, out);
-                                return;
+                                return false;
                             }
                         }
                         i += 2;
@@ -2026,7 +2442,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(added as i64, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -2088,11 +2516,11 @@ impl ServerState {
                 } else {
                     let Some(min) = parse_score_bound(args[2]) else {
                         self.err_engine(EngineError::InvalidScore, out);
-                        return;
+                        return false;
                     };
                     let Some(max) = parse_score_bound(args[3]) else {
                         self.err_engine(EngineError::InvalidScore, out);
-                        return;
+                        return false;
                     };
                     match self.engine.zremrangebyscore(args[1], &min, &max) {
                         Ok(removed) => {
@@ -2113,7 +2541,7 @@ impl ServerState {
                 } else {
                     let Some(offset) = parse_u64(args[2]) else {
                         self.err_engine(EngineError::BitOffsetOutOfRange, out);
-                        return;
+                        return false;
                     };
                     let bit = match args[3] {
                         b"0" => false,
@@ -2121,7 +2549,7 @@ impl ServerState {
                         _ => {
                             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                             encode_simple_error(b"ERR bit is not an integer or out of range", out);
-                            return;
+                            return false;
                         }
                     };
                     match self.engine.setbit(args[1], offset, bit) {
@@ -2129,7 +2557,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(i64::from(prev), out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -2203,6 +2643,7 @@ impl ServerState {
                 }
             }
         }
+        false
     }
 
     fn handle_hello(&self, args: &[&[u8]], conn: &mut ConnState, out: &mut Vec<u8>) {
@@ -2278,10 +2719,10 @@ impl ServerState {
         reader: &mut EngineReader<'_>,
         out: &mut Vec<u8>,
         strict_validation: bool,
-    ) -> bool {
+    ) -> SetOutcome {
         if args.len() < 3 {
             self.err_arity("set", out);
-            return false;
+            return SetOutcome::NoOp;
         }
         let mut opts = SetOptions::default();
         let mut ttl_specified = false;
@@ -2294,7 +2735,7 @@ impl ServerState {
                 b"KEEPTTL" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     opts.keep_ttl = true;
@@ -2303,18 +2744,18 @@ impl ServerState {
                 b"EX" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     i += 1;
                     let Some(secs) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     };
                     if secs <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     opts.expiry_ms = Some(
                         self.engine
@@ -2325,36 +2766,36 @@ impl ServerState {
                 b"PX" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     i += 1;
                     let Some(ms) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     };
                     if ms <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     opts.expiry_ms = Some(self.engine.now_ms().saturating_add(ms as u64));
                 }
                 b"EXAT" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     i += 1;
                     let Some(ts) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     };
                     if strict_validation && ts <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     opts.expiry_ms = Some(if ts <= 0 {
                         0
@@ -2365,31 +2806,31 @@ impl ServerState {
                 b"PXAT" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     i += 1;
                     let Some(ts) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     };
                     if strict_validation && ts <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     opts.expiry_ms = Some(if ts <= 0 { 0 } else { ts as u64 });
                 }
                 _ => {
                     self.err_syntax(out);
-                    return false;
+                    return SetOutcome::NoOp;
                 }
             }
             i += 1;
         }
         if strict_validation && opts.nx && opts.xx {
             self.err_syntax(out);
-            return false;
+            return SetOutcome::NoOp;
         }
 
         match self.engine.set_with_reader(reader, args[1], args[2], opts) {
@@ -2404,11 +2845,16 @@ impl ServerState {
                 } else {
                     encode_nil(resp3, out);
                 }
-                written
+                if written {
+                    SetOutcome::Mutated
+                } else {
+                    SetOutcome::NoOp
+                }
             }
+            Err(EngineError::EvictionNeeded) => SetOutcome::EvictionNeeded,
             Err(e) => {
                 self.err_engine(e, out);
-                false
+                SetOutcome::NoOp
             }
         }
     }
@@ -5094,5 +5540,681 @@ mod tests {
         for h in handles {
             h.join().expect("thread panicked or deadlocked");
         }
+    }
+
+    fn snapshot_full_keyspace(
+        engine: &expanse_kv_engine::Engine,
+    ) -> Vec<(Vec<u8>, String, Vec<u8>)> {
+        use expanse_kv_engine::KeyType;
+
+        let mut cursor: Option<Vec<u8>> = None;
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let page = engine.scan(cursor.as_deref(), b"", 256);
+            keys.extend(page.items);
+            if page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        keys.sort();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            let Some(ty) = engine.key_type(&k) else {
+                continue;
+            };
+            let ty_str = ty.as_str().to_string();
+            let repr = match ty {
+                KeyType::String => engine.get(&k).unwrap().unwrap_or_default(),
+                KeyType::Hash => {
+                    let mut hcursor: Option<Vec<u8>> = None;
+                    let mut fields: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    loop {
+                        let page = engine.hscan(&k, hcursor.as_deref(), 256).unwrap();
+                        fields.extend(page.items);
+                        if page.next_cursor.is_none() {
+                            break;
+                        }
+                        hcursor = page.next_cursor;
+                    }
+                    fields.sort();
+                    let mut b = Vec::new();
+                    for (f, v) in fields {
+                        b.extend_from_slice(&f);
+                        b.push(b'=');
+                        b.extend_from_slice(&v);
+                        b.push(b';');
+                    }
+                    b
+                }
+                KeyType::ZSet => {
+                    let members = engine.zrange_by_rank(&k, 0, -1, false).unwrap();
+                    let mut b = Vec::new();
+                    for (m, s) in members {
+                        b.extend_from_slice(&m);
+                        b.push(b':');
+                        b.extend_from_slice(s.to_bits().to_le_bytes().as_slice());
+                        b.push(b';');
+                    }
+                    b
+                }
+                KeyType::Bitmap => {
+                    let count = engine.bitcount(&k).unwrap();
+                    count.to_le_bytes().to_vec()
+                }
+            };
+            out.push((k, ty_str, repr));
+        }
+        out
+    }
+
+    #[test]
+    fn aof_logs_evictions_and_replays_identical_state() {
+        use expanse_kv_core::resp::{ParseStatus, RespFrame, parse_frame};
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-aof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for policy in [EvictionPolicy::AllKeysLru, EvictionPolicy::VolatileTtl] {
+            let aof_path = dir.join(format!("evict-{policy:?}.aof"));
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                engine: EngineConfig {
+                    max_memory: 24 * 1024,
+                    eviction_policy: policy,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+
+            let val = vec![b'x'; 1024];
+            let mut inserted: Vec<Vec<u8>> = Vec::new();
+            for i in 0..60u32 {
+                let key = format!("k:{i:03}").into_bytes();
+                let resp = if policy == EvictionPolicy::VolatileTtl {
+                    let ttl = format!("{}", 60_000 + i * 1000).into_bytes();
+                    exec_cmd(&state, &mut conn, &[b"SET", &key, &val, b"PX", &ttl])
+                } else {
+                    exec_cmd(&state, &mut conn, &[b"SET", &key, &val])
+                };
+                assert_eq!(
+                    resp, b"+OK\r\n",
+                    "SET failed for {policy:?} i={i}: {resp:?}"
+                );
+                inserted.push(key);
+            }
+
+            // Confirm at least one key was actually evicted.
+            let evicted_keys: Vec<Vec<u8>> = inserted
+                .iter()
+                .filter(|k| state.engine.get(k).unwrap().is_none())
+                .cloned()
+                .collect();
+            assert!(
+                !evicted_keys.is_empty(),
+                "expected evictions under {policy:?} maxmemory"
+            );
+
+            // Reuse an evicted string key as a Hash, and another as a ZSet,
+            // plus exercise INCRBY/SETBIT under eviction pressure.
+            let reuse_hash = &evicted_keys[0];
+            let hresp = exec_cmd(&state, &mut conn, &[b"HSET", reuse_hash, b"f1", b"v1"]);
+            assert_eq!(hresp, b":1\r\n", "HSET reuse failed: {hresp:?}");
+
+            if evicted_keys.len() > 1 {
+                let reuse_zset = &evicted_keys[1];
+                let zresp = exec_cmd(&state, &mut conn, &[b"ZADD", reuse_zset, b"1.5", b"m1"]);
+                assert_eq!(zresp, b":1\r\n", "ZADD reuse failed: {zresp:?}");
+            }
+            if evicted_keys.len() > 2 {
+                let reuse_ctr = &evicted_keys[2];
+                let iresp = exec_cmd(&state, &mut conn, &[b"INCRBY", reuse_ctr, b"7"]);
+                assert_eq!(iresp, b":7\r\n", "INCRBY reuse failed: {iresp:?}");
+            }
+            if evicted_keys.len() > 3 {
+                let reuse_bmp = &evicted_keys[3];
+                let bresp = exec_cmd(&state, &mut conn, &[b"SETBIT", reuse_bmp, b"12", b"1"]);
+                assert_eq!(bresp, b":0\r\n", "SETBIT reuse failed: {bresp:?}");
+            }
+
+            let live_snap = snapshot_full_keyspace(&state.engine);
+            drop(state);
+
+            // Verify AOF contains explicit DEL commands.
+            let raw_aof = std::fs::read(&aof_path).unwrap();
+            assert!(
+                raw_aof.windows(7).any(|w| w == b"$3\r\nDEL"),
+                "expected DEL frames in AOF for {policy:?}"
+            );
+
+            // Replay with max_memory = 0 (noeviction): exact parity with live state.
+            let replay_cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            let replayed_snap = snapshot_full_keyspace(&replayed.engine);
+            assert_eq!(
+                replayed_snap, live_snap,
+                "AOF replay diverged from live state for {policy:?}"
+            );
+
+            // Mutant / discrimination check: remove all DEL commands from a copy of
+            // the AOF and verify replay diverges (ghost keys reappear and/or HSET
+            // reuse hits WrongType).
+            let mut stripped = Vec::new();
+            let mut pos = 0;
+            while pos < raw_aof.len() {
+                let ParseStatus::Complete { frame, consumed } =
+                    parse_frame(&raw_aof[pos..]).unwrap()
+                else {
+                    break;
+                };
+                let is_del = matches!(
+                    &frame,
+                    RespFrame::Array(args)
+                        if matches!(args.first(), Some(RespFrame::BulkString(c)) if c.eq_ignore_ascii_case(b"DEL"))
+                );
+                if !is_del {
+                    stripped.extend_from_slice(&raw_aof[pos..pos + consumed]);
+                }
+                pos += consumed;
+            }
+            let stripped_path = dir.join(format!("stripped-{policy:?}.aof"));
+            std::fs::write(&stripped_path, &stripped).unwrap();
+            let stripped_cfg = ServerConfig {
+                aof_path: Some(stripped_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let stripped_state = ServerState::from_config(&stripped_cfg).unwrap();
+            let stripped_snap = snapshot_full_keyspace(&stripped_state.engine);
+            assert_ne!(
+                stripped_snap, live_snap,
+                "stripped AOF without eviction DELs must diverge from live state"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_inside_multi_exec_is_logged_and_replayed_atomically() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-multi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("multi.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 20 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+
+        let val = vec![b'm'; 1024];
+        for i in 0..16u32 {
+            let key = format!("pre:{i:02}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+
+        // Now run a MULTI/EXEC that pushes past maxmemory and triggers eviction inside EXEC.
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+        for i in 0..20u32 {
+            let key = format!("tx:{i:02}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+QUEUED\r\n"
+            );
+        }
+        let exec_resp = exec_cmd(&state, &mut conn, &[b"EXEC"]);
+        assert!(
+            exec_resp.starts_with(b"*20\r\n"),
+            "unexpected EXEC: {exec_resp:?}"
+        );
+
+        let live_snap = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        // Verify replay matches live state exactly.
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live_snap);
+
+        // Append an incomplete trailing MULTI with a DEL + SET and verify rollback.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&aof_path)
+                .unwrap();
+            f.write_all(b"*1\r\n$5\r\nMULTI\r\n*2\r\n$3\r\nDEL\r\n$5\r\ntx:19\r\n")
+                .unwrap();
+        }
+        let replayed_trunc = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed_trunc.engine), live_snap);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_fault_latch_before_and_after_apply() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-fault-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("fault.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 16 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_append = Arc::new(AtomicBool::new(false));
+        let fail_append_hook = Arc::clone(&fail_append);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Append && fail_append_hook.load(Ordering::SeqCst) {
+                return Err("injected disk full".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        let val = vec![b'f'; 1024];
+        for i in 0..14u32 {
+            let key = format!("k:{i:02}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+
+        // Inject an AOF I/O fault on the next flush (during an eviction-triggering SET).
+        fail_append.store(true, Ordering::SeqCst);
+
+        let mut faulted = false;
+        for i in 14..40u32 {
+            let key = format!("k:{i:02}").into_bytes();
+            let resp = exec_cmd(&state, &mut conn, &[b"SET", &key, &val]);
+            if resp.starts_with(b"-ERR AOF append failed") {
+                faulted = true;
+                break;
+            }
+        }
+        assert!(faulted, "expected AOF append fault during eviction write");
+
+        // Subsequent write MUST be rejected before mutating memory or evicting.
+        let snap_after_fault = snapshot_full_keyspace(&state.engine);
+        let rejected = exec_cmd(&state, &mut conn, &[b"SET", b"after_fault", &val]);
+        assert!(
+            rejected.starts_with(b"-ERR AOF is in error state"),
+            "expected fault latch rejection, got: {rejected:?}"
+        );
+        assert_eq!(snapshot_full_keyspace(&state.engine), snap_after_fault);
+
+        // Clear fault hook and recover via BGREWRITEAOF.
+        fail_append.store(false, Ordering::SeqCst);
+        let rw = exec_cmd(&state, &mut conn, &[b"BGREWRITEAOF"]);
+        assert!(
+            rw.starts_with(b"+Background"),
+            "BGREWRITEAOF failed: {rw:?}"
+        );
+
+        // Writes succeed again and replay matches live state.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"post_recovery", b"ok"]),
+            b"+OK\r\n"
+        );
+        let live_snap = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live_snap);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_concurrent_writers_and_bgrewriteaof_replay_parity() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-conc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for policy in [FsyncPolicy::EverySec, FsyncPolicy::Always] {
+            let aof_path = dir.join(format!("conc-{policy:?}.aof"));
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: policy,
+                engine: EngineConfig {
+                    max_memory: 32 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 4,
+                },
+                ..ServerConfig::default()
+            };
+            let state = Arc::new(ServerState::from_config(&cfg).unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let mut handles = Vec::new();
+            let iters = if policy == FsyncPolicy::Always {
+                35
+            } else {
+                120
+            };
+            for t in 0..4usize {
+                let st = Arc::clone(&state);
+                handles.push(std::thread::spawn(move || {
+                    let mut conn = ConnState::new(true);
+                    let val = vec![b'a' + (t as u8); 1024];
+                    for i in 0..iters {
+                        let key = format!("w{t}:{i:03}").into_bytes();
+                        let r = exec_cmd(&st, &mut conn, &[b"SET", &key, &val]);
+                        assert_eq!(r, b"+OK\r\n", "concurrent SET failed: {r:?}");
+                    }
+                }));
+            }
+
+            let rw_state = Arc::clone(&state);
+            let rw_stop = Arc::clone(&stop);
+            let rw_handle = std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                while !rw_stop.load(Ordering::Acquire) {
+                    let r = exec_cmd(&rw_state, &mut conn, &[b"BGREWRITEAOF"]);
+                    assert!(r.starts_with(b"+Background"), "rewrite failed: {r:?}");
+                    std::thread::yield_now();
+                }
+            });
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            stop.store(true, Ordering::Release);
+            rw_handle.join().unwrap();
+
+            assert!(
+                state.aof_eviction_slow_path_total.load(Ordering::Relaxed) > 0,
+                "expected eviction slow-path invocations under {policy:?}"
+            );
+            state.flush_aof().unwrap();
+            let live_snap = snapshot_full_keyspace(&state.engine);
+            drop(state);
+
+            let replay_cfg = ServerConfig {
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 4,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            assert_eq!(
+                snapshot_full_keyspace(&replayed.engine),
+                live_snap,
+                "concurrent eviction + rewrite replay diverged for {policy:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_replay_eviction_reconciliation_handles_absent_and_rebuilt_keys() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("replay_reconcile.aof");
+
+        // First, write a large AOF with no maxmemory limit.
+        {
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+            let val = vec![b'r'; 1024];
+            for i in 0..50u32 {
+                let key = format!("rk:{i:02}").into_bytes();
+                assert_eq!(
+                    exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                    b"+OK\r\n"
+                );
+            }
+            // Rewrite early keys as a Hash at the end so if they were evicted mid-replay
+            // and then rebuilt, reconciliation must emit MULTI { DEL k; HSET ... } EXEC.
+            for i in 0..5u32 {
+                let key = format!("rk:{i:02}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"DEL", &key]), b":1\r\n");
+                assert_eq!(
+                    exec_cmd(&state, &mut conn, &[b"HSET", &key, b"hf", b"hv"]),
+                    b":1\r\n"
+                );
+            }
+        }
+
+        // Now start a server with a smaller max_memory so replay itself evicts keys
+        // and reconciles them into the AOF before serving.
+        let tight_cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 20 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let tight_state = ServerState::from_config(&tight_cfg).unwrap();
+        let tight_snap = snapshot_full_keyspace(&tight_state.engine);
+        assert!(
+            tight_snap.len() < 50,
+            "expected replay under tight maxmemory to evict some keys (got {})",
+            tight_snap.len()
+        );
+        drop(tight_state);
+
+        // Second replay with max_memory = 0 (noeviction): MUST match tight_snap exactly!
+        let unlimited_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&unlimited_cfg).unwrap();
+        assert_eq!(
+            snapshot_full_keyspace(&replayed.engine),
+            tight_snap,
+            "second replay with unlimited memory must match post-reconciliation state"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_disabled_when_aof_is_none_and_amortized_when_enabled() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        // 1. Without AOF: defer_eviction is false and slow-path counter stays 0.
+        let no_aof_cfg = ServerConfig {
+            aof_path: None,
+            engine: EngineConfig {
+                max_memory: 24 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let no_aof = ServerState::from_config(&no_aof_cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let val = vec![b'n'; 1024];
+        for i in 0..50u32 {
+            let key = format!("na:{i:02}").into_bytes();
+            assert_eq!(
+                exec_cmd(&no_aof, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+        assert_eq!(
+            no_aof.aof_eviction_slow_path_total.load(Ordering::Relaxed),
+            0
+        );
+
+        // 2. With AOF + 256 KiB maxmemory (headroom = min(256K/64, 64K) = 4 KiB):
+        //    steady-state 1 KiB SETs should amortize headroom across multiple SETs.
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-amort-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("amort.aof");
+        let aof_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 256 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&aof_cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        // Fill past 256 KiB, then run 100 steady-state SETs.
+        for i in 0..260u32 {
+            let key = format!("fill:{i:03}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+        let before = state.aof_eviction_slow_path_total.load(Ordering::Relaxed);
+        for i in 0..100u32 {
+            let key = format!("steady:{i:03}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+        let slow_hits = state.aof_eviction_slow_path_total.load(Ordering::Relaxed) - before;
+        assert!(
+            slow_hits > 0 && slow_hits < 60,
+            "expected headroom amortization (0 < slow_hits < 60 over 100 steady 1 KiB SETs), got {slow_hits}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

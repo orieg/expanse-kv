@@ -1521,3 +1521,114 @@ fn tls_large_replies_slow_reader_pipelined_and_quit_do_not_stall() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn tcp_aof_eviction_and_type_reuse_replays_cleanly_across_policies() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-tcp-evict-aof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let rt = build_rt();
+    for policy in [FsyncPolicy::Always, FsyncPolicy::EverySec, FsyncPolicy::No] {
+        let aof_path = tmp_dir.join(format!("evict-{policy:?}.aof"));
+        let expected_keys: Vec<(Vec<u8>, Vec<u8>)> = rt.block_on(async {
+            let cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: policy,
+                engine: EngineConfig {
+                    max_memory: 24 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let val = vec![b'v'; 1024];
+            let mut inserted = Vec::new();
+            for i in 0..50u32 {
+                let k = format!("ev:{i:02}").into_bytes();
+                assert_eq!(
+                    send_and_recv(&mut client, &[b"SET", &k, &val]).await,
+                    b"+OK\r\n"
+                );
+                inserted.push(k);
+            }
+
+            // Find an evicted key and reuse it as a Hash over TCP.
+            let mut reused_key = None;
+            for k in &inserted {
+                let r = send_and_recv(&mut client, &[b"GET", k]).await;
+                if r == b"$-1\r\n" {
+                    assert_eq!(
+                        send_and_recv(&mut client, &[b"HSET", k, b"f", b"hashval"]).await,
+                        b":1\r\n"
+                    );
+                    reused_key = Some(k.clone());
+                    break;
+                }
+            }
+            let reused = reused_key.expect("expected at least one evicted key over TCP");
+
+            // Record every key's TYPE over TCP before shutdown.
+            let mut live_types = Vec::new();
+            for k in &inserted {
+                let ty = send_and_recv(&mut client, &[b"TYPE", k]).await;
+                live_types.push((k.clone(), ty));
+            }
+            assert!(
+                live_types
+                    .iter()
+                    .any(|(k, ty)| k == &reused && ty == b"+hash\r\n"),
+                "reused evicted key must have type hash"
+            );
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+            live_types
+        });
+
+        // Restart server with unlimited memory and verify every key's TYPE matches.
+        rt.block_on(async {
+            let replay_cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&replay_cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            for (k, expected_ty) in &expected_keys {
+                let got_ty = send_and_recv(&mut client, &[b"TYPE", k]).await;
+                assert_eq!(
+                    &got_ty,
+                    expected_ty,
+                    "policy={policy:?} key={} type diverged after restart",
+                    String::from_utf8_lossy(k)
+                );
+            }
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        });
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
