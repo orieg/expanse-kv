@@ -68,9 +68,9 @@ and TLS 1.3), indexed by the
     `expanse-kv` `5.03 Mops/s` and `Dragonfly` `5.43 Mops/s`), uniform
     `100% GET`, and `256 B` overflow throughput.
 - **Crash-safe persistence (`fsync=always`):** 1M-command AOF replay (100% CRC64
-  match), 73/73 `SIGKILL` tail truncations with zero acknowledged-write loss
-  under `fsync=always` only, and 64/64 snapshot single-bit corruptions rejected
-  ([`results/phase4/persist_gate.md`](results/phase4/persist_gate.md)).
+  match), 73/73 simulated file tail-cut truncations with zero acknowledged-write
+  loss under `fsync=always` only, and 64/64 snapshot single-bit corruptions
+  rejected ([`results/phase4/persist_gate.md`](results/phase4/persist_gate.md)).
   - **AOF-on write cost (`workload: rw50_c32_p16`, `N = 50,000`, 32C, `P = 16`,
     `n = 20`, measured: AMD Ryzen 9 9955HX 16-Core Processor, `34954a1`;
     [`results/phase4/aof_order_bench.md`](results/phase4/aof_order_bench.md)):**
@@ -79,9 +79,10 @@ and TLS 1.3), indexed by the
     `0.50x` `[0.49, 0.50]` of the racy pre-PR `#74` arm (`8.270 Mops/s`, which
     did not guarantee apply==log order and is not a safe configuration to revert
     to); `fsync=always` measures `11,458.2 ops/s` `[9,651.0, 12,224.0]`
-    (`2.31x` `[2.03, 2.62]` over PR `#74` via coalesced group commit). This
-    buys strict per-key apply==log order across all 21 mutating commands and
-    cross-key causal prefix ordering.
+    (`2.31x` `[2.03, 2.62]`, 4-block `t` `[1.50, 3.17]`, over PR `#74` via
+    coalesced group commit; block 3 had co-resident CI-runner/network load).
+    This buys strict per-key apply==log order across all 21 mutating commands
+    and cross-key causal prefix ordering.
   - **Current AOF semantics & Redis differences (full details in
     [`docs/PRD.md`](docs/PRD.md) §4):**
     - Only `fsync=always` guarantees survival of acknowledged writes across
