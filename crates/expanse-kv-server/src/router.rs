@@ -472,26 +472,30 @@ impl ServerState {
                                 .split(|&b| b == b'\r' || b == b'\n')
                                 .next()
                                 .unwrap_or(&sink);
-                            if err_line.starts_with(b"-OOM") {
-                                return Err(format!(
-                                    "replayed AOF command #{cmd_index} exceeded maxmemory (raise --maxmemory to load this AOF): {}",
-                                    String::from_utf8_lossy(err_line)
-                                ));
-                            }
-                            if is_state_dependent_replay_error(err_line) {
-                                state_errors += 1;
-                                if first_state_err.is_none() {
-                                    first_state_err = Some((
-                                        cmd_index,
-                                        String::from_utf8_lossy(err_line).into_owned(),
+                            match classify_replay_error(err_line) {
+                                ReplayErrorKind::Oom => {
+                                    return Err(format!(
+                                        "replayed AOF command #{cmd_index} exceeded maxmemory (raise --maxmemory to load this AOF): {}",
+                                        String::from_utf8_lossy(err_line)
                                     ));
                                 }
-                                return Ok(());
+                                ReplayErrorKind::StateDependent => {
+                                    state_errors += 1;
+                                    if first_state_err.is_none() {
+                                        first_state_err = Some((
+                                            cmd_index,
+                                            String::from_utf8_lossy(err_line).into_owned(),
+                                        ));
+                                    }
+                                    return Ok(());
+                                }
+                                ReplayErrorKind::Fatal => {
+                                    return Err(format!(
+                                        "replayed AOF command #{cmd_index} returned error: {}",
+                                        String::from_utf8_lossy(err_line)
+                                    ));
+                                }
                             }
-                            return Err(format!(
-                                "replayed AOF command #{cmd_index} returned error: {}",
-                                String::from_utf8_lossy(err_line)
-                            ));
                         }
                         Ok(())
                     })
@@ -2729,15 +2733,28 @@ fn is_mutating_command(cmd: &[u8]) -> bool {
     is_aof_mutating_command(cmd)
 }
 
-/// Returns `true` for RESP error replies that can legitimately occur during AOF
-/// replay due to unlogged `maxmemory` evictions (e.g. a string key evicted and
-/// later overwritten by `HSET` or `INCR`), rather than a corrupted/invalid log.
-fn is_state_dependent_replay_error(err_line: &[u8]) -> bool {
-    err_line.starts_with(b"-WRONGTYPE")
-        || err_line.starts_with(b"-ERR value is not an integer")
-        || err_line.starts_with(b"-ERR value is not a valid float")
-        || err_line.starts_with(b"-ERR bit offset is not an integer")
-        || err_line.starts_with(b"-ERR bit is not an integer")
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReplayErrorKind {
+    Oom,
+    StateDependent,
+    Fatal,
+}
+
+/// Classifies a RESP error reply produced during AOF replay by matching
+/// exhaustively against [`EngineError::ALL`] rather than hardcoded string
+/// prefixes.
+fn classify_replay_error(err_line: &[u8]) -> ReplayErrorKind {
+    let msg = err_line.strip_prefix(b"-").unwrap_or(err_line);
+    for err in EngineError::ALL {
+        if msg == err.to_string().as_bytes() {
+            return match err {
+                EngineError::Oom => ReplayErrorKind::Oom,
+                other if other.is_state_dependent_replay_error() => ReplayErrorKind::StateDependent,
+                _ => ReplayErrorKind::Fatal,
+            };
+        }
+    }
+    ReplayErrorKind::Fatal
 }
 
 #[inline]
@@ -4070,14 +4087,17 @@ mod tests {
         }
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
-        // 1. State-dependent errors (WRONGTYPE / non-integer INCR) can occur
-        // legitimately after an unlogged maxmemory eviction: replay must
-        // continue and preserve subsequent commands rather than refusing boot.
+        // 1. State-dependent errors (WRONGTYPE / non-integer INCR / i64::MAX
+        // overflow) can occur legitimately after an unlogged maxmemory
+        // eviction: replay must continue and preserve subsequent commands
+        // rather than refusing boot.
         let evict_aof = tmp_dir.join("post-eviction-state-err.aof");
         let mut raw = Vec::new();
         encode_aof_command(&[b"SET", b"k1", b"notanint"], &mut raw);
         encode_aof_command(&[b"HSET", b"k1", b"f", b"v"], &mut raw);
         encode_aof_command(&[b"INCR", b"k1"], &mut raw);
+        encode_aof_command(&[b"SET", b"maxctr", b"9223372036854775807"], &mut raw);
+        encode_aof_command(&[b"INCR", b"maxctr"], &mut raw);
         encode_aof_command(&[b"SET", b"k2", b"ok"], &mut raw);
         std::fs::write(&evict_aof, &raw).unwrap();
         let evict_cfg = ServerConfig {
@@ -4086,7 +4106,7 @@ mod tests {
             ..ServerConfig::default()
         };
         let replayed = ServerState::from_config(&evict_cfg).expect(
-            "AOF replay must continue past state-dependent WRONGTYPE/non-integer errors after unlogged eviction",
+            "AOF replay must continue past state-dependent WRONGTYPE/non-integer/overflow errors after unlogged eviction",
         );
         assert_eq!(replayed.engine.get(b"k2").unwrap(), Some(b"ok".to_vec()));
         drop(replayed);

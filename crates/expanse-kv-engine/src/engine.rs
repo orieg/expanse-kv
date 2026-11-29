@@ -220,6 +220,35 @@ pub enum EngineError {
     BitOffsetOutOfRange,
 }
 
+impl EngineError {
+    /// Complete list of [`EngineError`] variants for exhaustive replay error
+    /// classification.
+    pub const ALL: [Self; 7] = [
+        Self::WrongType,
+        Self::NotAnInteger,
+        Self::Overflow,
+        Self::InvalidScore,
+        Self::Oom,
+        Self::ConflictingOptions,
+        Self::BitOffsetOutOfRange,
+    ];
+
+    /// Returns `true` for errors that can legitimately occur during AOF replay
+    /// after an unlogged `maxmemory` eviction (e.g. a string key evicted and
+    /// later overwritten by `HSET` or `INCR`, or an `i64::MAX` counter evicted
+    /// and incremented again).
+    #[must_use]
+    pub const fn is_state_dependent_replay_error(self) -> bool {
+        match self {
+            Self::WrongType | Self::NotAnInteger | Self::Overflow => true,
+            Self::Oom
+            | Self::InvalidScore
+            | Self::ConflictingOptions
+            | Self::BitOffsetOutOfRange => false,
+        }
+    }
+}
+
 impl fmt::Display for EngineError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
