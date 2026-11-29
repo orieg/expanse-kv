@@ -523,6 +523,8 @@ where
             bak_file.sync_all()?;
             drop(bak_file);
             drop(src);
+            // Persist the sidecar directory entry before truncating the AOF.
+            crate::sync_parent_dir(&bak_path)?;
 
             eprintln!(
                 "ERROR: AOF replay discarding unterminated MULTI block ({} complete command(s), {} bytes at offset {}); preserved discarded tail at {}",
@@ -570,32 +572,9 @@ fn tail_contains_subsequent_frame(buf: &[u8]) -> bool {
     false
 }
 
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed && self.path.exists() {
-            let _remove_err = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// Atomically rewrites `target_path` by writing all compacted commands yielded
-/// by `write_commands` to a sibling temporary file, fsyncing it, and renaming
-/// it over `target_path`.
+/// by `write_commands` to a sibling temporary file, fsyncing it, renaming it
+/// over `target_path`, and fsyncing the parent directory.
 ///
 /// Removes the temporary file on every error path (write, flush, sync, or
 /// rename) and returns the original error.
@@ -609,7 +588,9 @@ pub fn rewrite_aof_atomic<F>(
 where
     F: FnMut(&mut AofRewriteSink) -> Result<(), AofError>,
 {
-    let (total, _writer) = rewrite_aof_atomic_inner(target_path.as_ref(), None, write_commands)?;
+    let target = target_path.as_ref();
+    let (total, _writer) = rewrite_aof_atomic_inner(target, None, write_commands)?;
+    crate::sync_parent_dir(target)?;
     Ok(total)
 }
 
@@ -621,6 +602,11 @@ where
 /// original AOF file and caller's existing writer intact instead of pointing at
 /// an unlinked inode. Removes the temporary file on every error path and
 /// returns the original error.
+///
+/// Callers should install the returned [`AofWriter`] immediately and then call
+/// [`crate::sync_parent_dir`] on `target_path` so any post-rename directory
+/// sync error can latch the caller's fault state without leaving the old
+/// unlinked writer installed.
 ///
 /// # Errors
 /// Returns [`AofError::Io`] on write, flush, sync, open, or rename failure.
@@ -664,7 +650,7 @@ where
         .open(&tmp_path)?;
     // Declared before `sink` and `reopened` so open file handles drop before
     // `TempFileGuard::drop` unlinks `tmp_path` on any error path.
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let mut tmp_guard = crate::TempFileGuard::new(tmp_path.clone());
 
     let total = {
         let mut sink = AofRewriteSink {

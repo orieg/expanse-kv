@@ -13,7 +13,7 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SNAP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -297,34 +297,14 @@ impl<W: Write> SnapshotWriter<W> {
     }
 }
 
-struct TempFileGuard {
-    path: PathBuf,
-    armed: bool,
-}
-
-impl TempFileGuard {
-    fn new(path: PathBuf) -> Self {
-        Self { path, armed: true }
-    }
-
-    fn disarm(&mut self) {
-        self.armed = false;
-    }
-}
-
-impl Drop for TempFileGuard {
-    fn drop(&mut self) {
-        if self.armed && self.path.exists() {
-            let _remove_err = std::fs::remove_file(&self.path);
-        }
-    }
-}
-
 /// Atomically writes a binary snapshot to `target_path` via a sibling temporary
-/// file, `sync_all()`, and `rename()`.
+/// file, `sync_all()`, `rename()`, and parent-directory `sync_all()`.
 ///
 /// Removes the temporary file on every error path (header write, record write,
-/// flush, sync, or rename) and returns the original error.
+/// flush, sync, or rename) and returns the original error. If the trailing
+/// parent-directory `sync_all()` fails after `rename()`, an [`SnapshotError::Io`]
+/// is returned even though the new snapshot file is already in place at
+/// `target_path`.
 ///
 /// # Errors
 /// Returns [`SnapshotError`] if writing, syncing, or renaming fails.
@@ -351,7 +331,7 @@ where
         .open(&tmp_path)?;
     // Declared before `writer` so the file handle drops before `TempFileGuard`
     // unlinks `tmp_path` on any error path.
-    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+    let mut tmp_guard = crate::TempFileGuard::new(tmp_path.clone());
 
     let stats = {
         let mut writer = SnapshotWriter::start(BufWriter::with_capacity(256 * 1024, file))?;
@@ -363,6 +343,7 @@ where
 
     std::fs::rename(&tmp_path, target)?;
     tmp_guard.disarm();
+    crate::sync_parent_dir(target)?;
     Ok(stats)
 }
 
