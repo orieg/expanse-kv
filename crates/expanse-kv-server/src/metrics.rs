@@ -1,4 +1,4 @@
-//! Lock-free server metrics and Prometheus text exposition renderer.
+//! Atomic server metrics and Prometheus text exposition renderer.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
