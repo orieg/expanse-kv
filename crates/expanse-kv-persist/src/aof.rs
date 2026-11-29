@@ -417,20 +417,86 @@ fn tail_contains_subsequent_frame(buf: &[u8]) -> bool {
     false
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed && self.path.exists() {
+            let _remove_err = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Atomically rewrites `target_path` by writing all compacted commands yielded
 /// by `write_commands` to a sibling temporary file, fsyncing it, and renaming
 /// it over `target_path`.
+///
+/// Removes the temporary file on every error path (write, flush, sync, or
+/// rename) and returns the original error.
 ///
 /// # Errors
 /// Returns [`AofError::Io`] on write, sync, or rename failure.
 pub fn rewrite_aof_atomic<F>(
     target_path: impl AsRef<Path>,
-    mut write_commands: F,
+    write_commands: F,
 ) -> Result<u64, AofError>
 where
     F: FnMut(&mut AofRewriteSink) -> Result<(), AofError>,
 {
-    let target = target_path.as_ref();
+    let (total, _writer) = rewrite_aof_atomic_inner(target_path.as_ref(), None, write_commands)?;
+    Ok(total)
+}
+
+/// Atomically rewrites `target_path` and opens the replacement [`AofWriter`]
+/// on the temporary file **before** renaming it over `target_path`.
+///
+/// Opening the append handle before `rename` ensures a reopen failure (for
+/// example under a restrictive `umask` or permission change) leaves the
+/// original AOF file and caller's existing writer intact instead of pointing at
+/// an unlinked inode. Removes the temporary file on every error path and
+/// returns the original error.
+///
+/// # Errors
+/// Returns [`AofError::Io`] on write, flush, sync, open, or rename failure.
+pub fn rewrite_aof_atomic_and_open<F>(
+    target_path: impl AsRef<Path>,
+    policy: FsyncPolicy,
+    write_commands: F,
+) -> Result<(u64, AofWriter), AofError>
+where
+    F: FnMut(&mut AofRewriteSink) -> Result<(), AofError>,
+{
+    let (total, writer_opt) =
+        rewrite_aof_atomic_inner(target_path.as_ref(), Some(policy), write_commands)?;
+    let writer = writer_opt.ok_or_else(|| {
+        AofError::Io(io::Error::other(
+            "rewrite_aof_atomic_inner did not return an AofWriter",
+        ))
+    })?;
+    Ok((total, writer))
+}
+
+fn rewrite_aof_atomic_inner<F>(
+    target: &Path,
+    reopen_policy: Option<FsyncPolicy>,
+    mut write_commands: F,
+) -> Result<(u64, Option<AofWriter>), AofError>
+where
+    F: FnMut(&mut AofRewriteSink) -> Result<(), AofError>,
+{
     let mut tmp_name = target
         .file_name()
         .map_or_else(|| "aof".to_string(), |s| s.to_string_lossy().into_owned());
@@ -443,30 +509,44 @@ where
         .write(true)
         .truncate(true)
         .open(&tmp_path)?;
-    let mut sink = AofRewriteSink {
-        writer: BufWriter::with_capacity(256 * 1024, file),
-        scratch: Vec::with_capacity(256),
-        commands_written: 0,
+    // Declared before `sink` and `reopened` so open file handles drop before
+    // `TempFileGuard::drop` unlinks `tmp_path` on any error path.
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
+
+    let total = {
+        let mut sink = AofRewriteSink {
+            writer: BufWriter::with_capacity(256 * 1024, file),
+            scratch: Vec::with_capacity(256),
+            commands_written: 0,
+        };
+        write_commands(&mut sink)?;
+        sink.writer.flush()?;
+        sink.writer.get_ref().sync_all()?;
+        sink.commands_written
     };
 
-    if let Err(err) = write_commands(&mut sink) {
-        drop(sink);
-        if tmp_path.exists() {
-            let remove_res = std::fs::remove_file(&tmp_path);
-            if let Err(rm_err) = remove_res {
-                return Err(AofError::Io(rm_err));
-            }
+    // Open the replacement append handle on `tmp_path` BEFORE renaming so an
+    // open error leaves `target` and the caller's old writer untouched.
+    let reopened = match reopen_policy {
+        Some(policy) => {
+            let append_file = OpenOptions::new().append(true).open(&tmp_path)?;
+            Some(AofWriter {
+                path: target.to_path_buf(),
+                writer: BufWriter::with_capacity(256 * 1024, append_file),
+                policy,
+                last_sync: Instant::now(),
+                scratch: Vec::with_capacity(256),
+                commands_appended: 0,
+                bytes_appended: 0,
+                dirty: false,
+            })
         }
-        return Err(err);
-    }
-
-    sink.writer.flush()?;
-    sink.writer.get_ref().sync_all()?;
-    let total = sink.commands_written;
-    drop(sink);
+        None => None,
+    };
 
     std::fs::rename(&tmp_path, target)?;
-    Ok(total)
+    tmp_guard.disarm();
+    Ok((total, reopened))
 }
 
 /// Sink passed to the closure in [`rewrite_aof_atomic`].
@@ -625,5 +705,40 @@ mod tests {
         assert_eq!(stats.commands_replayed, 1);
         assert_eq!(seen, vec![b"final".to_vec()]);
         std::fs::remove_file(&path).unwrap();
+    }
+
+    #[test]
+    fn rewrite_aof_atomic_cleans_up_temp_file_on_rename_error() {
+        let dir =
+            std::env::temp_dir().join(format!("expanse-kv-aof-tmp-cleanup-{}", std::process::id()));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Create `target` as a directory so write + flush + sync + pre-rename
+        // open all succeed, and `std::fs::rename(&tmp_path, &target)` fails.
+        let target_dir = dir.join("appendonly.aof");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let err1 = rewrite_aof_atomic(&target_dir, |sink| {
+            sink.write_command(&[b"SET", b"k", b"v"])
+        });
+        assert!(matches!(err1, Err(AofError::Io(_))));
+
+        let err2 = rewrite_aof_atomic_and_open(&target_dir, FsyncPolicy::Always, |sink| {
+            sink.write_command(&[b"SET", b"k", b"v"])
+        });
+        assert!(matches!(err2, Err(AofError::Io(_))));
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            leftover_tmps.is_empty(),
+            "rewrite_aof_atomic leaked temp file(s) on rename error: {leftover_tmps:?}"
+        );
     }
 }

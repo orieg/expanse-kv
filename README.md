@@ -91,8 +91,10 @@ and TLS 1.3), indexed by the
       the OS page cache before replying), so a process kill — not just power
       loss — can lose up to ~1 s of acknowledged writes under `everysec` and an
       unbounded window under `no`.
-    - On a failed AOF append, the client receives an error, the in-memory
-      mutation stays applied, and subsequent writes continue to be logged.
+    - On a failed AOF append or sync, the client receives an error, the
+      in-memory mutation stays applied, and the AOF latches a faulted state so
+      no subsequent writes append past a gap or partial frame (reads remain
+      available; `BGREWRITEAOF` rewrites a clean log and clears the fault).
     - `maxmemory` evictions and passive/active TTL expiry deletes are not logged
       (TTL expiry is persisted via absolute `PXAT`/`PEXPIREAT`; evicted keys
       reappear after AOF replay).
