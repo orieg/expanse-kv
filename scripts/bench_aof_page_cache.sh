@@ -19,8 +19,8 @@
 #     --ops-p16 <N>           Total ops/rep for P=16 everysec/no/off (default: 12000000)
 #     --ops-always <N>        Total ops/rep for P=16 always (default: 60000)
 #     --ops-p1 <N>            Total ops/rep for P=1 everysec/no (default: 1000000)
-#     --strace-ops-p16 <N>    Total ops for untimed P=16 strace run (default: 40000)
-#     --strace-ops-p1 <N>     Total ops for untimed P=1 strace run (default: 10000)
+#     --strace-ops-p16 <N>    Total ops/rep for untimed P=16 strace run (default: 100000)
+#     --strace-ops-p1 <N>     Total ops/rep for untimed P=1 strace run (default: 50000)
 #     --min-free-gib <G>      Minimum free GiB required on AOF device (default: 20)
 #     --max-discards <D>      Max discarded blocks before aborting UNRUN (default: 2)
 #     --out-prefix <path>     Output prefix for .json, .md, and _artifacts/
@@ -39,8 +39,9 @@ REPS_PER_BLOCK=5
 OPS_P16=6000000
 OPS_ALWAYS=60000
 OPS_P1=1000000
-STRACE_OPS_P16=20000
-STRACE_OPS_P1=5000
+STRACE_OPS_P16=100000
+STRACE_OPS_P1=50000
+STRACE_N_KEYS=1000
 MIN_FREE_GIB=20
 MAX_DISCARDS=2
 OUT_PREFIX="results/quick/aof_page_cache_bench"
@@ -428,7 +429,7 @@ if [[ "$RUN_STATUS" == "OK" ]]; then
         wait_port 16389 || { cat "$srv_strace_log" >&2; exit 1; }
 
         taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
-          --ports 16389 --n-keys 50000 --value-bytes 64 \
+          --ports 16389 --n-keys "$STRACE_N_KEYS" --value-bytes 64 \
           --workload rw50 --conns 32 --pipeline "$sc_pipe" --total-ops "$sc_ops" \
           --replicates 2 --seed-offset 900 \
           > "$ART_DIR/logs/strace_bench_${arm}_${sc_label}.json"
@@ -453,11 +454,12 @@ if [[ "$RUN_STATUS" == "OK" ]]; then
         wait "$STRACE_PID" 2>/dev/null || true
         STRACE_PID=""
 
-        if ! python3 - "$SYSCALL_JSON" "$arm" "$sc_label" "$sc_ops" "$strace_out" "$aof_file" <<'PY'
+        if ! python3 - "$SYSCALL_JSON" "$arm" "$sc_label" "$sc_ops" "$STRACE_N_KEYS" "$strace_out" "$aof_file" <<'PY'
 import json, os, re, sys
 
-out_path, arm, label, total_ops, strace_path, aof_path = sys.argv[1:]
+out_path, arm, label, total_ops, populate_keys, strace_path, aof_path = sys.argv[1:]
 total_ops = int(total_ops)
+populate_keys = int(populate_keys)
 
 if not os.path.exists(aof_path):
     raise SystemExit(f"AOF file missing: {aof_path}")
@@ -511,8 +513,10 @@ with open(out_path, "r", encoding="utf-8") as f:
     data = json.load(f)
 data.setdefault(arm, {})[label] = {
     "total_ops_per_phase": total_ops,
+    "populate_sets": populate_keys,
     "aof_bytes": aof_bytes,
     "actual_aof_sets": actual_sets,
+    "populate_share": round(populate_keys / actual_sets, 5),
     "aof_fd_write_calls": write_calls,
     "write_calls_per_set": round(write_calls / actual_sets, 5),
 }
@@ -844,15 +848,16 @@ lines += [
 if syscalls:
     lines += [
         "",
-        "| Arm | Cell | Actual AOF `SET`s | AOF Bytes | AOF-fd `write(2)` Calls | `write(2)` / `SET` |",
-        "| :--- | :--- | :---: | :---: | :---: | :---: |",
+        "| Arm | Cell | Actual AOF `SET`s | Populate Share | AOF Bytes | AOF-fd `write(2)` Calls | `write(2)` / `SET` |",
+        "| :--- | :--- | :---: | :---: | :---: | :---: | :---: |",
     ]
     for arm in ("before", "after"):
         for lbl in ("p16", "p1"):
             sc = syscalls.get(arm, {}).get(lbl)
             if sc:
+                pop_pct = sc.get("populate_share", 0.0) * 100.0
                 lines.append(
-                    f"| `{arm}` | `rw50 {lbl} everysec` | `{sc['actual_aof_sets']:,}` | `{sc['aof_bytes']:,}` | `{sc['aof_fd_write_calls']:,}` | `{sc['write_calls_per_set']:.5f}` |"
+                    f"| `{arm}` | `rw50 {lbl} everysec` | `{sc['actual_aof_sets']:,}` | `{pop_pct:.2f}%` | `{sc['aof_bytes']:,}` | `{sc['aof_fd_write_calls']:,}` | `{sc['write_calls_per_set']:.5f}` |"
                 )
 if syscall_errors:
     for err in syscall_errors:
