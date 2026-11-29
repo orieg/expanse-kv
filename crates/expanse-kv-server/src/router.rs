@@ -881,7 +881,7 @@ impl ServerState {
                     {
                         hook(args);
                     }
-                    let mutated = self.handle_set(args, conn.resp3, reader, out);
+                    let mutated = self.handle_set(args, conn.resp3, reader, out, true);
                     if mutated {
                         #[cfg(test)]
                         if let Some(ref hook) = self.aof_pre_append_hook {
@@ -1093,14 +1093,21 @@ impl ServerState {
         }
 
         if conn.in_multi {
-            if let Err(err_msg) = validate_multi_queue_command(cmd, args) {
-                conn.multi_dirty = true;
-                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                encode_simple_error(err_msg.as_bytes(), out);
-                return;
+            match check_command_arity(cmd, args.len()) {
+                CommandArityCheck::Ok => {
+                    conn.queued.push(args.iter().map(|s| s.to_vec()).collect());
+                    encode_simple_string(b"QUEUED", out);
+                }
+                CommandArityCheck::WrongArity => {
+                    conn.multi_dirty = true;
+                    let lower = String::from_utf8_lossy(cmd).to_ascii_lowercase();
+                    self.err_arity(&lower, out);
+                }
+                CommandArityCheck::Unknown => {
+                    conn.multi_dirty = true;
+                    self.err_unknown_command(args[0], out);
+                }
             }
-            conn.queued.push(args.iter().map(|s| s.to_vec()).collect());
-            encode_simple_string(b"QUEUED", out);
             return;
         }
 
@@ -1343,6 +1350,20 @@ impl ServerState {
         let reply_start = out.len();
         let mut cmd_buf = [0u8; 24];
         let cmd = uppercase_stack(args[0], &mut cmd_buf);
+        // Single-source command & arity check shared with `MULTI` queue-time
+        // validation so queued and direct dispatch can never drift.
+        match check_command_arity(cmd, args.len()) {
+            CommandArityCheck::Ok => {}
+            CommandArityCheck::WrongArity => {
+                let lower = String::from_utf8_lossy(cmd).to_ascii_lowercase();
+                self.err_arity(&lower, out);
+                return;
+            }
+            CommandArityCheck::Unknown => {
+                self.err_unknown_command(args[0], out);
+                return;
+            }
+        }
         let mut mutated = false;
 
         // Acquire tx_gate at most once per call stack (never re-entrantly) and
@@ -1584,7 +1605,11 @@ impl ServerState {
                 }
             }
             b"SET" => {
-                mutated = self.handle_set(args, conn.resp3, reader, out);
+                // Apply strict mutually-exclusive option validation to live
+                // client commands (`log_aof == true`) while keeping legacy
+                // permissive parsing on AOF replay (`log_aof == false`) so logs
+                // written by earlier binaries still load cleanly.
+                mutated = self.handle_set(args, conn.resp3, reader, out, log_aof);
             }
             b"MGET" => {
                 if args.len() < 2 {
@@ -2244,6 +2269,7 @@ impl ServerState {
         resp3: bool,
         reader: &mut EngineReader<'_>,
         out: &mut Vec<u8>,
+        strict_validation: bool,
     ) -> bool {
         if args.len() < 3 {
             self.err_arity("set", out);
@@ -2258,7 +2284,7 @@ impl ServerState {
                 b"NX" => opts.nx = true,
                 b"XX" => opts.xx = true,
                 b"KEEPTTL" => {
-                    if ttl_specified {
+                    if strict_validation && ttl_specified {
                         self.err_syntax(out);
                         return false;
                     }
@@ -2267,7 +2293,7 @@ impl ServerState {
                 }
                 b"GET" => opts.get_prev = true,
                 b"EX" => {
-                    if ttl_specified {
+                    if strict_validation && ttl_specified {
                         self.err_syntax(out);
                         return false;
                     }
@@ -2289,7 +2315,7 @@ impl ServerState {
                     );
                 }
                 b"PX" => {
-                    if ttl_specified {
+                    if strict_validation && ttl_specified {
                         self.err_syntax(out);
                         return false;
                     }
@@ -2307,7 +2333,7 @@ impl ServerState {
                     opts.expiry_ms = Some(self.engine.now_ms().saturating_add(ms as u64));
                 }
                 b"EXAT" => {
-                    if ttl_specified {
+                    if strict_validation && ttl_specified {
                         self.err_syntax(out);
                         return false;
                     }
@@ -2317,15 +2343,19 @@ impl ServerState {
                         self.err_syntax(out);
                         return false;
                     };
-                    if ts <= 0 {
+                    if strict_validation && ts <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
                         return false;
                     }
-                    opts.expiry_ms = Some((ts as u64).saturating_mul(1000));
+                    opts.expiry_ms = Some(if ts <= 0 {
+                        0
+                    } else {
+                        (ts as u64).saturating_mul(1000)
+                    });
                 }
                 b"PXAT" => {
-                    if ttl_specified {
+                    if strict_validation && ttl_specified {
                         self.err_syntax(out);
                         return false;
                     }
@@ -2335,12 +2365,12 @@ impl ServerState {
                         self.err_syntax(out);
                         return false;
                     };
-                    if ts <= 0 {
+                    if strict_validation && ts <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
                         return false;
                     }
-                    opts.expiry_ms = Some(ts as u64);
+                    opts.expiry_ms = Some(if ts <= 0 { 0 } else { ts as u64 });
                 }
                 _ => {
                     self.err_syntax(out);
@@ -2349,7 +2379,7 @@ impl ServerState {
             }
             i += 1;
         }
-        if opts.nx && opts.xx {
+        if strict_validation && opts.nx && opts.xx {
             self.err_syntax(out);
             return false;
         }
@@ -2690,6 +2720,23 @@ impl ServerState {
         let msg = err.to_string();
         encode_simple_error(msg.as_bytes(), out);
     }
+
+    fn err_unknown_command(&self, raw_cmd: &[u8], out: &mut Vec<u8>) {
+        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        let safe_cmd: String = raw_cmd
+            .iter()
+            .take(64)
+            .map(|&b| {
+                if b.is_ascii_graphic() && b != b'\'' {
+                    char::from(b)
+                } else {
+                    '?'
+                }
+            })
+            .collect();
+        let msg = format!("ERR unknown command '{safe_cmd}'");
+        encode_simple_error(msg.as_bytes(), out);
+    }
 }
 
 /// Per-connection protocol and transaction state.
@@ -2944,61 +2991,50 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-/// Validates command name and argument arity at `MULTI` queue time so unknown
-/// or wrong-arity commands return an immediate error and mark the transaction
-/// dirty (`EXECABORT` on `EXEC`).
-fn validate_multi_queue_command(cmd: &[u8], args: &[&[u8]]) -> Result<(), String> {
-    let n = args.len();
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CommandArityCheck {
+    Ok,
+    WrongArity,
+    Unknown,
+}
+
+/// Single source of truth for command recognition and argument-count arity,
+/// shared by both `MULTI` queue-time validation and `dispatch_direct_inner`.
+fn check_command_arity(cmd: &[u8], n: usize) -> CommandArityCheck {
     let arity_ok = match cmd {
         b"PING" => n == 1 || n == 2,
-        b"ECHO" | b"GET" | b"INCR" | b"DECR" | b"TTL" | b"PTTL" | b"PERSIST" | b"TYPE"
-        | b"EXISTS" | b"KEYS" | b"HLEN" | b"HGETALL" | b"ZCARD" => n == 2,
-        b"QUIT" | b"DBSIZE" | b"FLUSHDB" | b"FLUSHALL" | b"SAVE" | b"BGSAVE" | b"BGREWRITEAOF" => {
-            n == 1
-        }
-        b"INFO" | b"HELLO" | b"COMMAND" | b"CLIENT" => n >= 1,
+        b"ECHO" | b"GET" | b"INCR" | b"DECR" | b"TYPE" | b"TTL" | b"PTTL" | b"PERSIST"
+        | b"KEYS" | b"HLEN" | b"HGETALL" | b"ZCARD" | b"BITCOUNT" => n == 2,
+        b"QUIT" | b"HELLO" | b"DBSIZE" | b"FLUSHDB" | b"FLUSHALL" | b"INFO" | b"SAVE"
+        | b"BGSAVE" | b"BGREWRITEAOF" | b"MEMORY" | b"COMMAND" => n >= 1,
         b"AUTH" => n == 2 || n == 3,
+        b"CLIENT" | b"MGET" | b"DEL" | b"UNLINK" | b"EXISTS" | b"SCAN" => n >= 2,
         b"SET" => n >= 3,
-        b"MGET" | b"DEL" | b"UNLINK" => n >= 2,
         b"MSET" => n >= 3 && ((n - 1) & 1) == 0,
         b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT" | b"HGET"
-        | b"ZSCORE" | b"GETBIT" => n == 3,
-        b"SCAN" => n >= 2,
-        b"HSET" => n >= 4 && ((n - 2) & 1) == 0,
-        b"HDEL" | b"HSCAN" | b"ZREM" => n >= 3,
-        b"ZADD" => n >= 4 && ((n - 2) & 1) == 0,
+        | b"HEXISTS" | b"ZSCORE" | b"GETBIT" => n == 3,
+        b"HSET" | b"ZADD" => n >= 4 && ((n - 2) & 1) == 0,
+        b"HMGET" | b"HDEL" | b"HSCAN" | b"ZREM" => n >= 3,
         b"ZRANGE" | b"ZREVRANGE" | b"ZRANGEBYSCORE" => n >= 4,
         b"ZREMRANGEBYSCORE" | b"SETBIT" => n == 4,
-        b"BITCOUNT" => n == 2 || n == 4,
-        b"MEMORY" => n >= 2,
-        _ => {
-            let safe_cmd: String = args[0]
-                .iter()
-                .take(64)
-                .map(|&b| {
-                    if b.is_ascii_graphic() && b != b'\'' {
-                        char::from(b)
-                    } else {
-                        '?'
-                    }
-                })
-                .collect();
-            return Err(format!("ERR unknown command '{safe_cmd}'"));
-        }
+        _ => return CommandArityCheck::Unknown,
     };
-    if !arity_ok {
-        let lower = String::from_utf8_lossy(cmd).to_ascii_lowercase();
-        return Err(format!(
-            "ERR wrong number of arguments for '{lower}' command"
-        ));
+    if arity_ok {
+        CommandArityCheck::Ok
+    } else {
+        CommandArityCheck::WrongArity
     }
-    Ok(())
 }
 
 /// Matches a Redis-style `[...]` character class starting at `pattern[start]`
 /// (where `pattern[start] == b'['`) against `byte`, returning
 /// `Some((matched, next_pattern_idx))` if a closing `]` exists, or `None` if
 /// the class is unclosed.
+///
+/// Edge cases (matching Redis/Valkey `stringmatchlen`):
+/// - An immediate `]` after `[` or `[^` is treated as a literal `]` member.
+/// - Reversed ranges such as `[z-a]` swap endpoints (`lo.min(hi)..=lo.max(hi)`).
+/// - An unclosed `[` returns `None` and does not match.
 fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> Option<(bool, usize)> {
     let mut i = start + 1;
     let mut negated = false;
@@ -3035,7 +3071,8 @@ fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> Option<(bool, usi
                 i += 1;
                 b
             };
-            if lo <= byte && byte <= hi {
+            let (min_b, max_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
+            if min_b <= byte && byte <= max_b {
                 matched = true;
             }
         } else if lo == byte {
@@ -4438,9 +4475,12 @@ mod tests {
         assert!(glob_match(b"a\\[0\\]", b"a[0]"));
         assert!(glob_match(b"a\\\\b", b"a\\b"));
 
-        // Combined wildcard + class + unclosed bracket
+        // Combined wildcard + class + edge cases (reversed range, immediate ], unclosed [)
         assert!(glob_match(b"user:*:[0-9]", b"user:alice:3"));
         assert!(!glob_match(b"user:*:[0-9]", b"user:alice:x"));
+        assert!(glob_match(b"[z-a]", b"m"));
+        assert!(glob_match(b"[]a]", b"]"));
+        assert!(glob_match(b"[]a]", b"a"));
         assert!(!glob_match(b"bad[abc", b"bada"));
     }
 
@@ -4537,5 +4577,140 @@ mod tests {
             b"$-1\r\n"
         );
         assert_eq!(state.engine.get(b"absent").unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_aof_set_option_combinations_replay_cleanly() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("expanse-kv-legacy-set-opts-{}", std::process::id()));
+        if tmp_dir.exists() {
+            std::fs::remove_dir_all(&tmp_dir).unwrap();
+        }
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let aof_path = tmp_dir.join("legacy-set-opts.aof");
+
+        let mut raw = Vec::new();
+        encode_aof_command(&[b"SET", b"k1", b"v1", b"EX", b"60", b"KEEPTTL"], &mut raw);
+        encode_aof_command(
+            &[b"SET", b"k2", b"v2", b"EX", b"60", b"PX", b"60000"],
+            &mut raw,
+        );
+        encode_aof_command(&[b"SET", b"k3", b"v3", b"PXAT", b"0"], &mut raw);
+        encode_aof_command(&[b"SET", b"k4", b"v4", b"NX", b"GET"], &mut raw);
+        encode_aof_command(&[b"SET", b"k5", b"v5", b"XX"], &mut raw);
+        std::fs::write(&aof_path, &raw).unwrap();
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg)
+            .expect("legacy AOF containing pre-PR-#98 SET option combinations must replay cleanly");
+        assert_eq!(state.engine.get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(state.engine.get(b"k2").unwrap(), Some(b"v2".to_vec()));
+        // k3 had PXAT 0 (already expired), k4 was set via NX GET, k5 XX on missing key was no-op.
+        assert_eq!(state.engine.get(b"k3").unwrap(), None);
+        assert_eq!(state.engine.get(b"k4").unwrap(), Some(b"v4".to_vec()));
+        assert_eq!(state.engine.get(b"k5").unwrap(), None);
+        drop(state);
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+
+    #[test]
+    fn multi_queue_arity_matches_direct_dispatch_for_all_commands() {
+        let all_cmds: &[&[u8]] = &[
+            b"PING",
+            b"ECHO",
+            b"QUIT",
+            b"AUTH",
+            b"HELLO",
+            b"CLIENT",
+            b"DBSIZE",
+            b"FLUSHDB",
+            b"FLUSHALL",
+            b"INFO",
+            b"SAVE",
+            b"BGSAVE",
+            b"BGREWRITEAOF",
+            b"MEMORY",
+            b"COMMAND",
+            b"GET",
+            b"SET",
+            b"MGET",
+            b"MSET",
+            b"INCR",
+            b"DECR",
+            b"INCRBY",
+            b"DECRBY",
+            b"DEL",
+            b"UNLINK",
+            b"EXISTS",
+            b"TYPE",
+            b"EXPIRE",
+            b"PEXPIRE",
+            b"EXPIREAT",
+            b"PEXPIREAT",
+            b"TTL",
+            b"PTTL",
+            b"PERSIST",
+            b"SCAN",
+            b"KEYS",
+            b"HSET",
+            b"HGET",
+            b"HMGET",
+            b"HDEL",
+            b"HEXISTS",
+            b"HLEN",
+            b"HGETALL",
+            b"HSCAN",
+            b"ZADD",
+            b"ZREM",
+            b"ZSCORE",
+            b"ZCARD",
+            b"ZRANGE",
+            b"ZREVRANGE",
+            b"ZRANGEBYSCORE",
+            b"ZREMRANGEBYSCORE",
+            b"SETBIT",
+            b"GETBIT",
+            b"BITCOUNT",
+            b"UNKNOWN_CMD",
+        ];
+
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let dummy: [&[u8]; 5] = [b"a", b"b", b"c", b"d", b"e"];
+
+        for &cmd in all_cmds {
+            for arity in 1..=6usize {
+                let mut args: Vec<&[u8]> = Vec::with_capacity(arity);
+                args.push(cmd);
+                for d in dummy.iter().take(arity - 1) {
+                    args.push(d);
+                }
+
+                // Direct dispatch
+                let mut direct_conn = ConnState::new(true);
+                let direct_out = exec_cmd(&state, &mut direct_conn, &args);
+                let direct_rejected_arity_or_unknown = direct_out
+                    .starts_with(b"-ERR wrong number of arguments")
+                    || direct_out.starts_with(b"-ERR unknown command");
+
+                // Inside MULTI
+                let mut multi_conn = ConnState::new(true);
+                assert_eq!(exec_cmd(&state, &mut multi_conn, &[b"MULTI"]), b"+OK\r\n");
+                let queued_out = exec_cmd(&state, &mut multi_conn, &args);
+                let multi_queued = queued_out == b"+QUEUED\r\n";
+
+                assert_eq!(
+                    multi_queued,
+                    !direct_rejected_arity_or_unknown,
+                    "MULTI vs direct dispatch disagreement for cmd={} arity={arity}: queued_out={:?}, direct_out={:?}",
+                    String::from_utf8_lossy(cmd),
+                    String::from_utf8_lossy(&queued_out),
+                    String::from_utf8_lossy(&direct_out),
+                );
+            }
+        }
     }
 }
