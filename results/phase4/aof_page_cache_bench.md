@@ -1,5 +1,7 @@
 # Page-Cache AOF Batch Flush (`#84` / PR `#94`) Before/After Benchmark
 
+> **Post-run editorial note (added after the run; no new numbers):** This report measures **unmerged PR `#94`** (`e817546`) against `15964b7` and is **descriptive only**. Primary inference is the **4-block paired `t` 95% interval** (the BCa 95% intervals are descriptive). Under `everysec` and `no`, the PR `#94` arm is slower than `before`; the earlier `3–4 Mops/s` pre-registration projection was wrong; and `always` is limited by the `gp3` volume IOPS cap. All raw JSON, `strace`, and host-snapshot artifacts in this directory remain byte-identical to the run archive.
+
 **Status:** **`PASS`** (discards: `0/2`)  
 **Hardware:** AMD EPYC 9R14 (16 logical CPUs, 31 GiB RAM, Linux 6.18.62-127.181.amzn2023.x86_64, xfs, volume: gp3 3000 IOPS 125 MiB/s baseline)  
 **CPU Isolation:** Server `0-7`, Client `8-15`  
@@ -7,6 +9,8 @@
 **Pre-registration:** [`results/phase4/aof_page_cache_prereg.md`](aof_page_cache_prereg.md)  
 
 ## Throughput & Batch p99 Latency
+
+*(measured: AMD EPYC 9R14 16 logical CPUs, e817546 vs 15964b7)*
 
 | Cell | `before` QPS (BCa 95%) | `after` QPS (BCa 95%) | `after/before` BCa 95% | `after/before` block `t` 95% | `before` p99 (`us`) | `after` p99 (`us`) |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -20,6 +24,8 @@
 ## Dedicated Untimed AOF-fd `write(2)` Syscall Counters (`strace -f -P <aof_path> -c -e trace=write`)
 
 - **Status:** **`PASS`**
+
+*(measured: AMD EPYC 9R14 16 logical CPUs, e817546 vs 15964b7)*
 
 | Arm | Cell | Actual AOF `SET`s | Populate Share | AOF Bytes | AOF-fd `write(2)` Calls | `write(2)` / `SET` |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
