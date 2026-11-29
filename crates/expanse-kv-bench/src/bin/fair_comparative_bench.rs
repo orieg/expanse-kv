@@ -16,6 +16,7 @@
 use std::env;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -210,6 +211,36 @@ fn append_set(key: &[u8], val: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b"\r\n");
 }
 
+fn validate_max_key_id(shape: KeyShape, max_id: u64) -> Result<(), String> {
+    match shape {
+        KeyShape::Prefix37 | KeyShape::Seq8 if max_id >= 100_000_000 => Err(format!(
+            "key shape `{}` supports at most 8 decimal digits (< 100_000_000), got max_id={max_id}",
+            shape.name()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Aggregated reply accounting for one pipelined batch.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct ReplyBatchStats {
+    checksum: u64,
+    oom_errors: u64,
+    other_errors: u64,
+}
+
+impl ReplyBatchStats {
+    fn total_errors(self) -> u64 {
+        self.oom_errors + self.other_errors
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.checksum = self.checksum.wrapping_add(other.checksum);
+        self.oom_errors += other.oom_errors;
+        self.other_errors += other.other_errors;
+    }
+}
+
 /// Zero-allocation pipelined RESP2 reply reader (`AGENTS.md` §8.6).
 struct ReplyReader {
     buf: Vec<u8>,
@@ -226,16 +257,25 @@ impl ReplyReader {
         }
     }
 
-    fn read_n_replies(&mut self, stream: &mut TcpStream, count: usize) -> u64 {
-        let mut checksum = 0u64;
+    fn read_n_replies(&mut self, stream: &mut TcpStream, count: usize) -> ReplyBatchStats {
+        self.read_n_replies_from(stream, count)
+    }
+
+    fn read_n_replies_from<R: Read>(&mut self, stream: &mut R, count: usize) -> ReplyBatchStats {
+        let mut stats = ReplyBatchStats::default();
         let mut remaining = count;
         while remaining > 0 {
             while remaining > 0 && self.pos < self.filled {
                 let slice = &self.buf[self.pos..self.filled];
                 match parse_one_reply(slice) {
                     Some((consumed, val_bytes)) => {
+                        if slice.starts_with(b"-OOM") {
+                            stats.oom_errors += 1;
+                        } else if slice.starts_with(b"-") {
+                            stats.other_errors += 1;
+                        }
                         self.pos += consumed;
-                        checksum = checksum.wrapping_add(val_bytes);
+                        stats.checksum = stats.checksum.wrapping_add(val_bytes);
                         remaining -= 1;
                     }
                     None => break,
@@ -248,9 +288,9 @@ impl ReplyReader {
                 }
                 break;
             }
-            self.refill(stream);
+            self.refill_from(stream);
         }
-        checksum
+        stats
     }
 
     /// Reads one `SCAN` reply (`*2\r\n$<clen>\r\n<cursor>\r\n*<k>\r\n...`),
@@ -271,6 +311,10 @@ impl ReplyReader {
     }
 
     fn refill(&mut self, stream: &mut TcpStream) {
+        self.refill_from(stream);
+    }
+
+    fn refill_from<R: Read>(&mut self, stream: &mut R) {
         if self.pos > 0 {
             let rem = self.filled - self.pos;
             self.buf.copy_within(self.pos..self.filled, 0);
@@ -314,11 +358,7 @@ fn parse_usize_ascii(bytes: &[u8]) -> usize {
 fn parse_one_reply(slice: &[u8]) -> Option<(usize, u64)> {
     let crlf = find_crlf(slice, 1)?;
     match slice[0] {
-        b'+' | b':' => Some((crlf + 2, (crlf + 2) as u64)),
-        b'-' => panic!(
-            "server returned RESP error during benchmark: {}",
-            String::from_utf8_lossy(&slice[..crlf])
-        ),
+        b'+' | b':' | b'-' => Some((crlf + 2, (crlf + 2) as u64)),
         b'$' => {
             if crlf == 3 && slice[1] == b'-' && slice[2] == b'1' {
                 return Some((5, 0));
@@ -446,8 +486,16 @@ fn populate(
                     count += 1;
                 }
                 stream.write_all(&batch).expect("write populate batch");
-                let pop_bytes = reader.read_n_replies(&mut stream, count);
-                std::hint::black_box(pop_bytes);
+                let pop_stats = reader.read_n_replies(&mut stream, count);
+                assert_eq!(
+                    pop_stats.total_errors(),
+                    0,
+                    "populate received {} error replies (oom={}, other={})",
+                    pop_stats.total_errors(),
+                    pop_stats.oom_errors,
+                    pop_stats.other_errors
+                );
+                std::hint::black_box(pop_stats.checksum);
             }
         }));
     }
@@ -500,7 +548,10 @@ struct ReplicateResult {
     reader_p99_us: f64,
     writer_qps: f64,
     writer_p99_us: f64,
+    overlap_ratio: f64,
     sets_executed: u64,
+    oom_errors: u64,
+    other_errors: u64,
     checksum: u64,
     hot_shard_share: f64,
 }
@@ -556,7 +607,7 @@ fn run_point_replicate(
                     stream.set_nodelay(true).expect("set_nodelay");
                     let mut reader = ReplyReader::new();
                     let mut lats: Vec<u64> = Vec::with_capacity(4096);
-                    let mut checksum = 0u64;
+                    let mut reply_stats = ReplyBatchStats::default();
                     let mut ops_done = 0u64;
 
                     bar.wait();
@@ -565,12 +616,18 @@ fn run_point_replicate(
                         stream
                             .write_all(&batch)
                             .expect("write routed shard pipeline");
-                        checksum = checksum.wrapping_add(reader.read_n_replies(&mut stream, count));
+                        reply_stats.merge(reader.read_n_replies(&mut stream, count));
                         // Include channel wait + socket RTT so routed latency is end-to-end.
                         lats.push(enqueued_at.elapsed().as_nanos() as u64);
                         ops_done += count as u64;
                     }
-                    (sidx, t0.elapsed().as_secs_f64(), lats, checksum, ops_done)
+                    (
+                        sidx,
+                        t0.elapsed().as_secs_f64(),
+                        lats,
+                        reply_stats,
+                        ops_done,
+                    )
                 }));
             }
 
@@ -624,16 +681,16 @@ fn run_point_replicate(
         }
         let mut max_elapsed = 0.0f64;
         let mut all_lats_ns: Vec<u64> = Vec::new();
-        let mut total_checksum = 0u64;
+        let mut total_stats = ReplyBatchStats::default();
         let mut shard_ops = vec![0u64; k];
         let mut total_ops_done = 0u64;
         for h in sock_handles {
-            let (sidx, elapsed, lats, cs, ops) = h.join().expect("zipf socket panicked");
+            let (sidx, elapsed, lats, st, ops) = h.join().expect("zipf socket panicked");
             if elapsed > max_elapsed {
                 max_elapsed = elapsed;
             }
             all_lats_ns.extend_from_slice(&lats);
-            total_checksum = total_checksum.wrapping_add(cs);
+            total_stats.merge(st);
             shard_ops[sidx] += ops;
             total_ops_done += ops;
         }
@@ -652,13 +709,18 @@ fn run_point_replicate(
             reader_p99_us: 0.0,
             writer_qps: 0.0,
             writer_p99_us: 0.0,
+            overlap_ratio: 1.0,
             sets_executed: 0,
-            checksum: total_checksum,
+            oom_errors: total_stats.oom_errors,
+            other_errors: total_stats.other_errors,
+            checksum: total_stats.checksum,
             hot_shard_share,
         };
     }
 
     let barrier = Arc::new(Barrier::new(params.conns));
+    let stop_on_first_finish = params.reader_conns > 0;
+    let stop_flag = Arc::new(AtomicBool::new(false));
     let ops_per_conn = (params.total_ops / params.conns).max(params.pipeline);
     let batches_per_conn = ops_per_conn / params.pipeline;
     let mut handles = Vec::with_capacity(params.conns);
@@ -667,6 +729,7 @@ fn run_point_replicate(
         let ports_owned: Vec<u16> = params.ports.to_vec();
         let host_owned = params.host.to_string();
         let bar = Arc::clone(&barrier);
+        let stop = Arc::clone(&stop_flag);
         let val_owned = val.clone();
         let n_keys = params.n_keys;
         let pipeline = params.pipeline;
@@ -684,8 +747,9 @@ fn run_point_replicate(
                 XorShift64(rep_seed ^ ((tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
             let mut key = Vec::with_capacity(64);
             let mut latencies_ns: Vec<u64> = Vec::with_capacity(batches_per_conn);
-            let mut checksum = 0u64;
+            let mut reply_stats = ReplyBatchStats::default();
             let mut sets_done = 0u64;
+            let mut ops_done = 0u64;
             let mut op_seq = 0u64;
 
             let port = ports_owned[tid % ports_owned.len()];
@@ -698,6 +762,9 @@ fn run_point_replicate(
             bar.wait();
             let t0 = Instant::now();
             for _ in 0..batches_per_conn {
+                if stop_on_first_finish && stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 batch.clear();
                 for _ in 0..pipeline {
                     let r = rng.next();
@@ -729,24 +796,43 @@ fn run_point_replicate(
                 }
                 let bt = Instant::now();
                 stream.write_all(&batch).expect("write pipeline");
-                checksum = checksum.wrapping_add(reader.read_n_replies(&mut stream, pipeline));
+                reply_stats.merge(reader.read_n_replies(&mut stream, pipeline));
                 latencies_ns.push(bt.elapsed().as_nanos() as u64);
+                ops_done += pipeline as u64;
+            }
+            if stop_on_first_finish {
+                stop.store(true, Ordering::Relaxed);
             }
             let elapsed = t0.elapsed().as_secs_f64();
-            (is_reader_only, elapsed, latencies_ns, checksum, sets_done)
+            (
+                is_reader_only,
+                elapsed,
+                latencies_ns,
+                reply_stats,
+                sets_done,
+                ops_done,
+            )
         }));
     }
 
+    let mut min_elapsed = f64::MAX;
     let mut max_elapsed = 0.0f64;
     let mut reader_max_elapsed = 0.0f64;
     let mut writer_max_elapsed = 0.0f64;
+    let mut reader_ops_done = 0u64;
+    let mut writer_ops_done = 0u64;
+    let mut total_ops_done = 0u64;
     let mut all_lats_ns: Vec<u64> = Vec::with_capacity(params.conns * batches_per_conn);
     let mut reader_lats_ns: Vec<u64> = Vec::new();
     let mut writer_lats_ns: Vec<u64> = Vec::new();
-    let mut total_checksum = 0u64;
+    let mut total_stats = ReplyBatchStats::default();
     let mut total_sets = 0u64;
     for h in handles {
-        let (is_reader_only, elapsed, lats, cs, sets_done) = h.join().expect("worker panicked");
+        let (is_reader_only, elapsed, lats, st, sets_done, ops_done) =
+            h.join().expect("worker panicked");
+        if elapsed < min_elapsed {
+            min_elapsed = elapsed;
+        }
         if elapsed > max_elapsed {
             max_elapsed = elapsed;
         }
@@ -754,31 +840,36 @@ fn run_point_replicate(
             if elapsed > reader_max_elapsed {
                 reader_max_elapsed = elapsed;
             }
+            reader_ops_done += ops_done;
             reader_lats_ns.extend_from_slice(&lats);
         } else {
             if elapsed > writer_max_elapsed {
                 writer_max_elapsed = elapsed;
             }
+            writer_ops_done += ops_done;
             writer_lats_ns.extend_from_slice(&lats);
         }
+        total_ops_done += ops_done;
         all_lats_ns.extend_from_slice(&lats);
-        total_checksum = total_checksum.wrapping_add(cs);
+        total_stats.merge(st);
         total_sets += sets_done;
     }
 
     all_lats_ns.sort_unstable();
     reader_lats_ns.sort_unstable();
     writer_lats_ns.sort_unstable();
-    let ops_per_thread = (batches_per_conn * params.pipeline) as f64;
-    let total_ops = (params.conns as f64) * ops_per_thread;
+    let overlap_ratio = if max_elapsed > 0.0 && min_elapsed.is_finite() {
+        (min_elapsed / max_elapsed).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
     let reader_qps = if params.reader_conns > 0 && reader_max_elapsed > 0.0 {
-        ((params.reader_conns as f64) * ops_per_thread) / reader_max_elapsed
+        (reader_ops_done as f64) / reader_max_elapsed
     } else {
         0.0
     };
-    let writer_conns = params.conns.saturating_sub(params.reader_conns);
-    let writer_qps = if writer_conns > 0 && writer_max_elapsed > 0.0 {
-        ((writer_conns as f64) * ops_per_thread) / writer_max_elapsed
+    let writer_qps = if writer_max_elapsed > 0.0 {
+        (writer_ops_done as f64) / writer_max_elapsed
     } else {
         0.0
     };
@@ -793,15 +884,18 @@ fn run_point_replicate(
         percentile_sorted(&writer_lats_ns, 99.0) as f64 / 1000.0
     };
     ReplicateResult {
-        qps: total_ops / max_elapsed,
+        qps: (total_ops_done as f64) / max_elapsed,
         batch_p50_us: percentile_sorted(&all_lats_ns, 50.0) as f64 / 1000.0,
         batch_p99_us: percentile_sorted(&all_lats_ns, 99.0) as f64 / 1000.0,
         reader_qps,
         reader_p99_us,
         writer_qps,
         writer_p99_us,
+        overlap_ratio,
         sets_executed: total_sets,
-        checksum: total_checksum,
+        oom_errors: total_stats.oom_errors,
+        other_errors: total_stats.other_errors,
+        checksum: total_stats.checksum,
         hot_shard_share: 0.0,
     }
 }
@@ -875,6 +969,7 @@ fn main() {
     let mut val_len: usize = 64;
     let mut populate_only = false;
     let mut skip_populate = false;
+    let mut allow_errors = false;
     let mut workload = Workload::Read100;
     let mut key_shape = KeyShape::Prefix37;
 
@@ -935,6 +1030,7 @@ fn main() {
             }
             "--populate-only" => populate_only = true,
             "--skip-populate" => skip_populate = true,
+            "--allow-errors" => allow_errors = true,
             "--workload" => {
                 i += 1;
                 workload = Workload::parse(&args[i]);
@@ -1022,21 +1118,45 @@ fn main() {
 
     let ops_per_rep_stride =
         ((total_ops / conns).max(pipeline) / pipeline * pipeline * conns) as u64;
+    let evict_id_base = if is_evict_steady { n_keys } else { 0 };
+    let evict_id_stride = if is_evict_steady {
+        ops_per_rep_stride
+    } else {
+        0
+    };
+    let max_key_id = if is_evict_steady {
+        n_keys + ((replicates as u64) + 1) * ops_per_rep_stride
+    } else {
+        n_keys.saturating_sub(1)
+    };
+    validate_max_key_id(key_shape, max_key_id).expect("invalid key ID range for key shape");
+
     let warmup_evict_base = is_evict_steady.then_some(n_keys);
 
     // 1 warmup replicate (not recorded)
     let warmup = run_point_replicate(&params, write_pct, zipf, warmup_evict_base, 0x9999_0000);
     assert!(warmup.qps > 0.0, "warmup replicate recorded zero QPS");
+    let warmup_errors = warmup.oom_errors + warmup.other_errors;
+    if !allow_errors {
+        assert_eq!(
+            warmup_errors, 0,
+            "warmup replicate received {warmup_errors} error replies (oom={}, other={}); pass --allow-errors if expected",
+            warmup.oom_errors, warmup.other_errors
+        );
+    }
 
     let mut qps_samples = Vec::with_capacity(replicates);
     let mut p50_samples = Vec::with_capacity(replicates);
     let mut p99_samples = Vec::with_capacity(replicates);
-    let mut reader_qps_sum = 0.0f64;
-    let mut reader_p99_sum = 0.0f64;
-    let mut writer_qps_sum = 0.0f64;
-    let mut writer_p99_sum = 0.0f64;
+    let mut reader_qps_samples = Vec::with_capacity(replicates);
+    let mut reader_p99_samples = Vec::with_capacity(replicates);
+    let mut writer_qps_samples = Vec::with_capacity(replicates);
+    let mut writer_p99_samples = Vec::with_capacity(replicates);
+    let mut overlap_samples = Vec::with_capacity(replicates);
     let mut hot_share_sum = 0.0f64;
     let mut timed_sets_executed = 0u64;
+    let mut timed_oom_errors = 0u64;
+    let mut timed_other_errors = 0u64;
     let mut checksum = 0u64;
     for r in 0..replicates {
         let rep_evict_base =
@@ -1048,31 +1168,44 @@ fn main() {
             rep_evict_base,
             0xCAFE_BABE_0000_0000u64 ^ ((seed_offset + r as u64 + 1) * 0x517c_c1b7_2722_0a95),
         );
+        if !allow_errors {
+            let rep_errs = res.oom_errors + res.other_errors;
+            assert_eq!(
+                rep_errs, 0,
+                "replicate {r} received {rep_errs} error replies (oom={}, other={}); pass --allow-errors if expected",
+                res.oom_errors, res.other_errors
+            );
+        }
         qps_samples.push(res.qps);
         p50_samples.push(res.batch_p50_us);
         p99_samples.push(res.batch_p99_us);
-        reader_qps_sum += res.reader_qps;
-        reader_p99_sum += res.reader_p99_us;
-        writer_qps_sum += res.writer_qps;
-        writer_p99_sum += res.writer_p99_us;
+        reader_qps_samples.push(res.reader_qps);
+        reader_p99_samples.push(res.reader_p99_us);
+        writer_qps_samples.push(res.writer_qps);
+        writer_p99_samples.push(res.writer_p99_us);
+        overlap_samples.push(res.overlap_ratio);
         hot_share_sum += res.hot_shard_share;
         timed_sets_executed += res.sets_executed;
+        timed_oom_errors += res.oom_errors;
+        timed_other_errors += res.other_errors;
         checksum = checksum.wrapping_add(res.checksum);
     }
     let rep_f = (replicates.max(1)) as f64;
     let hot_shard_share = hot_share_sum / rep_f;
-    let reader_qps_mean = reader_qps_sum / rep_f;
-    let reader_p99_us_mean = reader_p99_sum / rep_f;
-    let writer_qps_mean = writer_qps_sum / rep_f;
-    let writer_p99_us_mean = writer_p99_sum / rep_f;
+    let reader_qps_mean = reader_qps_samples.iter().sum::<f64>() / rep_f;
+    let reader_p99_us_mean = reader_p99_samples.iter().sum::<f64>() / rep_f;
+    let writer_qps_mean = writer_qps_samples.iter().sum::<f64>() / rep_f;
+    let writer_p99_us_mean = writer_p99_samples.iter().sum::<f64>() / rep_f;
+    let overlap_ratio_mean = overlap_samples.iter().sum::<f64>() / rep_f;
     let total_sets_executed = warmup.sets_executed + timed_sets_executed;
+    let timed_error_replies = timed_oom_errors + timed_other_errors;
     let load_after = read_loadavg_1m().unwrap_or(-1.0);
     let qps_ci = bca_ci_95(&qps_samples, 2_000, 0x1234_5678);
     let p50_ci = bca_ci_95(&p50_samples, 2_000, 0x2345_6789);
     let p99_ci = bca_ci_95(&p99_samples, 2_000, 0x3456_789A);
 
     println!(
-        "{{\"workload\":\"{}\",\"key_shape\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"reader_conns\":{reader_conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"timed_sets_executed\":{timed_sets_executed},\"total_sets_executed\":{total_sets_executed},\"hot_shard_share\":{hot_shard_share:.4},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"reader_qps_mean\":{reader_qps_mean:.1},\"reader_p99_us_mean\":{reader_p99_us_mean:.2},\"writer_qps_mean\":{writer_qps_mean:.1},\"writer_p99_us_mean\":{writer_p99_us_mean:.2},\"replicates_qps\":{qps_samples:?},\"replicates_p50_us\":{p50_samples:?},\"replicates_p99_us\":{p99_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
+        "{{\"workload\":\"{}\",\"key_shape\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"reader_conns\":{reader_conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"evict_id_base\":{evict_id_base},\"evict_id_stride\":{evict_id_stride},\"timed_sets_executed\":{timed_sets_executed},\"total_sets_executed\":{total_sets_executed},\"error_replies\":{timed_error_replies},\"oom_errors\":{timed_oom_errors},\"other_errors\":{timed_other_errors},\"overlap_ratio_mean\":{overlap_ratio_mean:.4},\"hot_shard_share\":{hot_shard_share:.4},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"reader_qps_mean\":{reader_qps_mean:.1},\"reader_p99_us_mean\":{reader_p99_us_mean:.2},\"writer_qps_mean\":{writer_qps_mean:.1},\"writer_p99_us_mean\":{writer_p99_us_mean:.2},\"replicates_qps\":{qps_samples:?},\"replicates_p50_us\":{p50_samples:?},\"replicates_p99_us\":{p99_samples:?},\"replicates_reader_qps\":{reader_qps_samples:?},\"replicates_reader_p99_us\":{reader_p99_samples:?},\"replicates_writer_qps\":{writer_qps_samples:?},\"replicates_writer_p99_us\":{writer_p99_samples:?},\"replicates_overlap_ratio\":{overlap_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
         workload.name(),
         key_shape.name(),
         ports.len(),
@@ -1089,6 +1222,7 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
 
     #[test]
     fn key_shapes_have_exact_byte_lengths_and_distinct_ids() {
@@ -1108,5 +1242,105 @@ mod tests {
             assert_ne!(a, b, "shape {shape:?} collided on distinct IDs");
         }
         assert_eq!(Workload::parse("evict_steady"), Workload::EvictSteady);
+    }
+
+    #[test]
+    fn validate_max_key_id_rejects_8_digit_wrap() {
+        assert!(validate_max_key_id(KeyShape::Prefix37, 99_999_999).is_ok());
+        assert!(validate_max_key_id(KeyShape::Prefix37, 100_000_000).is_err());
+        assert!(validate_max_key_id(KeyShape::Seq8, 99_999_999).is_ok());
+        assert!(validate_max_key_id(KeyShape::Seq8, 100_000_000).is_err());
+        assert!(validate_max_key_id(KeyShape::Seq16, 100_000_000).is_ok());
+        assert!(validate_max_key_id(KeyShape::Seq24, 100_000_000).is_ok());
+    }
+
+    #[test]
+    fn reply_reader_counts_oom_and_other_error_prefixes() {
+        let wire = b"+OK\r\n$3\r\nfoo\r\n-OOM command not allowed\r\n-ERR syntax error\r\n$-1\r\n";
+        let mut cursor = Cursor::new(&wire[..]);
+        let mut reader = ReplyReader::new();
+        let stats = reader.read_n_replies_from(&mut cursor, 5);
+        assert_eq!(stats.oom_errors, 1);
+        assert_eq!(stats.other_errors, 1);
+        assert_eq!(stats.total_errors(), 2);
+        assert!(stats.checksum > 0);
+    }
+
+    #[test]
+    fn reader_mix_stop_flag_halts_slower_writers_for_high_overlap() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_done = Arc::new(AtomicBool::new(false));
+        let srv_flag = Arc::clone(&server_done);
+        let srv_handle = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut conns = Vec::new();
+            while !srv_flag.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_nodelay(true).unwrap();
+                    conns.push(thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = s.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            let chunk = &buf[..n];
+                            let mut replies = Vec::new();
+                            let mut pos = 0;
+                            while pos < chunk.len() {
+                                if let Some(rel) = chunk[pos..].windows(3).position(|w| w == b"SET")
+                                {
+                                    std::hint::black_box((0..200u64).sum::<u64>());
+                                    replies.extend_from_slice(b"+OK\r\n");
+                                    pos += rel + 3;
+                                } else if let Some(rel) =
+                                    chunk[pos..].windows(3).position(|w| w == b"GET")
+                                {
+                                    replies.extend_from_slice(b"$2\r\nok\r\n");
+                                    pos += rel + 3;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if !replies.is_empty() && s.write_all(&replies).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                } else {
+                    thread::yield_now();
+                }
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        let params = BenchParams {
+            host: "127.0.0.1",
+            ports: &[port],
+            n_keys: 64,
+            conns: 2,
+            reader_conns: 1,
+            pipeline: 1,
+            total_ops: 200,
+            val_len: 8,
+            key_shape: KeyShape::Seq8,
+        };
+        let res = run_point_replicate(&params, 100, None, None, 0x1234);
+        server_done.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        srv_handle.join().unwrap();
+
+        assert!(res.reader_qps > 0.0);
+        assert!(res.writer_qps > 0.0);
+        assert!(
+            res.overlap_ratio > 0.75,
+            "expected high reader/writer overlap when stop_on_first_finish is active, got {:.3}",
+            res.overlap_ratio
+        );
     }
 }
