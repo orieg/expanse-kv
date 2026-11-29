@@ -5,7 +5,11 @@
 //!   sequences and bootstrap resampling.
 //! - [`percentile_sorted`]: exact nearest-rank percentile on sorted samples.
 //! - [`bca_ci_95`]: Bias-Corrected and Accelerated (BCa) 95% bootstrap
-//!   confidence interval for the sample mean (Efron 1987, *JASA* 82(397):171–185).
+//!   confidence interval for the sample mean:
+//!   - Efron, B. (1987). *Better Bootstrap Confidence Intervals*. Journal of the
+//!     American Statistical Association, 82(397), 171–185.
+//!   - Efron, B. & Tibshirani, R. J. (1993). *An Introduction to the Bootstrap*,
+//!     Chapter 14 (§14.3, eqs. 14.9–14.15). Chapman & Hall/CRC.
 
 /// Deterministic SplitMix64 PRNG (Steele, Lea, Flood 2014, OOPSLA).
 #[derive(Debug, Clone, Copy)]
@@ -256,6 +260,55 @@ mod tests {
         assert!(ci.ci_low < ci.mean);
         assert!(ci.ci_high > ci.mean);
         assert!(ci.ci_low > 12.0 && ci.ci_high < 17.0);
+    }
+
+    #[test]
+    fn bca_ci_95_pinned_to_external_scipy_reference() {
+        // External reference computed independently with
+        // `scipy.stats.bootstrap((data,), np.mean, n_resamples=10000,
+        // confidence_level=0.95, method='BCa', random_state=42)`:
+        //
+        // 1. Efron & Tibshirani (1993) Table 3.1 Law School LSAT sample (n=15):
+        //    mean = 600.266667, scipy BCa 95% CI = [581.533333, 622.466667].
+        let lsat = [
+            576.0, 635.0, 558.0, 578.0, 666.0, 580.0, 555.0, 661.0, 651.0, 605.0, 653.0, 575.0,
+            545.0, 572.0, 594.0,
+        ];
+        let ci_lsat = bca_ci_95(&lsat, 10_000, 42);
+        assert!((ci_lsat.mean - 600.266_666_666_666_7).abs() < 1e-9);
+        assert!(
+            (ci_lsat.ci_low - 581.533_333).abs() < 1.5,
+            "LSAT BCa low {} drifted from scipy reference 581.533",
+            ci_lsat.ci_low
+        );
+        assert!(
+            (ci_lsat.ci_high - 622.466_667).abs() < 1.5,
+            "LSAT BCa high {} drifted from scipy reference 622.467",
+            ci_lsat.ci_high
+        );
+
+        // 2. Strongly right-skewed sample (n=10):
+        //    mean = 9.75, scipy BCa 95% CI = [4.600000, 23.457908].
+        //    Verifies positive acceleration shifts the upper bound far above
+        //    the symmetric normal interval (~[1.5, 18.0]).
+        let skew = [1.0, 2.0, 2.5, 3.0, 4.0, 5.0, 7.0, 10.0, 18.0, 45.0];
+        let ci_skew = bca_ci_95(&skew, 10_000, 42);
+        assert!((ci_skew.mean - 9.75).abs() < 1e-12);
+        assert!(
+            (ci_skew.ci_low - 4.60).abs() < 0.75,
+            "skewed BCa low {} drifted from scipy reference 4.60",
+            ci_skew.ci_low
+        );
+        assert!(
+            (ci_skew.ci_high - 23.457_908).abs() < 2.0,
+            "skewed BCa high {} drifted from scipy reference 23.458",
+            ci_skew.ci_high
+        );
+        assert!(
+            (ci_skew.ci_high - ci_skew.mean) > 2.0 * (ci_skew.mean - ci_skew.ci_low),
+            "BCa interval on right-skewed data must reflect right-tail asymmetry: {:?}",
+            ci_skew
+        );
     }
 
     #[test]

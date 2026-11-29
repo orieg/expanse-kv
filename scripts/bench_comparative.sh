@@ -613,7 +613,7 @@ for arm in ("expanse", "valkey", "dragonfly"):
                     "replicates_ms": ms_all,
                 }
         else:
-            qps_all, p50_all, p99_all, shares = [], [], [], []
+            qps_all, p50_all, p99_all, shares, checksums = [], [], [], [], []
             for b in range(blocks):
                 p = os.path.join(adir, f"block_{b}", f"{cid}.json")
                 if os.path.exists(p):
@@ -622,6 +622,8 @@ for arm in ("expanse", "valkey", "dragonfly"):
                     p50_all.extend(d["replicates_p50_us"])
                     p99_all.extend(d["replicates_p99_us"])
                     shares.append(d.get("hot_shard_share", 0.0))
+                    if "checksum" in d:
+                        checksums.append(d["checksum"])
             if qps_all:
                 qm, qlo, qhi = bca_ci_95(qps_all, 2000, 0x12345678)
                 p50m, _, _ = bca_ci_95(p50_all, 2000, 0x23456789)
@@ -638,8 +640,30 @@ for arm in ("expanse", "valkey", "dragonfly"):
                     "hot_shard_share": round(statistics.mean(shares), 4) if shares else 0.0,
                     "replicates_qps": qps_all,
                     "replicates_p99_us": p99_all,
+                    "checksums": checksums,
                 }
     report["arms"][arm] = entry
+
+# Cross-arm checksum verification (AGENTS.md §8.1, §8.6): every arm executing
+# the same workload cell with identical seed and dataset must observe identical
+# reply-byte checksums (non-zero and matching across blocks and arms).
+checksum_mismatches = []
+for cid, _ in cells:
+    if cid == "prefix_scan":
+        continue
+    arm_cs = {}
+    for arm, ainfo in report["arms"].items():
+        cell = ainfo["cells"].get(cid)
+        if cell and cell.get("checksums"):
+            uniq = sorted(set(cell["checksums"]))
+            if len(uniq) != 1 or uniq[0] == 0:
+                checksum_mismatches.append(f"{cid}/{arm}: non-constant or zero checksums {uniq}")
+            else:
+                arm_cs[arm] = uniq[0]
+    if len(set(arm_cs.values())) > 1:
+        checksum_mismatches.append(f"{cid}: cross-arm checksum mismatch {arm_cs}")
+if checksum_mismatches:
+    raise SystemExit("FAIL: benchmark checksum verification failed: " + "; ".join(checksum_mismatches))
 
 # Compute paired ratio BCa 95% CIs (expanse vs valkey, expanse vs dragonfly)
 if "expanse" in report["arms"]:
