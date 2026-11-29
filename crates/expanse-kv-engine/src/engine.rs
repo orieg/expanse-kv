@@ -271,6 +271,19 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
+/// Maximum number of candidate keys retained per shard for `allkeys-lru`.
+const LRU_POOL_CAP: usize = 16;
+
+/// Per-shard rotating key bookmark and bounded eviction candidate pool for
+/// `allkeys-lru` (`docs/PRD.md` §3.5).
+#[derive(Default)]
+struct LruEvictionState {
+    /// Encoded string key bookmark where the next 16-key scan resumes.
+    cursor: Option<Vec<u8>>,
+    /// Candidate `(lru24, raw_key)` pairs sorted ascending by `lru24` (oldest first).
+    pool: Vec<(u32, Vec<u8>)>,
+}
+
 #[repr(align(64))]
 struct EngineShard {
     /// Ordered map for String (`0x01`), Hash (`0x02`), ZSet (`0x03`, `0x04`).
@@ -279,6 +292,9 @@ struct EngineShard {
     ttl: SyncExpanseOrderedBytesMap,
     /// Coordinates multi-step compound mutations within this shard.
     mutation_lock: Mutex<()>,
+    /// Rotating bookmark + candidate pool for `allkeys-lru` eviction (accessed
+    /// under `mutation_lock`).
+    lru_state: Mutex<LruEvictionState>,
 }
 
 impl EngineShard {
@@ -287,6 +303,7 @@ impl EngineShard {
             data: SyncExpanseOrderedBytesMap::new(),
             ttl: SyncExpanseOrderedBytesMap::new(),
             mutation_lock: Mutex::new(()),
+            lru_state: Mutex::new(LruEvictionState::default()),
         }
     }
 }
@@ -310,8 +327,6 @@ pub struct Engine {
     clock_override_ms: AtomicU64,
     /// Round-robin starting shard cursor for [`Self::active_expire_cycle`].
     expire_cursor: std::sync::atomic::AtomicUsize,
-    /// Rotating probe sequence for `allkeys-lru` eviction sampling.
-    lru_probe_seq: AtomicU64,
 }
 
 impl Default for Engine {
@@ -339,7 +354,6 @@ impl Engine {
             next_bitmap_id: AtomicU32::new(1),
             clock_override_ms: AtomicU64::new(0),
             expire_cursor: std::sync::atomic::AtomicUsize::new(0),
-            lru_probe_seq: AtomicU64::new(0),
         }
     }
 
@@ -435,6 +449,9 @@ impl Engine {
         for s in &self.shards {
             s.data.clear();
             s.ttl.clear();
+            let mut lru = s.lru_state.lock().expect("lru state lock poisoned");
+            lru.cursor = None;
+            lru.pool.clear();
         }
         self.bitmaps.clear();
         self.slab.clear();
@@ -665,52 +682,81 @@ impl Engine {
                     if self.mem_used() <= limit {
                         return Ok(());
                     }
-                    // Sample up to 16 keys from a rotating probe bookmark
-                    // across the shard's keyspace (wrapping to the start when
-                    // near the tail) and evict the oldest LRU timestamp.
-                    let seq = self.lru_probe_seq.fetch_add(1, Ordering::Relaxed);
-                    let mixed = seq
-                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-                        .rotate_left(27)
-                        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
-                    let probe = [
-                        PREFIX_STRING,
-                        (mixed & 0xFF) as u8,
-                        ((mixed >> 8) & 0xFF) as u8,
-                    ];
-                    let mut sample =
-                        scan_prefix_batch(&shard.data, &[PREFIX_STRING], Some(&probe), 16);
-                    if sample.len() < 16 {
+                    // Advance the shard's rotating key bookmark by up to 16 keys
+                    // (wrapping around at the tail) and merge into the bounded
+                    // 16-entry eviction candidate pool so shared-prefix keyspaces
+                    // (e.g. `user:%05d`) are swept uniformly without starving
+                    // suffixes.
+                    let mut lru_state = shard.lru_state.lock().expect("lru state lock poisoned");
+                    let mut sample = scan_prefix_batch(
+                        &shard.data,
+                        &[PREFIX_STRING],
+                        lru_state.cursor.as_deref(),
+                        LRU_POOL_CAP,
+                    );
+                    let wrapped = sample.len() < LRU_POOL_CAP;
+                    if wrapped {
                         let wrap = scan_prefix_batch(
                             &shard.data,
                             &[PREFIX_STRING],
                             None,
-                            16 - sample.len(),
+                            LRU_POOL_CAP - sample.len(),
                         );
                         sample.extend(wrap);
                     }
                     if sample.is_empty() {
+                        lru_state.cursor = None;
+                        lru_state.pool.clear();
                         return Err(EngineError::Oom);
                     }
-                    let mut victim: Option<(Vec<u8>, u32)> = None;
+                    lru_state.cursor = if wrapped && sample.len() < LRU_POOL_CAP {
+                        None
+                    } else {
+                        sample.last().map(|(ek, _)| ek.clone())
+                    };
+
+                    // Refresh existing pool entries against live slab timestamps
+                    // and prune keys that were already deleted.
+                    let mut kbuf = Vec::new();
+                    let reader = shard.data.reader();
+                    let mut refreshed: Vec<(u32, Vec<u8>)> =
+                        Vec::with_capacity(lru_state.pool.len() + sample.len());
+                    for (_, raw_key) in lru_state.pool.drain(..) {
+                        encode_string_key(&raw_key, &mut kbuf);
+                        if let Some(handle) = reader.get(&kbuf)
+                            && let Some(lru) = self.slab.with_entry(handle, |e| e.lru24)
+                        {
+                            refreshed.push((lru, raw_key));
+                        }
+                    }
+                    drop(reader);
+
+                    // Merge newly sampled candidates, deduplicating by raw key.
                     for (ek, handle) in sample {
                         let Ok(raw_key) = decode_string_key(&ek) else {
                             continue;
                         };
-                        let lru = self.slab.with_entry(handle, |e| e.lru24).unwrap_or(0);
-                        match &victim {
-                            None => victim = Some((raw_key.to_vec(), lru)),
-                            Some((_, best_lru)) if lru < *best_lru => {
-                                victim = Some((raw_key.to_vec(), lru));
-                            }
-                            _ => {}
+                        let Some(lru) = self.slab.with_entry(handle, |e| e.lru24) else {
+                            continue;
+                        };
+                        if let Some(existing) =
+                            refreshed.iter_mut().find(|(_, k)| k.as_slice() == raw_key)
+                        {
+                            existing.0 = lru;
+                        } else {
+                            refreshed.push((lru, raw_key.to_vec()));
                         }
                     }
-                    if let Some((vkey, _)) = victim {
-                        self.delete_key_locked(&vkey);
-                    } else {
+                    if refreshed.is_empty() {
                         return Err(EngineError::Oom);
                     }
+                    refreshed.sort_unstable_by_key(|a| a.0);
+                    refreshed.truncate(LRU_POOL_CAP);
+                    let (_, vkey) = refreshed.remove(0);
+                    lru_state.pool = refreshed;
+                    drop(lru_state);
+
+                    self.delete_key_locked(&vkey);
                 }
                 if self.mem_used() <= limit {
                     Ok(())
@@ -1164,17 +1210,24 @@ impl Engine {
 
     /// `TYPE key`: returns the logical [`KeyType`], or `None` if absent/expired.
     #[must_use]
-    pub fn key_type(&self, key: &[u8]) -> Option<KeyType> {
+    fn key_type_and_handle(&self, key: &[u8]) -> Option<(KeyType, u64)> {
         let mut kbuf = Vec::new();
         encode_string_key(key, &mut kbuf);
         let handle = self.shard_for(key).data.reader().get(&kbuf)?;
-        self.slab.with_entry(handle, |e| {
+        let kt = self.slab.with_entry(handle, |e| {
             if self.is_expired(e) {
                 None
             } else {
                 Some(e.payload.key_type())
             }
-        })?
+        })??;
+        Some((kt, handle))
+    }
+
+    /// Returns the logical [`KeyType`] of `key`, or `None` if absent or expired.
+    #[must_use]
+    pub fn key_type(&self, key: &[u8]) -> Option<KeyType> {
+        self.key_type_and_handle(key).map(|(kt, _)| kt)
     }
 
     /// `PEXPIREAT key expiry_ms`: sets an absolute expiration timestamp in Unix ms.
@@ -1504,9 +1557,9 @@ impl Engine {
     ///
     /// Returns [`EngineError::WrongType`] if `key` is not a Hash.
     pub fn hget(&self, key: &[u8], field: &[u8]) -> Result<Option<Vec<u8>>, EngineError> {
-        match self.key_type(key) {
+        match self.key_type_and_handle(key) {
             None => return Ok(None),
-            Some(KeyType::Hash) => {}
+            Some((KeyType::Hash, header_handle)) => self.touch_lru_if_enabled(header_handle),
             Some(_) => return Err(EngineError::WrongType),
         }
         let mut fbuf = Vec::new();
@@ -1595,7 +1648,10 @@ impl Engine {
             return Ok(0);
         }
         match entry.payload {
-            SlotPayload::HashHeader { len } => Ok(len),
+            SlotPayload::HashHeader { len } => {
+                self.touch_lru_if_enabled(handle);
+                Ok(len)
+            }
             _ => Err(EngineError::WrongType),
         }
     }
@@ -1612,14 +1668,14 @@ impl Engine {
         count: usize,
     ) -> Result<ScanPage<FieldValuePair>, EngineError> {
         let count = count.clamp(1, MAX_SCAN_COUNT);
-        match self.key_type(key) {
+        match self.key_type_and_handle(key) {
             None => {
                 return Ok(ScanPage {
                     next_cursor: None,
                     items: Vec::new(),
                 });
             }
-            Some(KeyType::Hash) => {}
+            Some((KeyType::Hash, header_handle)) => self.touch_lru_if_enabled(header_handle),
             Some(_) => return Err(EngineError::WrongType),
         }
         let mut prefix = Vec::new();
@@ -1738,9 +1794,9 @@ impl Engine {
     ///
     /// Returns [`EngineError::WrongType`] if `key` is not a Sorted Set.
     pub fn zscore(&self, key: &[u8], member: &[u8]) -> Result<Option<f64>, EngineError> {
-        match self.key_type(key) {
+        match self.key_type_and_handle(key) {
             None => return Ok(None),
-            Some(KeyType::ZSet) => {}
+            Some((KeyType::ZSet, header_handle)) => self.touch_lru_if_enabled(header_handle),
             Some(_) => return Err(EngineError::WrongType),
         }
         let mut mbuf = Vec::new();
@@ -1771,7 +1827,10 @@ impl Engine {
             return Ok(0);
         }
         match entry.payload {
-            SlotPayload::ZSetHeader { len } => Ok(len),
+            SlotPayload::ZSetHeader { len } => {
+                self.touch_lru_if_enabled(handle);
+                Ok(len)
+            }
             _ => Err(EngineError::WrongType),
         }
     }
@@ -1914,9 +1973,9 @@ impl Engine {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<Vec<(Vec<u8>, f64)>, EngineError> {
-        match self.key_type(key) {
+        match self.key_type_and_handle(key) {
             None => return Ok(Vec::new()),
-            Some(KeyType::ZSet) => {}
+            Some((KeyType::ZSet, header_handle)) => self.touch_lru_if_enabled(header_handle),
             Some(_) => return Err(EngineError::WrongType),
         }
 
@@ -2108,6 +2167,7 @@ impl Engine {
         let SlotPayload::BitmapHeader { id, .. } = entry.payload else {
             return Err(EngineError::WrongType);
         };
+        self.touch_lru_if_enabled(handle);
         let packed = (u64::from(id) << 32) | u64::from(off32);
         Ok(u8::from(self.bitmaps.reader().contains(packed)))
     }
@@ -2130,7 +2190,10 @@ impl Engine {
             return Ok(0);
         }
         match entry.payload {
-            SlotPayload::BitmapHeader { bit_count, .. } => Ok(bit_count),
+            SlotPayload::BitmapHeader { bit_count, .. } => {
+                self.touch_lru_if_enabled(handle);
+                Ok(bit_count)
+            }
             _ => Err(EngineError::WrongType),
         }
     }
@@ -2187,9 +2250,9 @@ impl Engine {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<Vec<Vec<u8>>, EngineError> {
-        match self.key_type(key) {
+        match self.key_type_and_handle(key) {
             None => return Ok(Vec::new()),
-            Some(KeyType::ZSet) => {}
+            Some((KeyType::ZSet, header_handle)) => self.touch_lru_if_enabled(header_handle),
             Some(_) => return Err(EngineError::WrongType),
         }
 
@@ -2702,37 +2765,148 @@ mod tests {
             "GET must update lru24 on overflow keys under allkeys-lru"
         );
 
-        // 2. Rotating LRU sampling must evict cold keys beyond the first 16
-        // lexicographic entries rather than always evicting `a_*` keys.
+        // Also verify HGET, ZSCORE, and GETBIT refresh lru24 on collection headers.
+        eng.set_clock_ms(100_000);
+        eng.hset(b"hash_k", &[(b"f", b"v")]).unwrap();
+        eng.zadd(b"zset_k", &[(1.0, b"m")]).unwrap();
+        eng.setbit(b"bm_k", 7, true).unwrap();
+        assert_eq!(lru_before(b"hash_k"), 100);
+        assert_eq!(lru_before(b"zset_k"), 100);
+        assert_eq!(lru_before(b"bm_k"), 100);
+
+        eng.set_clock_ms(250_000);
+        assert_eq!(eng.hget(b"hash_k", b"f").unwrap(), Some(b"v".to_vec()));
+        assert_eq!(eng.zscore(b"zset_k", b"m").unwrap(), Some(1.0));
+        assert_eq!(eng.getbit(b"bm_k", 7).unwrap(), 1);
+        assert_eq!(
+            lru_before(b"hash_k"),
+            250,
+            "HGET must update lru24 on hash headers under allkeys-lru"
+        );
+        assert_eq!(
+            lru_before(b"zset_k"),
+            250,
+            "ZSCORE must update lru24 on zset headers under allkeys-lru"
+        );
+        assert_eq!(
+            lru_before(b"bm_k"),
+            250,
+            "GETBIT must update lru24 on bitmap headers under allkeys-lru"
+        );
+
+        // 2. Shared-prefix keyspace (`user:%05d`, 6,000 x 500 B keys) where a
+        // 2-byte random probe wraps to the first 16 entries >99% of the time:
+        // per-shard rotating bookmark + 16-entry candidate pool must keep hot
+        // eviction share far below random chance (50%) and spread evictions
+        // across both halves of the keyspace.
         let eng2 = Engine::new(EngineConfig {
-            shards: 1,
-            max_memory: 128 * 1024,
+            shards: 16,
+            max_memory: 2_800_000,
             eviction_policy: EvictionPolicy::AllKeysLru,
         });
         eng2.set_clock_ms(1_000_000);
-        let val = vec![b'V'; 512];
-        // Insert 200 keys across `000..199` (all cold at t=1000s), then touch
-        // the first 16 (`k:000..k:015`) at t=2000s so they are hot.
-        for i in 0..180usize {
-            let k = format!("k:{i:03}");
+        let val = vec![b'V'; 500];
+        let total = 6_000usize;
+        for i in 0..total {
+            let k = format!("user:{i:05}");
             let _ = eng2.set(k.as_bytes(), &val, SetOptions::default()).unwrap();
         }
+        // Record which keys survived initial fill (may already have evicted
+        // some under max_memory), then refresh half of the survivors (`i % 2 == 0`).
         eng2.set_clock_ms(2_000_000);
-        for i in 0..16usize {
-            let k = format!("k:{i:03}");
-            let _ = eng2.get(k.as_bytes()).unwrap();
+        let mut hot_before = Vec::new();
+        let mut cold_before = Vec::new();
+        for i in 0..total {
+            let k = format!("user:{i:05}");
+            if i % 2 == 0 {
+                if eng2.get(k.as_bytes()).unwrap().is_some() {
+                    hot_before.push(i);
+                }
+            } else if eng2.exists(k.as_bytes()) {
+                cold_before.push(i);
+            }
         }
-        // Trigger additional evictions with fresh keys at t=2000s.
-        for i in 200..260usize {
-            let k = format!("z:{i:03}");
+        assert!(
+            !hot_before.is_empty() && !cold_before.is_empty(),
+            "need both hot and cold survivors before eviction stress"
+        );
+
+        // Insert 1,200 new keys at t=2000s to force substantial evictions.
+        for i in total..(total + 1_200) {
+            let k = format!("user:{i:05}");
             let _ = eng2.set(k.as_bytes(), &val, SetOptions::default()).unwrap();
         }
-        let evicted_beyond_first_16 = (16..180usize)
-            .filter(|i| eng2.get(format!("k:{i:03}").as_bytes()).unwrap().is_none())
+
+        let hot_evicted = hot_before
+            .iter()
+            .filter(|&&i| !eng2.exists(format!("user:{i:05}").as_bytes()))
+            .count();
+        let cold_evicted = cold_before
+            .iter()
+            .filter(|&&i| !eng2.exists(format!("user:{i:05}").as_bytes()))
+            .count();
+        let total_evicted = hot_evicted + cold_evicted;
+        assert!(
+            total_evicted >= 200,
+            "expected substantial evictions, got {total_evicted}"
+        );
+        let hot_share = (hot_evicted as f64) / (total_evicted as f64);
+        assert!(
+            hot_share < 0.05,
+            "expected hot eviction share < 5% (far below 50% random chance), got {:.1}% ({hot_evicted}/{total_evicted})",
+            hot_share * 100.0
+        );
+
+        // Verify evictions are spread across both the lower (<3000) and upper
+        // (>=3000) halves of the shared-prefix keyspace.
+        let low_half_evicted = cold_before
+            .iter()
+            .filter(|&&i| i < total / 2 && !eng2.exists(format!("user:{i:05}").as_bytes()))
+            .count();
+        let high_half_evicted = cold_before
+            .iter()
+            .filter(|&&i| i >= total / 2 && !eng2.exists(format!("user:{i:05}").as_bytes()))
             .count();
         assert!(
-            evicted_beyond_first_16 > 0,
-            "rotating LRU sampling must evict cold keys beyond the first 16 lexicographic entries"
+            low_half_evicted > 50 && high_half_evicted > 50,
+            "evictions must span both halves of shared-prefix keyspace (low={low_half_evicted}, high={high_half_evicted})"
+        );
+
+        // 3. Contiguous hot/cold split (`user:00000..02999` hot, `user:03000..05999`
+        // cold) on shared-prefix keys: eviction pool must still keep hot share
+        // well below 50% random chance once the bookmark sweeps into the cold half.
+        let eng3 = Engine::new(EngineConfig {
+            shards: 16,
+            max_memory: 2_200_000,
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+        eng3.set_clock_ms(1_000_000);
+        for i in 0..4_000usize {
+            let k = format!("user:{i:05}");
+            let _ = eng3.set(k.as_bytes(), &val, SetOptions::default()).unwrap();
+        }
+        eng3.set_clock_ms(2_000_000);
+        for i in 0..2_000usize {
+            let k = format!("user:{i:05}");
+            let _ = eng3.get(k.as_bytes()).unwrap();
+        }
+        for i in 4_000..5_500usize {
+            let k = format!("user:{i:05}");
+            let _ = eng3.set(k.as_bytes(), &val, SetOptions::default()).unwrap();
+        }
+        let hot3_evicted = (0..2_000usize)
+            .filter(|&i| !eng3.exists(format!("user:{i:05}").as_bytes()))
+            .count();
+        let cold3_evicted = (2_000..4_000usize)
+            .filter(|&i| !eng3.exists(format!("user:{i:05}").as_bytes()))
+            .count();
+        let total3 = hot3_evicted + cold3_evicted;
+        assert!(total3 >= 200, "expected >=200 evictions, got {total3}");
+        let hot3_share = (hot3_evicted as f64) / (total3 as f64);
+        assert!(
+            hot3_share < 0.30,
+            "contiguous hot/cold shared-prefix hot eviction share must stay well below 50%, got {:.1}% ({hot3_evicted}/{total3})",
+            hot3_share * 100.0
         );
     }
 }

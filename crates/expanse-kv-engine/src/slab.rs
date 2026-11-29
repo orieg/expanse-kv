@@ -13,7 +13,6 @@
 //!
 //! Zero `unsafe`.
 
-use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Mutex, OnceLock, RwLock};
 
@@ -478,7 +477,7 @@ struct SlabSlot {
 
 struct SlabInner {
     slots: Vec<SlabSlot>,
-    free_list: VecDeque<u32>,
+    free_list: Vec<u32>,
 }
 
 #[repr(align(64))]
@@ -491,7 +490,7 @@ impl SlabShard {
         Self {
             inner: RwLock::new(SlabInner {
                 slots: Vec::new(),
-                free_list: VecDeque::new(),
+                free_list: Vec::new(),
             }),
         }
     }
@@ -701,7 +700,7 @@ impl ValueSlab {
             .inner
             .write()
             .expect("value slab lock poisoned");
-        let handle = if let Some(idx) = guard.free_list.pop_front() {
+        let handle = if let Some(idx) = guard.free_list.pop() {
             let slot = &mut guard.slots[idx as usize];
             let next_gen = Self::next_overflow_generation(slot.generation)
                 .expect("retired slot must not be in free_list");
@@ -825,7 +824,7 @@ impl ValueSlab {
         if let Some(next_gen) = Self::next_overflow_generation(slot.generation) {
             slot.generation = next_gen;
             if next_gen + 1 < OVERFLOW_GEN_MASK {
-                guard.free_list.push_back(idx as u32);
+                guard.free_list.push(idx as u32);
             }
         } else {
             slot.generation = OVERFLOW_GEN_MASK;
@@ -849,7 +848,7 @@ impl ValueSlab {
                 if let Some(next_gen) = Self::next_overflow_generation(slot.generation) {
                     slot.generation = next_gen;
                     if next_gen + 1 < OVERFLOW_GEN_MASK {
-                        guard.free_list.push_back(idx as u32);
+                        guard.free_list.push(idx as u32);
                     }
                 } else {
                     slot.generation = OVERFLOW_GEN_MASK;
