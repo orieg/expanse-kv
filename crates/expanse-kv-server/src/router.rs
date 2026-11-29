@@ -907,6 +907,7 @@ impl ServerState {
                     encode_simple_error(b"ERR MULTI calls can not be nested", out);
                 } else {
                     conn.in_multi = true;
+                    conn.multi_dirty = false;
                     conn.queued.clear();
                     encode_simple_string(b"OK", out);
                 }
@@ -918,6 +919,7 @@ impl ServerState {
                     encode_simple_error(b"ERR DISCARD without MULTI", out);
                 } else {
                     conn.in_multi = false;
+                    conn.multi_dirty = false;
                     conn.queued.clear();
                     encode_simple_string(b"OK", out);
                 }
@@ -930,6 +932,16 @@ impl ServerState {
                     return;
                 }
                 conn.in_multi = false;
+                if conn.multi_dirty {
+                    conn.multi_dirty = false;
+                    conn.queued.clear();
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(
+                        b"EXECABORT Transaction discarded because of previous errors.",
+                        out,
+                    );
+                    return;
+                }
                 let queued = std::mem::take(&mut conn.queued);
                 let _tx_guard = self.tx_gate.write();
                 if self.aof_faulted.load(Ordering::Acquire)
@@ -1081,6 +1093,12 @@ impl ServerState {
         }
 
         if conn.in_multi {
+            if let Err(err_msg) = validate_multi_queue_command(cmd, args) {
+                conn.multi_dirty = true;
+                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                encode_simple_error(err_msg.as_bytes(), out);
+                return;
+            }
             conn.queued.push(args.iter().map(|s| s.to_vec()).collect());
             encode_simple_string(b"QUEUED", out);
             return;
@@ -1421,7 +1439,7 @@ impl ServerState {
                 } else {
                     let supplied = if args.len() == 3 { args[2] } else { args[1] };
                     match &self.requirepass {
-                        Some(expected) if supplied == expected.as_slice() => {
+                        Some(expected) if constant_time_eq(supplied, expected.as_slice()) => {
                             conn.authenticated = true;
                             encode_simple_string(b"OK", out);
                         }
@@ -2180,7 +2198,7 @@ impl ServerState {
                 b"AUTH" if i + 2 < args.len() => {
                     let supplied = args[i + 2];
                     if let Some(expected) = &self.requirepass
-                        && supplied != expected.as_slice()
+                        && !constant_time_eq(supplied, expected.as_slice())
                     {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"WRONGPASS invalid password", out);
@@ -2232,15 +2250,28 @@ impl ServerState {
             return false;
         }
         let mut opts = SetOptions::default();
+        let mut ttl_specified = false;
         let mut i = 3usize;
         while i < args.len() {
             let flag = ascii_upper(args[i]);
             match flag.as_slice() {
                 b"NX" => opts.nx = true,
                 b"XX" => opts.xx = true,
-                b"KEEPTTL" => opts.keep_ttl = true,
+                b"KEEPTTL" => {
+                    if ttl_specified {
+                        self.err_syntax(out);
+                        return false;
+                    }
+                    ttl_specified = true;
+                    opts.keep_ttl = true;
+                }
                 b"GET" => opts.get_prev = true,
                 b"EX" => {
+                    if ttl_specified {
+                        self.err_syntax(out);
+                        return false;
+                    }
+                    ttl_specified = true;
                     i += 1;
                     let Some(secs) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
@@ -2258,6 +2289,11 @@ impl ServerState {
                     );
                 }
                 b"PX" => {
+                    if ttl_specified {
+                        self.err_syntax(out);
+                        return false;
+                    }
+                    ttl_specified = true;
                     i += 1;
                     let Some(ms) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
@@ -2271,24 +2307,40 @@ impl ServerState {
                     opts.expiry_ms = Some(self.engine.now_ms().saturating_add(ms as u64));
                 }
                 b"EXAT" => {
+                    if ttl_specified {
+                        self.err_syntax(out);
+                        return false;
+                    }
+                    ttl_specified = true;
                     i += 1;
                     let Some(ts) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
                         return false;
                     };
-                    opts.expiry_ms = Some(if ts <= 0 {
-                        0
-                    } else {
-                        (ts as u64).saturating_mul(1000)
-                    });
+                    if ts <= 0 {
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        encode_simple_error(b"ERR invalid expire time in 'set' command", out);
+                        return false;
+                    }
+                    opts.expiry_ms = Some((ts as u64).saturating_mul(1000));
                 }
                 b"PXAT" => {
+                    if ttl_specified {
+                        self.err_syntax(out);
+                        return false;
+                    }
+                    ttl_specified = true;
                     i += 1;
                     let Some(ts) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
                         return false;
                     };
-                    opts.expiry_ms = Some(if ts <= 0 { 0 } else { ts as u64 });
+                    if ts <= 0 {
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        encode_simple_error(b"ERR invalid expire time in 'set' command", out);
+                        return false;
+                    }
+                    opts.expiry_ms = Some(ts as u64);
                 }
                 _ => {
                     self.err_syntax(out);
@@ -2296,6 +2348,10 @@ impl ServerState {
                 }
             }
             i += 1;
+        }
+        if opts.nx && opts.xx {
+            self.err_syntax(out);
+            return false;
         }
 
         match self.engine.set_with_reader(reader, args[1], args[2], opts) {
@@ -2647,6 +2703,9 @@ pub struct ConnState {
     pub authenticated: bool,
     /// `true` between `MULTI` and `EXEC`/`DISCARD`.
     pub in_multi: bool,
+    /// `true` if a queue-time error (unknown command or wrong arity) occurred
+    /// inside `MULTI`, causing `EXEC` to return `EXECABORT`.
+    pub multi_dirty: bool,
     /// Queued commands inside `MULTI`.
     pub queued: Vec<Vec<Vec<u8>>>,
     /// Optional client name set via `CLIENT SETNAME`.
@@ -2668,6 +2727,7 @@ impl ConnState {
             resp3: false,
             authenticated,
             in_multi: false,
+            multi_dirty: false,
             queued: Vec::new(),
             client_name: None,
             should_close: false,
@@ -2871,18 +2931,158 @@ fn extract_glob_prefix(pattern: &[u8]) -> &[u8] {
     pattern
 }
 
-/// Simple Redis-compatible `*` / `?` glob matcher.
+/// Constant-time byte-slice equality (does not short-circuit on the first
+/// differing byte; compares length and every position).
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    let mut diff = a.len() ^ b.len();
+    let max_len = a.len().max(b.len());
+    for i in 0..max_len {
+        let ba = if i < a.len() { a[i] } else { 0 };
+        let bb = if i < b.len() { b[i] } else { 0 };
+        diff |= usize::from(ba ^ bb);
+    }
+    std::hint::black_box(diff) == 0
+}
+
+/// Validates command name and argument arity at `MULTI` queue time so unknown
+/// or wrong-arity commands return an immediate error and mark the transaction
+/// dirty (`EXECABORT` on `EXEC`).
+fn validate_multi_queue_command(cmd: &[u8], args: &[&[u8]]) -> Result<(), String> {
+    let n = args.len();
+    let arity_ok = match cmd {
+        b"PING" => n == 1 || n == 2,
+        b"ECHO" | b"GET" | b"INCR" | b"DECR" | b"TTL" | b"PTTL" | b"PERSIST" | b"TYPE"
+        | b"EXISTS" | b"KEYS" | b"HLEN" | b"HGETALL" | b"ZCARD" => n == 2,
+        b"QUIT" | b"DBSIZE" | b"FLUSHDB" | b"FLUSHALL" | b"SAVE" | b"BGSAVE" | b"BGREWRITEAOF" => {
+            n == 1
+        }
+        b"INFO" | b"HELLO" | b"COMMAND" | b"CLIENT" => n >= 1,
+        b"AUTH" => n == 2 || n == 3,
+        b"SET" => n >= 3,
+        b"MGET" | b"DEL" | b"UNLINK" => n >= 2,
+        b"MSET" => n >= 3 && ((n - 1) & 1) == 0,
+        b"INCRBY" | b"DECRBY" | b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT" | b"HGET"
+        | b"ZSCORE" | b"GETBIT" => n == 3,
+        b"SCAN" => n >= 2,
+        b"HSET" => n >= 4 && ((n - 2) & 1) == 0,
+        b"HDEL" | b"HSCAN" | b"ZREM" => n >= 3,
+        b"ZADD" => n >= 4 && ((n - 2) & 1) == 0,
+        b"ZRANGE" | b"ZREVRANGE" | b"ZRANGEBYSCORE" => n >= 4,
+        b"ZREMRANGEBYSCORE" | b"SETBIT" => n == 4,
+        b"BITCOUNT" => n == 2 || n == 4,
+        b"MEMORY" => n >= 2,
+        _ => {
+            let safe_cmd: String = args[0]
+                .iter()
+                .take(64)
+                .map(|&b| {
+                    if b.is_ascii_graphic() && b != b'\'' {
+                        char::from(b)
+                    } else {
+                        '?'
+                    }
+                })
+                .collect();
+            return Err(format!("ERR unknown command '{safe_cmd}'"));
+        }
+    };
+    if !arity_ok {
+        let lower = String::from_utf8_lossy(cmd).to_ascii_lowercase();
+        return Err(format!(
+            "ERR wrong number of arguments for '{lower}' command"
+        ));
+    }
+    Ok(())
+}
+
+/// Matches a Redis-style `[...]` character class starting at `pattern[start]`
+/// (where `pattern[start] == b'['`) against `byte`, returning
+/// `Some((matched, next_pattern_idx))` if a closing `]` exists, or `None` if
+/// the class is unclosed.
+fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> Option<(bool, usize)> {
+    let mut i = start + 1;
+    let mut negated = false;
+    if i < pattern.len() && pattern[i] == b'^' {
+        negated = true;
+        i += 1;
+    }
+    let mut matched = false;
+    let mut first = true;
+    while i < pattern.len() {
+        if pattern[i] == b']' && !first {
+            return Some((if negated { !matched } else { matched }, i + 1));
+        }
+        first = false;
+        let lo = if pattern[i] == b'\\' && i + 1 < pattern.len() {
+            i += 1;
+            let b = pattern[i];
+            i += 1;
+            b
+        } else {
+            let b = pattern[i];
+            i += 1;
+            b
+        };
+        if i + 1 < pattern.len() && pattern[i] == b'-' && pattern[i + 1] != b']' {
+            i += 1; // skip '-'
+            let hi = if pattern[i] == b'\\' && i + 1 < pattern.len() {
+                i += 1;
+                let b = pattern[i];
+                i += 1;
+                b
+            } else {
+                let b = pattern[i];
+                i += 1;
+                b
+            };
+            if lo <= byte && byte <= hi {
+                matched = true;
+            }
+        } else if lo == byte {
+            matched = true;
+        }
+    }
+    None
+}
+
+/// Redis-compatible glob matcher supporting `*`, `?`, `[...]` character
+/// classes (with `^` negation and `a-z` ranges), and `\` backslash escapes.
 fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
     let (mut p, mut t) = (0usize, 0usize);
     let (mut star_p, mut star_t) = (None, 0usize);
     while t < text.len() {
-        if p < pattern.len() && (pattern[p] == b'?' || pattern[p] == text[t]) {
-            p += 1;
-            t += 1;
-        } else if p < pattern.len() && pattern[p] == b'*' {
+        if p < pattern.len() && pattern[p] == b'*' {
             star_p = Some(p);
             star_t = t;
             p += 1;
+        } else if p < pattern.len() && pattern[p] == b'?' {
+            p += 1;
+            t += 1;
+        } else if p < pattern.len() && pattern[p] == b'\\' {
+            if p + 1 < pattern.len() && pattern[p + 1] == text[t] {
+                p += 2;
+                t += 1;
+            } else if let Some(sp) = star_p {
+                p = sp + 1;
+                star_t += 1;
+                t = star_t;
+            } else {
+                return false;
+            }
+        } else if p < pattern.len() && pattern[p] == b'[' {
+            if let Some((true, next_p)) = match_char_class(pattern, p, text[t]) {
+                p = next_p;
+                t += 1;
+            } else if let Some(sp) = star_p {
+                p = sp + 1;
+                star_t += 1;
+                t = star_t;
+            } else {
+                return false;
+            }
+        } else if p < pattern.len() && pattern[p] == text[t] {
+            p += 1;
+            t += 1;
         } else if let Some(sp) = star_p {
             p = sp + 1;
             star_t += 1;
@@ -4168,5 +4368,174 @@ mod tests {
         );
 
         std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+
+    #[test]
+    fn multi_queue_time_errors_abort_exec_with_execabort() {
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let mut conn = ConnState::new(true);
+
+        // 1. Unknown command at queue time marks transaction dirty -> EXECABORT.
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"a", b"1"]),
+            b"+QUEUED\r\n"
+        );
+        let unk = exec_cmd(&state, &mut conn, &[b"NO_SUCH_CMD", b"x"]);
+        assert!(unk.starts_with(b"-ERR unknown command"));
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"EXEC"]),
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+        );
+        assert_eq!(
+            state.engine.get(b"a").unwrap(),
+            None,
+            "EXECABORT must discard previously queued mutations"
+        );
+
+        // 2. Wrong-arity command at queue time marks transaction dirty -> EXECABORT.
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"b", b"2"]),
+            b"+QUEUED\r\n"
+        );
+        let arity = exec_cmd(&state, &mut conn, &[b"SET", b"only_key"]);
+        assert!(arity.starts_with(b"-ERR wrong number of arguments"));
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"EXEC"]),
+            b"-EXECABORT Transaction discarded because of previous errors.\r\n"
+        );
+        assert_eq!(state.engine.get(b"b").unwrap(), None);
+
+        // 3. Subsequent clean MULTI/EXEC succeeds after dirty state resets.
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"ok", b"yes"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"EXEC"]), b"*1\r\n+OK\r\n");
+        assert_eq!(state.engine.get(b"ok").unwrap(), Some(b"yes".to_vec()));
+    }
+
+    #[test]
+    fn glob_match_supports_character_classes_ranges_negation_and_escapes() {
+        // Character classes & ranges
+        assert!(glob_match(b"h[ae]llo", b"hallo"));
+        assert!(glob_match(b"h[ae]llo", b"hello"));
+        assert!(!glob_match(b"h[ae]llo", b"hillo"));
+        assert!(glob_match(b"key:[0-9][a-f]", b"key:7c"));
+        assert!(!glob_match(b"key:[0-9][a-f]", b"key:7g"));
+
+        // Negation
+        assert!(glob_match(b"h[^e]llo", b"hallo"));
+        assert!(!glob_match(b"h[^e]llo", b"hello"));
+
+        // Backslash escapes (including escaping metacharacters)
+        assert!(glob_match(b"a\\*b", b"a*b"));
+        assert!(!glob_match(b"a\\*b", b"axxxb"));
+        assert!(glob_match(b"a\\?b", b"a?b"));
+        assert!(!glob_match(b"a\\?b", b"axb"));
+        assert!(glob_match(b"a\\[0\\]", b"a[0]"));
+        assert!(glob_match(b"a\\\\b", b"a\\b"));
+
+        // Combined wildcard + class + unclosed bracket
+        assert!(glob_match(b"user:*:[0-9]", b"user:alice:3"));
+        assert!(!glob_match(b"user:*:[0-9]", b"user:alice:x"));
+        assert!(!glob_match(b"bad[abc", b"bada"));
+    }
+
+    #[test]
+    fn auth_constant_time_eq_handles_equal_prefix_and_length_mismatch() {
+        assert!(constant_time_eq(b"secret", b"secret"));
+        assert!(!constant_time_eq(b"secret", b"secreT"));
+        assert!(!constant_time_eq(b"secret", b"secret1"));
+        assert!(!constant_time_eq(b"secret1", b"secret"));
+        assert!(constant_time_eq(b"", b""));
+        assert!(!constant_time_eq(b"", b"x"));
+
+        let cfg = ServerConfig {
+            requirepass: Some("s3cr3t".to_string()),
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(false);
+        let bad = exec_cmd(&state, &mut conn, &[b"AUTH", b"s3cr3X"]);
+        assert!(bad.starts_with(b"-WRONGPASS"));
+        assert!(!conn.authenticated);
+        let ok = exec_cmd(&state, &mut conn, &[b"AUTH", b"s3cr3t"]);
+        assert_eq!(ok, b"+OK\r\n");
+        assert!(conn.authenticated);
+    }
+
+    #[test]
+    fn set_option_combinations_nx_xx_get_keepttl_and_mutually_exclusive_errors() {
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let mut conn = ConnState::new(true);
+
+        // Mutually exclusive NX + XX -> syntax error
+        let nx_xx = exec_cmd(&state, &mut conn, &[b"SET", b"k", b"v", b"NX", b"XX"]);
+        assert!(nx_xx.starts_with(b"-ERR syntax error"));
+
+        // Mutually exclusive TTL options -> syntax error
+        let ex_px = exec_cmd(
+            &state,
+            &mut conn,
+            &[b"SET", b"k", b"v", b"EX", b"10", b"PX", b"5000"],
+        );
+        assert!(ex_px.starts_with(b"-ERR syntax error"));
+        let ex_keep = exec_cmd(
+            &state,
+            &mut conn,
+            &[b"SET", b"k", b"v", b"EX", b"10", b"KEEPTTL"],
+        );
+        assert!(ex_keep.starts_with(b"-ERR syntax error"));
+
+        // Non-positive EXAT/PXAT -> invalid expire time
+        let bad_exat = exec_cmd(&state, &mut conn, &[b"SET", b"k", b"v", b"EXAT", b"0"]);
+        assert!(bad_exat.starts_with(b"-ERR invalid expire time"));
+        let bad_pxat = exec_cmd(&state, &mut conn, &[b"SET", b"k", b"v", b"PXAT", b"-5"]);
+        assert!(bad_pxat.starts_with(b"-ERR invalid expire time"));
+
+        // NX + GET on missing key sets value and returns nil
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"k", b"v1", b"NX", b"GET"]),
+            b"$-1\r\n"
+        );
+        // NX + GET on existing key does NOT overwrite and returns old value
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"k", b"v2", b"NX", b"GET"]),
+            b"$2\r\nv1\r\n"
+        );
+        assert_eq!(state.engine.get(b"k").unwrap(), Some(b"v1".to_vec()));
+
+        // XX + EX + GET overwrites existing key, sets TTL, and returns old value
+        assert_eq!(
+            exec_cmd(
+                &state,
+                &mut conn,
+                &[b"SET", b"k", b"v2", b"XX", b"EX", b"60", b"GET"]
+            ),
+            b"$2\r\nv1\r\n"
+        );
+        assert!(state.engine.pttl(b"k") > 0);
+
+        // XX + KEEPTTL + GET preserves TTL and returns old value
+        assert_eq!(
+            exec_cmd(
+                &state,
+                &mut conn,
+                &[b"SET", b"k", b"v3", b"XX", b"KEEPTTL", b"GET"]
+            ),
+            b"$2\r\nv2\r\n"
+        );
+        assert!(state.engine.pttl(b"k") > 0);
+        assert_eq!(state.engine.get(b"k").unwrap(), Some(b"v3".to_vec()));
+
+        // XX on missing key returns nil and does not create key
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"absent", b"v", b"XX"]),
+            b"$-1\r\n"
+        );
+        assert_eq!(state.engine.get(b"absent").unwrap(), None);
     }
 }
