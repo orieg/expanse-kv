@@ -310,6 +310,10 @@ where
 
     let mut commands_replayed: u64 = 0;
     let mut bytes_consumed: u64 = 0;
+    let mut committed_bytes: u64 = 0;
+    let mut in_tx = false;
+    let mut tx_start_offset: u64 = 0;
+    let mut tx_commands: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut eof = false;
 
     loop {
@@ -329,12 +333,45 @@ where
             while offset < buf.len() {
                 match parse_command_into(&buf[offset..], &mut args, limits) {
                     Ok(CommandStatus::Complete { consumed }) => {
-                        if !args.is_empty() {
-                            on_command(&args).map_err(AofError::Apply)?;
-                            commands_replayed += 1;
-                        }
+                        let cmd_offset = bytes_consumed;
                         offset += consumed;
                         bytes_consumed += consumed as u64;
+                        if args.is_empty() {
+                            continue;
+                        }
+                        if args.len() == 1 && args[0].eq_ignore_ascii_case(b"MULTI") {
+                            if in_tx {
+                                return Err(AofError::Apply(format!(
+                                    "nested MULTI in AOF at byte offset {cmd_offset}"
+                                )));
+                            }
+                            in_tx = true;
+                            tx_start_offset = cmd_offset;
+                            tx_commands.clear();
+                        } else if args.len() == 1 && args[0].eq_ignore_ascii_case(b"EXEC") {
+                            if !in_tx {
+                                return Err(AofError::Apply(format!(
+                                    "stray EXEC without MULTI in AOF at byte offset {cmd_offset}"
+                                )));
+                            }
+                            for qcmd in tx_commands.drain(..) {
+                                let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
+                                on_command(&refs).map_err(AofError::Apply)?;
+                                commands_replayed += 1;
+                            }
+                            in_tx = false;
+                            committed_bytes = bytes_consumed;
+                        } else if args.len() == 1 && args[0].eq_ignore_ascii_case(b"DISCARD") {
+                            return Err(AofError::Apply(format!(
+                                "unexpected DISCARD in AOF at byte offset {cmd_offset}"
+                            )));
+                        } else if in_tx {
+                            tx_commands.push(args.iter().map(|a| a.to_vec()).collect());
+                        } else {
+                            on_command(&args).map_err(AofError::Apply)?;
+                            commands_replayed += 1;
+                            committed_bytes = bytes_consumed;
+                        }
                     }
                     Ok(CommandStatus::Incomplete) => {
                         need_more = true;
@@ -369,24 +406,39 @@ where
         }
     }
 
-    let truncated_tail_bytes = buf.len() as u64;
+    let trailing_partial_bytes = buf.len() as u64;
+    let truncated_tail_bytes = if in_tx {
+        (bytes_consumed - tx_start_offset) + trailing_partial_bytes
+    } else {
+        trailing_partial_bytes
+    };
     drop(reader);
 
     if truncated_tail_bytes > 0 {
-        if !truncate_incomplete_tail || tail_contains_subsequent_frame(&buf) {
+        if trailing_partial_bytes > 0 && tail_contains_subsequent_frame(&buf) {
             return Err(AofError::Protocol {
                 offset: bytes_consumed,
                 error: RespError::InvalidLength,
             });
         }
+        if !truncate_incomplete_tail {
+            return Err(AofError::Protocol {
+                offset: if in_tx {
+                    tx_start_offset
+                } else {
+                    bytes_consumed
+                },
+                error: RespError::InvalidLength,
+            });
+        }
         let f = OpenOptions::new().write(true).open(path_ref)?;
-        f.set_len(bytes_consumed)?;
+        f.set_len(committed_bytes)?;
         f.sync_all()?;
     }
 
     Ok(AofReplayStats {
         commands_replayed,
-        bytes_consumed,
+        bytes_consumed: committed_bytes,
         truncated_tail_bytes,
     })
 }
@@ -740,5 +792,103 @@ mod tests {
             leftover_tmps.is_empty(),
             "rewrite_aof_atomic leaked temp file(s) on rename error: {leftover_tmps:?}"
         );
+    }
+
+    #[test]
+    fn replay_multi_exec_atomic_truncation_and_malformed_rejection() {
+        // 1. Build a valid AOF with a plain command (backwards-compat) followed
+        // by a MULTI ... EXEC transaction.
+        let path = unique_temp_path("multi-exec");
+        let pre_len: u64;
+        {
+            let mut w = AofWriter::open(&path, FsyncPolicy::Always).unwrap();
+            w.append(&[b"SET", b"pre", b"0"]).unwrap();
+            pre_len = std::fs::metadata(&path).unwrap().len();
+            w.append(&[b"MULTI"]).unwrap();
+            w.append(&[b"SET", b"tx1", b"a"]).unwrap();
+            w.append(&[b"SET", b"tx2", b"b"]).unwrap();
+            w.append(&[b"EXEC"]).unwrap();
+            w.flush_and_sync().unwrap();
+        }
+        let full_bytes = std::fs::read(&path).unwrap();
+
+        // Full replay applies pre + both tx commands atomically.
+        let mut seen = Vec::new();
+        let stats = replay_aof(&path, false, |args| {
+            seen.push((args[1].to_vec(), args[2].to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stats.commands_replayed, 3);
+        assert_eq!(stats.truncated_tail_bytes, 0);
+        assert_eq!(
+            seen,
+            vec![
+                (b"pre".to_vec(), b"0".to_vec()),
+                (b"tx1".to_vec(), b"a".to_vec()),
+                (b"tx2".to_vec(), b"b".to_vec()),
+            ]
+        );
+
+        // 2. Truncate at every byte inside the MULTI ... EXEC block (after
+        // `pre_len` and before `full_bytes.len()`): replay must discard the
+        // entire incomplete transaction and truncate back to `pre_len`.
+        let cut_path = unique_temp_path("multi-exec-cut");
+        for cut in (pre_len as usize + 1)..full_bytes.len() {
+            std::fs::write(&cut_path, &full_bytes[..cut]).unwrap();
+            let mut cut_seen = Vec::new();
+            let cut_stats = replay_aof(&cut_path, true, |args| {
+                cut_seen.push(args[1].to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                cut_seen,
+                vec![b"pre".to_vec()],
+                "cut at byte {cut}: incomplete MULTI block must not partially apply"
+            );
+            assert_eq!(cut_stats.bytes_consumed, pre_len);
+            assert_eq!(std::fs::metadata(&cut_path).unwrap().len(), pre_len);
+        }
+
+        // Unterminated trailing MULTI with truncate_incomplete_tail=false errors.
+        let mid_tx_cut = (pre_len as usize) + (full_bytes.len() - pre_len as usize) / 2;
+        std::fs::write(&cut_path, &full_bytes[..mid_tx_cut]).unwrap();
+        let err_unterm = replay_aof(&cut_path, false, |_| Ok(()));
+        assert!(matches!(err_unterm, Err(AofError::Protocol { .. })));
+
+        // 3. Reject nested MULTI, stray EXEC, and unexpected DISCARD.
+        let bad_cases: &[(&str, &[&[&[u8]]])] = &[
+            (
+                "nested_multi",
+                &[
+                    &[b"MULTI"],
+                    &[b"SET", b"a", b"1"],
+                    &[b"MULTI"],
+                    &[b"SET", b"b", b"2"],
+                    &[b"EXEC"],
+                ],
+            ),
+            ("stray_exec", &[&[b"SET", b"a", b"1"], &[b"EXEC"]]),
+            (
+                "unexpected_discard",
+                &[&[b"MULTI"], &[b"SET", b"a", b"1"], &[b"DISCARD"]],
+            ),
+        ];
+        for (name, cmds) in bad_cases {
+            let mut raw = Vec::new();
+            for cmd in *cmds {
+                encode_aof_command(cmd, &mut raw);
+            }
+            std::fs::write(&cut_path, &raw).unwrap();
+            let res = replay_aof(&cut_path, true, |_| Ok(()));
+            assert!(
+                matches!(res, Err(AofError::Apply(_))),
+                "malformed case `{name}` must be rejected, got {res:?}"
+            );
+        }
+
+        std::fs::remove_file(&path).unwrap();
+        std::fs::remove_file(&cut_path).unwrap();
     }
 }
