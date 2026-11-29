@@ -185,6 +185,7 @@ impl RunningServer {
             let handle = std::thread::spawn(move || {
                 let rt = match tokio::runtime::Builder::new_current_thread()
                     .enable_io()
+                    .enable_time()
                     .build()
                 {
                     Ok(rt) => rt,
@@ -288,6 +289,9 @@ const MAX_PRE_AUTH_QUERY_BYTES: usize = 64 * 1024;
 const MAX_AUTH_QUERY_BYTES: usize = 16 * 1024 * 1024;
 /// Flush reply buffer whenever it reaches 1 MiB to keep memory bounded.
 const REPLY_FLUSH_THRESHOLD_BYTES: usize = 1024 * 1024;
+/// Upper bound on TLS `flush` + `close_notify` shutdown so a stalled or dead
+/// peer cannot pin a worker task on close.
+const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Quick O(1) lower-bound check on the byte length of the leading RESP frame
 /// so large incomplete bulk strings arriving in small TCP chunks avoid
@@ -618,6 +622,7 @@ async fn handle_resp_conn<S>(
     let mut local_read_bytes = 0u64;
     let mut local_write_bytes = 0u64;
 
+    let mut conn_io_error = false;
     loop {
         let max_query = if conn.authenticated {
             MAX_AUTH_QUERY_BYTES
@@ -626,24 +631,36 @@ async fn handle_resp_conn<S>(
         };
         if accum.len() > max_query {
             state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-            let _write_res = stream
+            if stream
                 .write_all(b"-ERR max query buffer exceeded\r\n")
-                .await;
+                .await
+                .is_ok()
+            {
+                let _flush_res = stream.flush().await;
+            }
             break;
         }
         if accum.capacity() - accum.len() < 4096 {
             accum.reserve(64 * 1024);
         }
         let n = match stream.read_buf(&mut accum).await {
-            Ok(0) | Err(_) => break,
+            Ok(0) => break,
+            Err(_) => {
+                conn_io_error = true;
+                break;
+            }
             Ok(n) => n,
         };
         local_read_bytes += n as u64;
         if accum.len() > max_query {
             state.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-            let _write_res = stream
+            if stream
                 .write_all(b"-ERR max query buffer exceeded\r\n")
-                .await;
+                .await
+                .is_ok()
+            {
+                let _flush_res = stream.flush().await;
+            }
             break;
         }
 
@@ -662,7 +679,7 @@ async fn handle_resp_conn<S>(
             );
 
             if !write_buf.is_empty() {
-                if stream.write_all(&write_buf).await.is_err() {
+                if stream.write_all(&write_buf).await.is_err() || stream.flush().await.is_err() {
                     io_error = true;
                     break;
                 }
@@ -674,6 +691,7 @@ async fn handle_resp_conn<S>(
             }
         }
         if io_error {
+            conn_io_error = true;
             break;
         }
 
@@ -698,6 +716,14 @@ async fn handle_resp_conn<S>(
         if protocol_error || conn.should_close {
             break;
         }
+    }
+
+    if !conn_io_error {
+        let _shutdown_res = tokio::time::timeout(TLS_SHUTDOWN_TIMEOUT, async {
+            stream.flush().await?;
+            stream.shutdown().await
+        })
+        .await;
     }
 
     if local_cmds > 0 {
