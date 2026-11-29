@@ -196,15 +196,18 @@ impl AofWriter {
 
     /// Applies the configured [`FsyncPolicy`] to buffered writes.
     ///
-    /// Under [`FsyncPolicy::Always`], flushes the buffer and calls
-    /// [`File::sync_data`] before returning.
+    /// Flushes buffered frames to the OS page cache (`write(2)`) under all
+    /// policies before returning so acknowledged writes survive process
+    /// `SIGKILL`. Under [`FsyncPolicy::Always`], also calls [`File::sync_data`]
+    /// on every call; under [`FsyncPolicy::EverySec`], calls
+    /// [`File::sync_data`] at most once per second.
     ///
     /// # Errors
     /// Returns [`AofError::Io`] on flush or fsync failure.
     pub fn apply_fsync_policy(&mut self) -> Result<(), AofError> {
+        self.writer.flush()?;
         match self.policy {
             FsyncPolicy::Always => {
-                self.writer.flush()?;
                 self.writer.get_ref().sync_data()?;
                 self.last_sync = Instant::now();
                 self.dirty = false;
@@ -213,13 +216,14 @@ impl AofWriter {
                 if (self.commands_appended & 4095) == 0
                     && self.last_sync.elapsed() >= Duration::from_secs(1)
                 {
-                    self.writer.flush()?;
                     self.writer.get_ref().sync_data()?;
                     self.last_sync = Instant::now();
                     self.dirty = false;
                 }
             }
-            FsyncPolicy::No => {}
+            FsyncPolicy::No => {
+                self.dirty = false;
+            }
         }
         Ok(())
     }
@@ -253,22 +257,23 @@ impl AofWriter {
             self.bytes_appended += self.scratch.len() as u64;
             self.dirty = true;
         }
+        self.writer.flush()?;
         match self.policy {
             FsyncPolicy::Always => {
-                self.writer.flush()?;
                 self.writer.get_ref().sync_data()?;
                 self.last_sync = Instant::now();
                 self.dirty = false;
             }
             FsyncPolicy::EverySec => {
                 if self.last_sync.elapsed() >= Duration::from_secs(1) {
-                    self.writer.flush()?;
                     self.writer.get_ref().sync_data()?;
                     self.last_sync = Instant::now();
                     self.dirty = false;
                 }
             }
-            FsyncPolicy::No => {}
+            FsyncPolicy::No => {
+                self.dirty = false;
+            }
         }
         Ok(())
     }

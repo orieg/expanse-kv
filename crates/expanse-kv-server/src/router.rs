@@ -1592,9 +1592,10 @@ impl ServerState {
                 self.aof_faulted.store(true, Ordering::Release);
             }
             res
-        } else if wrote_any && self.aof_fsync == FsyncPolicy::Always && needs_sync {
-            // A later entry in this coalesced batch faulted before `Always`
-            // fsync ran; do not acknowledge un-fsynced earlier entries.
+        } else if wrote_any && (self.aof_fsync != FsyncPolicy::Always || needs_sync) {
+            // A later entry in this coalesced batch faulted before the batch
+            // was flushed to the OS page cache (and fsynced under `Always`);
+            // do not acknowledge any un-flushed earlier entries in this batch.
             Err(st
                 .faulted
                 .clone()
