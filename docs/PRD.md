@@ -106,6 +106,11 @@ flowchart LR
 - **Bitmaps:** `SETBIT`, `GETBIT`, `BITCOUNT` (backed by `SyncExpanseSet` for sparse offsets).
 - **Transactions (Single-Node):** `MULTI` / `EXEC` / `DISCARD` (atomic batch execution within single shard or coordinated across shards).
 
+#### Command Validation & Glob Edge-Case Notes (`AGENTS.md` §3.4)
+- **`SET` option validation:** Live client `SET` commands reject `NX`+`XX`, duplicate TTL flags (`EX`/`PX`/`EXAT`/`PXAT`), `KEEPTTL` combined with any TTL flag, and non-positive `EXAT`/`PXAT <= 0`. AOF replay preserves legacy permissive parsing so older logs continue to load cleanly.
+- **`MULTI` queue-time errors:** Unknown commands or wrong-arity commands queued inside `MULTI` mark the transaction aborted so `EXEC` returns `-EXECABORT Transaction discarded because of previous errors.`
+- **Glob `[...]` edge cases (unverified against Valkey):** In `SCAN MATCH` / `KEYS` pattern matching, an immediate `]` after `[` or `[^` is treated as a literal `]` member, reversed ranges (`[z-a]`) swap endpoints, and an unclosed `[` does not match. These three edge cases have not yet been differentially verified against a running Valkey server.
+
 ### 4.3 Durability (Phase 4)
 - **AOF (Append-Only File):** RESP-framed log with configurable `fsync` policy (`always`, `everysec`, `no`) and background AOF rewrite using consistent key-bookmark scans.
 - **Snapshot:** Compact binary snapshot format with CRC64 checksum verification on load.
