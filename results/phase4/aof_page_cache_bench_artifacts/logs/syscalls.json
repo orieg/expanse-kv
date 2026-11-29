@@ -1,0 +1,42 @@
+{
+  "before": {
+    "p16": {
+      "total_ops_per_phase": 100000,
+      "populate_sets": 1000,
+      "aof_bytes": 19321856,
+      "actual_aof_sets": 150952,
+      "populate_share": 0.00662,
+      "aof_fd_write_calls": 75,
+      "write_calls_per_set": 0.0005
+    },
+    "p1": {
+      "total_ops_per_phase": 50000,
+      "populate_sets": 1000,
+      "aof_bytes": 9756416,
+      "actual_aof_sets": 76222,
+      "populate_share": 0.01312,
+      "aof_fd_write_calls": 39,
+      "write_calls_per_set": 0.00051
+    }
+  },
+  "after": {
+    "p16": {
+      "total_ops_per_phase": 100000,
+      "populate_sets": 1000,
+      "aof_bytes": 19321856,
+      "actual_aof_sets": 150952,
+      "populate_share": 0.00662,
+      "aof_fd_write_calls": 57054,
+      "write_calls_per_set": 0.37796
+    },
+    "p1": {
+      "total_ops_per_phase": 50000,
+      "populate_sets": 1000,
+      "aof_bytes": 9756416,
+      "actual_aof_sets": 76222,
+      "populate_share": 0.01312,
+      "aof_fd_write_calls": 39572,
+      "write_calls_per_set": 0.51917
+    }
+  }
+}
