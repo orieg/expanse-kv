@@ -6569,4 +6569,369 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn aof_eviction_slow_path_drain_prevents_bgrewriteaof_duplication() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-m2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m2.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 20 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state_raw = ServerState::from_config(&cfg).unwrap();
+
+        // Synchronise hook entry and release via Condvar (no hard-coded sleeps).
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        state_raw.aof_pre_append_hook = Some(Arc::new(move |args: &[&[u8]]| {
+            if args.len() == 2 && args[0] == b"INCR" && args[1] == b"m2:ctr" {
+                let (lock, cvar) = &*gate_hook;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cvar.notify_all();
+                while !g.1 {
+                    g = cvar.wait(g).unwrap();
+                }
+            }
+        }));
+        let state = Arc::new(state_raw);
+
+        // Fill cache past max_memory so the next INCR hits the eviction slow path.
+        {
+            let mut conn = ConnState::new(true);
+            let val = vec![b'x'; 1024];
+            for i in 0..24u32 {
+                let k = format!("pad:{i:02}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            }
+            let mut idx = 24u32;
+            while state.engine.mem_used() <= state.engine.max_memory() {
+                let k = format!("pad:{idx:02}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+                idx += 1;
+            }
+        }
+
+        // Thread 1: run `INCR m2:ctr` which enters `dispatch_with_eviction_slow_path`,
+        // applies INCR -> 1 in memory, drops `tx_gate.write()`, and pauses in
+        // `aof_pre_append_hook` BEFORE `commit_raw`.
+        let st1 = Arc::clone(&state);
+        let slow_before = state.aof_eviction_slow_path_total.load(Ordering::Relaxed);
+        let t_incr = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            let r = exec_cmd(&st1, &mut conn, &[b"INCR", b"m2:ctr"]);
+            assert_eq!(r, b":1\r\n");
+        });
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut g = lock.lock().unwrap();
+            while !g.0 {
+                g = cvar.wait(g).unwrap();
+            }
+        }
+        assert!(
+            state.aof_eviction_slow_path_total.load(Ordering::Relaxed) > slow_before,
+            "INCR must have entered the eviction slow path"
+        );
+
+        // Thread 2: run `BGREWRITEAOF` while Thread 1 is paused between
+        // `drop(tx_write)` and `commit_raw`. With the `next_emit_seq` drain,
+        // `BGREWRITEAOF` MUST block until Thread 1 commits; without the drain
+        // (mutant M2), `BGREWRITEAOF` swaps the AOF writer while paused and
+        // Thread 1's resumed `commit_raw` duplicates `INCR m2:ctr` onto the new AOF.
+        let st2 = Arc::clone(&state);
+        let rw_done = Arc::new(AtomicBool::new(false));
+        let rw_done_clone = Arc::clone(&rw_done);
+        let t_rw = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            let r = exec_cmd(&st2, &mut conn, &[b"BGREWRITEAOF"]);
+            assert!(r.starts_with(b"+Background"), "BGREWRITEAOF failed: {r:?}");
+            rw_done_clone.store(true, Ordering::Release);
+        });
+
+        for _ in 0..100_000 {
+            if rw_done.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            !rw_done.load(Ordering::Acquire),
+            "BGREWRITEAOF completed before in-flight slow-path commit drained"
+        );
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut g = lock.lock().unwrap();
+            g.1 = true;
+            cvar.notify_all();
+        }
+        t_incr.join().unwrap();
+        t_rw.join().unwrap();
+
+        state.flush_aof().unwrap();
+        let live_ctr = state.engine.get(b"m2:ctr").unwrap().unwrap();
+        assert_eq!(live_ctr, b"1");
+        drop(state);
+
+        // Restart at unlimited memory: `m2:ctr` MUST be 1 (neither lost nor duplicated to 2).
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(
+            replayed.engine.get(b"m2:ctr").unwrap().as_deref(),
+            Some(b"1".as_slice()),
+            "AOF replay lost or duplicated m2:ctr across BGREWRITEAOF"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_replay_reconciles_evicted_then_partially_rebuilt_hash() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-m3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m3.aof");
+
+        // 1. Build an AOF at unlimited memory:
+        //    - HSET h:target old_f old_v
+        //    - Pad with 60 x 1 KiB strings (enough to evict h:target under a 16 KiB limit)
+        //    - HSET h:target new_f new_v (NO DEL in between)
+        {
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+            assert_eq!(
+                exec_cmd(
+                    &state,
+                    &mut conn,
+                    &[b"HSET", b"h:target", b"old_f", b"old_v"]
+                ),
+                b":1\r\n"
+            );
+            let pad = vec![b'p'; 1024];
+            for i in 0..60u32 {
+                let k = format!("pad:{i:02}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &pad]), b"+OK\r\n");
+            }
+            assert_eq!(
+                exec_cmd(
+                    &state,
+                    &mut conn,
+                    &[b"HSET", b"h:target", b"new_f", b"new_v"]
+                ),
+                b":1\r\n"
+            );
+        }
+
+        // 2. First restart under tight 16 KiB maxmemory: `h:target` is evicted
+        //    mid-replay by the 60 KiB of padding, then rebuilt with ONLY `new_f`.
+        let tight_cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 16 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let tight_state = ServerState::from_config(&tight_cfg).unwrap();
+        assert_eq!(
+            tight_state.engine.hget(b"h:target", b"old_f").unwrap(),
+            None,
+            "h:target old_f must have been evicted mid-replay"
+        );
+        assert_eq!(
+            tight_state
+                .engine
+                .hget(b"h:target", b"new_f")
+                .unwrap()
+                .as_deref(),
+            Some(b"new_v".as_slice()),
+            "h:target new_f must be present after mid-replay rebuild"
+        );
+        let tight_snap = snapshot_full_keyspace(&tight_state.engine);
+        drop(tight_state);
+
+        // 3. Second restart at unlimited memory: `old_f` MUST NOT return!
+        let unlimited_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&unlimited_cfg).unwrap();
+        assert_eq!(
+            replayed.engine.hget(b"h:target", b"old_f").unwrap(),
+            None,
+            "pre-eviction field old_f returned after second restart (rebuilt-key reconciliation missing)"
+        );
+        assert_eq!(
+            replayed
+                .engine
+                .hget(b"h:target", b"new_f")
+                .unwrap()
+                .as_deref(),
+            Some(b"new_v".as_slice())
+        );
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), tight_snap);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_evicting_plain_mset_truncation_is_all_or_nothing() {
+        use expanse_kv_core::resp::{ParseStatus, parse_frame};
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-m8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m8.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 24 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+
+        // Fill cache so the upcoming plain MSET triggers evictions.
+        let val = vec![b'f'; 1500];
+        for i in 0..20u32 {
+            let k = format!("pre:{i:02}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+        }
+        let before_snap = snapshot_full_keyspace(&state.engine);
+        let before_len = std::fs::metadata(&aof_path).unwrap().len() as usize;
+
+        // Run a plain 10-pair evicting MSET.
+        let mut owned_args: Vec<Vec<u8>> = vec![b"MSET".to_vec()];
+        let mval = vec![b'm'; 1500];
+        for i in 0..10u32 {
+            owned_args.push(format!("mk:{i:02}").into_bytes());
+            owned_args.push(mval.clone());
+        }
+        let arg_refs: Vec<&[u8]> = owned_args.iter().map(Vec::as_slice).collect();
+        assert_eq!(exec_cmd(&state, &mut conn, &arg_refs), b"+OK\r\n");
+        let after_snap = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let full_aof = std::fs::read(&aof_path).unwrap();
+        assert!(full_aof.len() > before_len);
+
+        // Collect every complete RESP frame boundary strictly inside the MSET tail.
+        let mut boundaries = Vec::new();
+        let mut pos = before_len;
+        while pos < full_aof.len() {
+            let ParseStatus::Complete { consumed, .. } = parse_frame(&full_aof[pos..]).unwrap()
+            else {
+                panic!("incomplete RESP frame at offset {pos}");
+            };
+            pos += consumed;
+            if pos < full_aof.len() {
+                boundaries.push(pos);
+            }
+        }
+        assert!(
+            boundaries.len() >= 3,
+            "expected multi-frame evicting MSET sequence, got {} boundaries",
+            boundaries.len()
+        );
+
+        // Truncating at ANY intermediate frame boundary MUST replay as exact
+        // `before_snap` (or `after_snap`), never a half-applied MSET.
+        for (idx, &cut) in boundaries.iter().enumerate() {
+            let trunc_path = dir.join(format!("m8-trunc-{idx}.aof"));
+            std::fs::write(&trunc_path, &full_aof[..cut]).unwrap();
+            let replay_cfg = ServerConfig {
+                aof_path: Some(trunc_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            let snap = snapshot_full_keyspace(&replayed.engine);
+            assert!(
+                snap == before_snap || snap == after_snap,
+                "truncation at frame boundary {idx} (offset {cut}/{}) produced half-applied MSET ({} keys vs before={} after={})",
+                full_aof.len(),
+                snap.len(),
+                before_snap.len(),
+                after_snap.len(),
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
