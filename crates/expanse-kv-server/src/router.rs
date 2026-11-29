@@ -460,7 +460,11 @@ impl ServerState {
                     let mut replay_state = ConnState::new(true);
                     let mut sink = Vec::new();
                     let mut reader = temp.engine.reader();
+                    let mut cmd_index = 0u64;
+                    let mut state_errors = 0u64;
+                    let mut first_state_err: Option<(u64, String)> = None;
                     let _stats = replay_aof(path, true, |cmd| {
+                        cmd_index += 1;
                         sink.clear();
                         temp.dispatch_direct(cmd, &mut replay_state, &mut reader, &mut sink, false);
                         if sink.starts_with(b"-") {
@@ -468,14 +472,38 @@ impl ServerState {
                                 .split(|&b| b == b'\r' || b == b'\n')
                                 .next()
                                 .unwrap_or(&sink);
+                            if err_line.starts_with(b"-OOM") {
+                                return Err(format!(
+                                    "replayed AOF command #{cmd_index} exceeded maxmemory (raise --maxmemory to load this AOF): {}",
+                                    String::from_utf8_lossy(err_line)
+                                ));
+                            }
+                            if is_state_dependent_replay_error(err_line) {
+                                state_errors += 1;
+                                if first_state_err.is_none() {
+                                    first_state_err = Some((
+                                        cmd_index,
+                                        String::from_utf8_lossy(err_line).into_owned(),
+                                    ));
+                                }
+                                return Ok(());
+                            }
                             return Err(format!(
-                                "replayed AOF command returned error: {}",
+                                "replayed AOF command #{cmd_index} returned error: {}",
                                 String::from_utf8_lossy(err_line)
                             ));
                         }
                         Ok(())
                     })
                     .map_err(|e| format!("failed to replay AOF `{}`: {e}", path.display()))?;
+                    if state_errors > 0
+                        && let Some((first_idx, first_msg)) = first_state_err
+                    {
+                        eprintln!(
+                            "WARNING: AOF replay of `{}` skipped {state_errors} state-dependent command error(s) (e.g. after unlogged maxmemory eviction); first at command #{first_idx}: {first_msg}",
+                            path.display()
+                        );
+                    }
                 }
                 let writer = AofWriter::open(path, config.fsync_policy)
                     .map_err(|e| format!("failed to open AOF `{}`: {e}", path.display()))?;
@@ -2701,6 +2729,17 @@ fn is_mutating_command(cmd: &[u8]) -> bool {
     is_aof_mutating_command(cmd)
 }
 
+/// Returns `true` for RESP error replies that can legitimately occur during AOF
+/// replay due to unlogged `maxmemory` evictions (e.g. a string key evicted and
+/// later overwritten by `HSET` or `INCR`), rather than a corrupted/invalid log.
+fn is_state_dependent_replay_error(err_line: &[u8]) -> bool {
+    err_line.starts_with(b"-WRONGTYPE")
+        || err_line.starts_with(b"-ERR value is not an integer")
+        || err_line.starts_with(b"-ERR value is not a valid float")
+        || err_line.starts_with(b"-ERR bit offset is not an integer")
+        || err_line.starts_with(b"-ERR bit is not an integer")
+}
+
 #[inline]
 fn uppercase_stack<'a>(bytes: &[u8], buf: &'a mut [u8; 24]) -> &'a [u8] {
     if bytes.len() > buf.len() {
@@ -4023,7 +4062,7 @@ mod tests {
     }
 
     #[test]
-    fn aof_replay_fails_startup_on_command_error() {
+    fn aof_replay_classifies_structural_oom_and_eviction_state_errors() {
         let tmp_dir =
             std::env::temp_dir().join(format!("expanse-kv-aof-replay-err-{}", std::process::id()));
         if tmp_dir.exists() {
@@ -4031,26 +4070,28 @@ mod tests {
         }
         std::fs::create_dir_all(&tmp_dir).unwrap();
 
-        // 1. WRONGTYPE error during replay must fail startup loudly.
-        let wt_aof = tmp_dir.join("wrongtype.aof");
+        // 1. State-dependent errors (WRONGTYPE / non-integer INCR) can occur
+        // legitimately after an unlogged maxmemory eviction: replay must
+        // continue and preserve subsequent commands rather than refusing boot.
+        let evict_aof = tmp_dir.join("post-eviction-state-err.aof");
         let mut raw = Vec::new();
-        encode_aof_command(&[b"SET", b"k1", b"v1"], &mut raw);
+        encode_aof_command(&[b"SET", b"k1", b"notanint"], &mut raw);
         encode_aof_command(&[b"HSET", b"k1", b"f", b"v"], &mut raw);
-        std::fs::write(&wt_aof, &raw).unwrap();
-        let wt_cfg = ServerConfig {
-            aof_path: Some(wt_aof),
+        encode_aof_command(&[b"INCR", b"k1"], &mut raw);
+        encode_aof_command(&[b"SET", b"k2", b"ok"], &mut raw);
+        std::fs::write(&evict_aof, &raw).unwrap();
+        let evict_cfg = ServerConfig {
+            aof_path: Some(evict_aof),
             fsync_policy: FsyncPolicy::Always,
             ..ServerConfig::default()
         };
-        let wt_err = ServerState::from_config(&wt_cfg)
-            .err()
-            .expect("AOF replay must fail when a command returns WRONGTYPE");
-        assert!(
-            wt_err.contains("WRONGTYPE"),
-            "expected WRONGTYPE in replay error, got: {wt_err}"
+        let replayed = ServerState::from_config(&evict_cfg).expect(
+            "AOF replay must continue past state-dependent WRONGTYPE/non-integer errors after unlogged eviction",
         );
+        assert_eq!(replayed.engine.get(b"k2").unwrap(), Some(b"ok".to_vec()));
+        drop(replayed);
 
-        // 2. Unknown command during replay must fail startup loudly.
+        // 2. Structural errors (unknown command, wrong arity) must refuse startup.
         let unk_aof = tmp_dir.join("unknown.aof");
         let mut raw2 = Vec::new();
         encode_aof_command(&[b"NO_SUCH_CMD", b"a", b"b"], &mut raw2);
@@ -4066,6 +4107,44 @@ mod tests {
         assert!(
             unk_err.contains("unknown command"),
             "expected unknown command in replay error, got: {unk_err}"
+        );
+
+        let arity_aof = tmp_dir.join("arity.aof");
+        let mut raw3 = Vec::new();
+        encode_aof_command(&[b"SET", b"only_one_arg"], &mut raw3);
+        std::fs::write(&arity_aof, &raw3).unwrap();
+        let arity_cfg = ServerConfig {
+            aof_path: Some(arity_aof),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let arity_err = ServerState::from_config(&arity_cfg)
+            .err()
+            .expect("AOF replay must fail on wrong-arity command");
+        assert!(
+            arity_err.contains("wrong number of arguments"),
+            "expected arity error, got: {arity_err}"
+        );
+
+        // 3. OOM during replay must refuse startup with guidance to raise --maxmemory.
+        let oom_aof = tmp_dir.join("oom.aof");
+        let mut raw4 = Vec::new();
+        let big_val = vec![b'x'; 2048];
+        encode_aof_command(&[b"SET", b"big1", &big_val], &mut raw4);
+        encode_aof_command(&[b"SET", b"big2", &big_val], &mut raw4);
+        std::fs::write(&oom_aof, &raw4).unwrap();
+        let mut oom_cfg = ServerConfig {
+            aof_path: Some(oom_aof),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        oom_cfg.engine.max_memory = 64;
+        let oom_err = ServerState::from_config(&oom_cfg)
+            .err()
+            .expect("AOF replay must fail loudly on OOM");
+        assert!(
+            oom_err.contains("--maxmemory"),
+            "expected --maxmemory guidance in OOM replay error, got: {oom_err}"
         );
 
         std::fs::remove_dir_all(&tmp_dir).unwrap();

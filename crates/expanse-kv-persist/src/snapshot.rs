@@ -301,7 +301,10 @@ impl<W: Write> SnapshotWriter<W> {
 /// file, `sync_all()`, `rename()`, and parent-directory `sync_all()`.
 ///
 /// Removes the temporary file on every error path (header write, record write,
-/// flush, sync, or rename) and returns the original error.
+/// flush, sync, or rename) and returns the original error. If the trailing
+/// parent-directory `sync_all()` fails after `rename()`, an [`SnapshotError::Io`]
+/// is returned even though the new snapshot file is already in place at
+/// `target_path`.
 ///
 /// # Errors
 /// Returns [`SnapshotError`] if writing, syncing, or renaming fails.
