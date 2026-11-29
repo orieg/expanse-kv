@@ -14,7 +14,7 @@ use expanse_kv_engine::{
     Engine, EngineError, EngineReader, KeyType, LexBound, ScoreBound, SetOptions,
 };
 use expanse_kv_persist::aof::{
-    AofWriter, FsyncPolicy, encode_aof_command, replay_aof, rewrite_aof_atomic,
+    AofWriter, FsyncPolicy, encode_aof_command, replay_aof, rewrite_aof_atomic_and_open,
 };
 use expanse_kv_persist::snapshot::{SnapshotRecord, load_snapshot, save_snapshot_atomic};
 
@@ -215,6 +215,7 @@ type AofPreAppendHook = std::sync::Arc<dyn Fn(&[&[u8]]) + Send + Sync>;
 enum AofIoOp {
     Append,
     Sync,
+    PostRename,
 }
 
 #[cfg(test)]
@@ -617,66 +618,86 @@ impl ServerState {
             .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
         let target_path = guard.writer.path().to_path_buf();
         let now_ms = self.engine.now_ms();
-        let _written = rewrite_aof_atomic(&target_path, |sink| {
-            let mut cursor: Option<Vec<u8>> = None;
-            loop {
-                let page = self.engine.scan(cursor.as_deref(), b"", 256);
-                for key in page.items {
-                    let Some(ktype) = self.engine.key_type(&key) else {
-                        continue;
-                    };
-                    let pttl = self.engine.pttl(&key);
-                    match ktype {
-                        KeyType::String => {
-                            if let Ok(Some(val)) = self.engine.get(&key) {
-                                sink.write_command(&[b"SET", &key, &val])?;
+        let (_written, new_writer) =
+            rewrite_aof_atomic_and_open(&target_path, self.aof_fsync, |sink| {
+                let mut cursor: Option<Vec<u8>> = None;
+                loop {
+                    let page = self.engine.scan(cursor.as_deref(), b"", 256);
+                    for key in page.items {
+                        let Some(ktype) = self.engine.key_type(&key) else {
+                            continue;
+                        };
+                        let pttl = self.engine.pttl(&key);
+                        match ktype {
+                            KeyType::String => {
+                                if let Ok(Some(val)) = self.engine.get(&key) {
+                                    sink.write_command(&[b"SET", &key, &val])?;
+                                }
+                            }
+                            KeyType::Hash => {
+                                let mut hcur: Option<Vec<u8>> = None;
+                                while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
+                                    for (f, v) in hp.items {
+                                        sink.write_command(&[b"HSET", &key, &f, &v])?;
+                                    }
+                                    hcur = hp.next_cursor;
+                                    if hcur.is_none() {
+                                        break;
+                                    }
+                                }
+                            }
+                            KeyType::ZSet => {
+                                if let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) {
+                                    for (m, s) in items {
+                                        let s_str = format_score(s);
+                                        sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
+                                    }
+                                }
+                            }
+                            KeyType::Bitmap => {
+                                if let Ok(bits) = self.engine.bitmap_set_offsets(&key) {
+                                    for off in bits {
+                                        let off_s = off.to_string();
+                                        sink.write_command(&[
+                                            b"SETBIT",
+                                            &key,
+                                            off_s.as_bytes(),
+                                            b"1",
+                                        ])?;
+                                    }
+                                }
                             }
                         }
-                        KeyType::Hash => {
-                            let mut hcur: Option<Vec<u8>> = None;
-                            while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
-                                for (f, v) in hp.items {
-                                    sink.write_command(&[b"HSET", &key, &f, &v])?;
-                                }
-                                hcur = hp.next_cursor;
-                                if hcur.is_none() {
-                                    break;
-                                }
-                            }
-                        }
-                        KeyType::ZSet => {
-                            if let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) {
-                                for (m, s) in items {
-                                    let s_str = format_score(s);
-                                    sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
-                                }
-                            }
-                        }
-                        KeyType::Bitmap => {
-                            if let Ok(bits) = self.engine.bitmap_set_offsets(&key) {
-                                for off in bits {
-                                    let off_s = off.to_string();
-                                    sink.write_command(&[b"SETBIT", &key, off_s.as_bytes(), b"1"])?;
-                                }
-                            }
+                        if pttl > 0 {
+                            let exp_s = now_ms.saturating_add(pttl as u64).to_string();
+                            sink.write_command(&[b"PEXPIREAT", &key, exp_s.as_bytes()])?;
                         }
                     }
-                    if pttl > 0 {
-                        let exp_s = now_ms.saturating_add(pttl as u64).to_string();
-                        sink.write_command(&[b"PEXPIREAT", &key, exp_s.as_bytes()])?;
+                    cursor = page.next_cursor;
+                    if cursor.is_none() {
+                        break;
                     }
                 }
-                cursor = page.next_cursor;
-                if cursor.is_none() {
-                    break;
-                }
-            }
-            Ok(())
-        })
-        .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
+                Ok(())
+            })
+            .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
 
-        guard.writer = AofWriter::open(&target_path, self.aof_fsync)
-            .map_err(|e| format!("ERR failed to reopen rewritten AOF: {e}"))?;
+        // Install the pre-opened replacement writer immediately after rename so
+        // `guard.writer` never stays attached to the unlinked old inode.
+        guard.writer = new_writer;
+
+        // Any error occurring after the atomic rename must latch the AOF fault
+        // state so subsequent writes never succeed on an unverified log.
+        #[cfg(test)]
+        if let Some(ref hook) = self.aof_io_fault_hook
+            && let Err(e) = hook(AofIoOp::PostRename, &target_path, &[])
+        {
+            let msg = format!("ERR AOF rewrite finalization failed: {e}");
+            guard.faulted = Some(msg.clone());
+            self.aof_faulted.store(true, Ordering::Release);
+            return Err(msg);
+        }
+
         // AOF now contains a fresh, complete snapshot of live in-memory state;
         // clear any latched AOF error state so writes resume cleanly.
         guard.faulted = None;
@@ -3501,6 +3522,80 @@ mod tests {
         assert_eq!(std::fs::metadata(&aof_path).unwrap().len(), 0);
 
         drop(state);
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+
+    #[test]
+    fn aof_rewrite_post_rename_error_latches_fault_and_blocks_writes_until_recovery() {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "expanse-kv-aof-post-rename-fault-{}",
+            std::process::id()
+        ));
+        if tmp_dir.exists() {
+            std::fs::remove_dir_all(&tmp_dir).unwrap();
+        }
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let aof_path = tmp_dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+
+        let fail_post_rename = Arc::new(AtomicBool::new(false));
+        let fail_post_rename_hook = Arc::clone(&fail_post_rename);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::PostRename && fail_post_rename_hook.swap(false, Ordering::SeqCst) {
+                return Err("injected post-rename failure".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"before", b"1"]),
+            b"+OK\r\n"
+        );
+
+        // Inject a post-rename error during BGREWRITEAOF: must latch fault so
+        // subsequent writes cannot silently succeed on an unverified log.
+        fail_post_rename.store(true, Ordering::SeqCst);
+        let rw_err = exec_cmd(&state, &mut conn, &[b"BGREWRITEAOF"]);
+        assert!(
+            rw_err.starts_with(b"-ERR AOF rewrite finalization failed"),
+            "expected post-rename error, got {:?}",
+            String::from_utf8_lossy(&rw_err)
+        );
+        assert!(state.aof_faulted.load(Ordering::Acquire));
+
+        let blocked = exec_cmd(&state, &mut conn, &[b"SET", b"acked", b"2"]);
+        assert!(
+            blocked.starts_with(b"-ERR AOF is in error state"),
+            "writes after post-rename failure must be rejected, got {:?}",
+            String::from_utf8_lossy(&blocked)
+        );
+        assert_eq!(state.engine.get(b"acked").unwrap(), None);
+
+        // A clean retry of BGREWRITEAOF clears the fault and resumes writes on
+        // the live AOF inode.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"BGREWRITEAOF"]),
+            b"+Background append only file rewriting started\r\n"
+        );
+        assert!(!state.aof_faulted.load(Ordering::Acquire));
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"after", b"3"]),
+            b"+OK\r\n"
+        );
+        state.flush_aof().unwrap();
+        drop(state);
+
+        let replayed = ServerState::from_config(&cfg).unwrap();
+        assert_eq!(replayed.engine.get(b"before").unwrap(), Some(b"1".to_vec()));
+        assert_eq!(replayed.engine.get(b"acked").unwrap(), None);
+        assert_eq!(replayed.engine.get(b"after").unwrap(), Some(b"3".to_vec()));
         std::fs::remove_dir_all(&tmp_dir).unwrap();
     }
 }

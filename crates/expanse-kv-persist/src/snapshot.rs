@@ -13,7 +13,7 @@
 use std::fmt;
 use std::fs::{File, OpenOptions};
 use std::io::{self, BufReader, BufWriter, Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static SNAP_TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -297,8 +297,34 @@ impl<W: Write> SnapshotWriter<W> {
     }
 }
 
+struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed && self.path.exists() {
+            let _remove_err = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
 /// Atomically writes a binary snapshot to `target_path` via a sibling temporary
 /// file, `sync_all()`, and `rename()`.
+///
+/// Removes the temporary file on every error path (header write, record write,
+/// flush, sync, or rename) and returns the original error.
 ///
 /// # Errors
 /// Returns [`SnapshotError`] if writing, syncing, or renaming fails.
@@ -323,24 +349,20 @@ where
         .write(true)
         .truncate(true)
         .open(&tmp_path)?;
-    let mut writer = SnapshotWriter::start(BufWriter::with_capacity(256 * 1024, file))?;
+    // Declared before `writer` so the file handle drops before `TempFileGuard`
+    // unlinks `tmp_path` on any error path.
+    let mut tmp_guard = TempFileGuard::new(tmp_path.clone());
 
-    if let Err(err) = write_records(&mut writer) {
-        drop(writer);
-        if tmp_path.exists() {
-            let remove_res = std::fs::remove_file(&tmp_path);
-            if let Err(rm_err) = remove_res {
-                return Err(SnapshotError::Io(rm_err));
-            }
-        }
-        return Err(err);
-    }
-
-    let (buf_writer, stats) = writer.finish()?;
-    buf_writer.get_ref().sync_all()?;
-    drop(buf_writer);
+    let stats = {
+        let mut writer = SnapshotWriter::start(BufWriter::with_capacity(256 * 1024, file))?;
+        write_records(&mut writer)?;
+        let (buf_writer, stats) = writer.finish()?;
+        buf_writer.get_ref().sync_all()?;
+        stats
+    };
 
     std::fs::rename(&tmp_path, target)?;
+    tmp_guard.disarm();
     Ok(stats)
 }
 
@@ -665,5 +687,41 @@ mod tests {
 
         let err = load_snapshot_from_reader(buf.as_slice(), |_| Ok(())).unwrap_err();
         assert!(matches!(err, SnapshotError::TrailingBytes));
+    }
+
+    #[test]
+    fn save_snapshot_atomic_cleans_up_temp_file_on_rename_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-snap-tmp-cleanup-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        // Target is an existing directory so write + finish + sync_all succeed
+        // and `std::fs::rename` fails.
+        let target_dir = dir.join("dump.ekv");
+        std::fs::create_dir_all(&target_dir).unwrap();
+
+        let err = save_snapshot_atomic(&target_dir, |w| {
+            w.write_record(&SnapshotRecord::String {
+                key: b"k".to_vec(),
+                value: b"v".to_vec(),
+                expiry_ms: None,
+            })
+        });
+        assert!(matches!(err, Err(SnapshotError::Io(_))));
+
+        let leftover_tmps: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert!(
+            leftover_tmps.is_empty(),
+            "save_snapshot_atomic leaked temp file(s) on rename error: {leftover_tmps:?}"
+        );
     }
 }
