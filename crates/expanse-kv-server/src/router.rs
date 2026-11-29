@@ -14,7 +14,8 @@ use expanse_kv_engine::{
     Engine, EngineError, EngineReader, KeyType, LexBound, ScoreBound, SetOptions,
 };
 use expanse_kv_persist::aof::{
-    AofWriter, FsyncPolicy, encode_aof_command, replay_aof, rewrite_aof_atomic_and_open,
+    AofWriter, FsyncPolicy, encode_aof_command, is_aof_mutating_command, replay_aof,
+    rewrite_aof_atomic_and_open,
 };
 use expanse_kv_persist::snapshot::{SnapshotRecord, load_snapshot, save_snapshot_atomic};
 
@@ -1148,7 +1149,7 @@ impl ServerState {
         conn: &mut ConnState,
         reader: &mut EngineReader<'_>,
         out: &mut Vec<u8>,
-        mut mode: AofLogMode<'_>,
+        mode: AofLogMode<'_>,
     ) {
         let log_aof = !matches!(mode, AofLogMode::None);
         let in_tx = matches!(mode, AofLogMode::InTx(_));
@@ -1180,6 +1181,7 @@ impl ServerState {
         };
 
         if log_aof
+            && !in_tx
             && self.aof.is_some()
             && is_mutating_command(cmd)
             && self.aof_faulted.load(Ordering::Acquire)
@@ -1306,36 +1308,60 @@ impl ServerState {
                 );
                 encode_bulk_string(info.as_bytes(), out);
             }
-            b"SAVE" => match self.save_snapshot() {
-                Ok(()) => encode_simple_string(b"OK", out),
-                Err(msg) => {
+            b"SAVE" => {
+                if in_tx {
                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(msg.as_bytes(), out);
-                }
-            },
-            b"BGSAVE" => match self.save_snapshot() {
-                Ok(()) => encode_simple_string(b"Background saving started", out),
-                Err(msg) => {
-                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(msg.as_bytes(), out);
-                }
-            },
-            b"BGREWRITEAOF" => match self.rewrite_aof_inner(in_tx) {
-                Ok(()) => {
-                    // The rewritten AOF already contains every live mutation
-                    // applied earlier in this EXEC; clear buffered pre-rewrite
-                    // commands so they are not double-applied on replay.
-                    if let AofLogMode::InTx(ref mut sink) = mode {
-                        sink.0.clear();
-                        sink.1 = 0;
+                    encode_simple_error(
+                        b"ERR SAVE cannot be called inside a MULTI/EXEC transaction",
+                        out,
+                    );
+                } else {
+                    match self.save_snapshot() {
+                        Ok(()) => encode_simple_string(b"OK", out),
+                        Err(msg) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(msg.as_bytes(), out);
+                        }
                     }
-                    encode_simple_string(b"Background append only file rewriting started", out)
                 }
-                Err(msg) => {
+            }
+            b"BGSAVE" => {
+                if in_tx {
                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(msg.as_bytes(), out);
+                    encode_simple_error(
+                        b"ERR BGSAVE cannot be called inside a MULTI/EXEC transaction",
+                        out,
+                    );
+                } else {
+                    match self.save_snapshot() {
+                        Ok(()) => encode_simple_string(b"Background saving started", out),
+                        Err(msg) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(msg.as_bytes(), out);
+                        }
+                    }
                 }
-            },
+            }
+            b"BGREWRITEAOF" => {
+                if in_tx {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(
+                        b"ERR BGREWRITEAOF cannot be called inside a MULTI/EXEC transaction",
+                        out,
+                    );
+                } else {
+                    match self.rewrite_aof_inner(false) {
+                        Ok(()) => encode_simple_string(
+                            b"Background append only file rewriting started",
+                            out,
+                        ),
+                        Err(msg) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(msg.as_bytes(), out);
+                        }
+                    }
+                }
+            }
             b"MEMORY" => {
                 if args.len() >= 3 && ascii_upper(args[1]).as_slice() == b"USAGE" {
                     match self.engine.memory_usage(args[2]) {
@@ -2538,30 +2564,7 @@ fn format_score(score: f64) -> String {
 /// AOF logging is enabled.
 #[inline]
 fn is_mutating_command(cmd: &[u8]) -> bool {
-    matches!(
-        cmd,
-        b"SET"
-            | b"MSET"
-            | b"INCR"
-            | b"DECR"
-            | b"INCRBY"
-            | b"DECRBY"
-            | b"DEL"
-            | b"UNLINK"
-            | b"EXPIRE"
-            | b"PEXPIRE"
-            | b"EXPIREAT"
-            | b"PEXPIREAT"
-            | b"PERSIST"
-            | b"HSET"
-            | b"HDEL"
-            | b"ZADD"
-            | b"ZREM"
-            | b"ZREMRANGEBYSCORE"
-            | b"SETBIT"
-            | b"FLUSHDB"
-            | b"FLUSHALL"
-    )
+    is_aof_mutating_command(cmd)
 }
 
 #[inline]
@@ -3797,7 +3800,8 @@ mod tests {
         assert_eq!(cut_replayed.engine.get(b"tx2").unwrap(), None);
         drop(cut_replayed);
 
-        // BGREWRITEAOF inside MULTI/EXEC must not double-apply prior mutations.
+        // BGREWRITEAOF, SAVE, and BGSAVE must be rejected inside MULTI/EXEC so
+        // transactions are never split across an AOF rewrite or mid-tx snapshot.
         let rw_aof = tmp_dir.join("tx-bgrewrite.aof");
         let rw_cfg = ServerConfig {
             aof_path: Some(rw_aof),
@@ -3816,12 +3820,31 @@ mod tests {
             b"+QUEUED\r\n"
         );
         assert_eq!(
-            exec_cmd(&rw_state, &mut rw_conn, &[b"INCR", b"c"]),
+            exec_cmd(&rw_state, &mut rw_conn, &[b"SAVE"]),
             b"+QUEUED\r\n"
         );
         assert_eq!(
-            exec_cmd(&rw_state, &mut rw_conn, &[b"EXEC"]),
-            b"*3\r\n:1\r\n+Background append only file rewriting started\r\n:2\r\n"
+            exec_cmd(&rw_state, &mut rw_conn, &[b"BGSAVE"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&rw_state, &mut rw_conn, &[b"INCR", b"c"]),
+            b"+QUEUED\r\n"
+        );
+        let rw_exec_out = exec_cmd(&rw_state, &mut rw_conn, &[b"EXEC"]);
+        let rw_exec_str = String::from_utf8_lossy(&rw_exec_out);
+        assert!(
+            rw_exec_str
+                .contains("-ERR BGREWRITEAOF cannot be called inside a MULTI/EXEC transaction"),
+            "BGREWRITEAOF inside EXEC must be rejected, got {rw_exec_str:?}"
+        );
+        assert!(
+            rw_exec_str.contains("-ERR SAVE cannot be called inside a MULTI/EXEC transaction"),
+            "SAVE inside EXEC must be rejected, got {rw_exec_str:?}"
+        );
+        assert!(
+            rw_exec_str.contains("-ERR BGSAVE cannot be called inside a MULTI/EXEC transaction"),
+            "BGSAVE inside EXEC must be rejected, got {rw_exec_str:?}"
         );
         rw_state.flush_aof().unwrap();
         drop(rw_state);
