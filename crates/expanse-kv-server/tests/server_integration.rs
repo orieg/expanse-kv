@@ -1279,3 +1279,245 @@ fn peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn tls_large_replies_slow_reader_pipelined_and_quit_do_not_stall() {
+    use rustls::RootCertStore;
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, ServerName};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio_rustls::TlsConnector;
+
+    let tmp_dir = std::env::temp_dir().join(format!("expanse-kv-tls-flush-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let ca_key = tmp_dir.join("ca.key");
+    let ca_cert = tmp_dir.join("ca.pem");
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let csr_path = tmp_dir.join("server.csr");
+    let ext_path = tmp_dir.join("ext.cnf");
+    std::fs::write(
+        &ext_path,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ed25519",
+                "-nodes",
+                "-keyout",
+                ca_key.to_str().unwrap(),
+                "-out",
+                ca_cert.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=expanse-kv-tls-flush-ca",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-newkey",
+                "ed25519",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                csr_path.to_str().unwrap(),
+                "-subj",
+                "/CN=localhost",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args([
+                "x509",
+                "-req",
+                "-in",
+                csr_path.to_str().unwrap(),
+                "-CA",
+                ca_cert.to_str().unwrap(),
+                "-CAkey",
+                ca_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-extfile",
+                ext_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    async fn read_exact_frames_throttled<S>(
+        stream: &mut S,
+        n: usize,
+        throttle: bool,
+    ) -> Vec<Vec<u8>>
+    where
+        S: tokio::io::AsyncRead + Unpin,
+    {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            let mut frames = Vec::with_capacity(n);
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let mut reads = 0usize;
+            while frames.len() < n {
+                let r = stream.read(&mut chunk).await.unwrap();
+                assert!(
+                    r > 0,
+                    "unexpected EOF waiting for frame {}/{n}",
+                    frames.len()
+                );
+                buf.extend_from_slice(&chunk[..r]);
+                let mut off = 0;
+                while off < buf.len() && frames.len() < n {
+                    if let Ok(ParseStatus::Complete { consumed, .. }) = parse_frame(&buf[off..]) {
+                        frames.push(buf[off..off + consumed].to_vec());
+                        off += consumed;
+                    } else {
+                        break;
+                    }
+                }
+                buf.drain(..off);
+                reads += 1;
+                if throttle && (reads & 31) == 0 {
+                    tokio::task::yield_now().await;
+                }
+            }
+            frames
+        })
+        .await
+        .expect("TLS read timed out (unflushed ciphertext stalled in tokio-rustls)")
+    }
+
+    let rt = build_rt();
+    rt.block_on(async {
+        let cfg = ServerConfig {
+            port: 0,
+            tls_cert: Some(cert_path),
+            tls_key: Some(key_path),
+            ..ServerConfig::default()
+        };
+        let server = RunningServer::bind(&cfg).await.unwrap();
+        let addr = server.local_addr();
+        let (tx, rx) = watch::channel(false);
+        let handle = tokio::spawn(async move { server.serve(rx).await });
+
+        let mut roots = RootCertStore::empty();
+        for cert in CertificateDer::pem_file_iter(&ca_cert).unwrap() {
+            roots.add(cert.unwrap()).unwrap();
+        }
+        let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+            rustls::crypto::ring::default_provider(),
+        ))
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+        let connector = TlsConnector::from(Arc::new(client_cfg));
+
+        let tcp = TcpStream::connect(addr).await.unwrap();
+        let mut tls = connector
+            .connect(ServerName::try_from("localhost").unwrap(), tcp)
+            .await
+            .unwrap();
+
+        let val_1m = vec![b'A'; 1_100_000];
+        let val_4m = vec![b'B'; 4_000_000];
+        tls.write_all(&encode_cmd(&[b"SET", b"big1m", &val_1m]))
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        assert_eq!(
+            read_exact_frames_throttled(&mut tls, 1, false).await[0],
+            b"+OK\r\n"
+        );
+
+        tls.write_all(&encode_cmd(&[b"SET", b"big4m", &val_4m]))
+            .await
+            .unwrap();
+        tls.flush().await.unwrap();
+        assert_eq!(
+            read_exact_frames_throttled(&mut tls, 1, false).await[0],
+            b"+OK\r\n"
+        );
+
+        // 1. Slow/throttled reader on 1.1 MB and 4 MB GETs: fills the kernel
+        //    send buffer so missing `stream.flush()` in `handle_resp_conn`
+        //    deterministically traps tail ciphertext in `tokio-rustls`.
+        for round in 0..4usize {
+            tls.write_all(&encode_cmd(&[b"GET", b"big1m"]))
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            let got1 = read_exact_frames_throttled(&mut tls, 1, true).await;
+            assert!(
+                got1[0].len() > 1_100_000,
+                "round {round}: 1.1 MB reply truncated"
+            );
+
+            tls.write_all(&encode_cmd(&[b"GET", b"big4m"]))
+                .await
+                .unwrap();
+            tls.flush().await.unwrap();
+            let got4 = read_exact_frames_throttled(&mut tls, 1, true).await;
+            assert!(
+                got4[0].len() > 4_000_000,
+                "round {round}: 4 MB reply truncated"
+            );
+        }
+
+        // 2. Pipelined large replies (two 1.1 MB GETs in one write).
+        let mut pipe = Vec::new();
+        pipe.extend_from_slice(&encode_cmd(&[b"GET", b"big1m"]));
+        pipe.extend_from_slice(&encode_cmd(&[b"GET", b"big1m"]));
+        tls.write_all(&pipe).await.unwrap();
+        tls.flush().await.unwrap();
+        let piped = read_exact_frames_throttled(&mut tls, 2, true).await;
+        assert!(piped[0].len() > 1_100_000 && piped[1].len() > 1_100_000);
+
+        // 3. Large reply followed immediately by QUIT in one pipeline:
+        //    both full 1.1 MB reply and +OK for QUIT must arrive before clean EOF.
+        let mut quit_pipe = Vec::new();
+        quit_pipe.extend_from_slice(&encode_cmd(&[b"GET", b"big1m"]));
+        quit_pipe.extend_from_slice(&encode_cmd(&[b"QUIT"]));
+        tls.write_all(&quit_pipe).await.unwrap();
+        tls.flush().await.unwrap();
+        let quit_replies = read_exact_frames_throttled(&mut tls, 2, true).await;
+        assert!(quit_replies[0].len() > 1_100_000);
+        assert_eq!(quit_replies[1], b"+OK\r\n");
+
+        // Clean TLS close_notify EOF must arrive within timeout.
+        let mut eof_buf = [0u8; 64];
+        let eof_n = tokio::time::timeout(Duration::from_secs(5), tls.read(&mut eof_buf))
+            .await
+            .expect("timed out waiting for TLS close_notify EOF")
+            .unwrap();
+        assert_eq!(eof_n, 0, "expected clean TLS EOF after QUIT");
+
+        tx.send(true).unwrap();
+        handle.await.unwrap().unwrap();
+    });
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
