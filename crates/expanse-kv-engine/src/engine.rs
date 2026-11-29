@@ -17,7 +17,12 @@ use expanse_trie::sync::{StrReader, SyncExpanseOrderedBytesMap, SyncExpanseSet};
 /// preventing client-controlled `COUNT` values from causing OOM aborts.
 pub const MAX_SCAN_COUNT: usize = 10_000;
 
-/// Fast word-at-a-time 64-bit key hash for shard routing (`P` power of 2).
+/// Fast word-at-a-time 64-bit key hash with Murmur3 `fmix64` finalizer avalanche
+/// for shard routing (`P` power of 2).
+///
+/// The finalizer avalanches all 64 bits of the accumulated state (including
+/// trailing bytes of 8/16/24-byte keys in the upper bits of the final 8-byte
+/// chunk) into the low `shard_mask` bits.
 #[inline]
 fn shard_for_key(key: &[u8], shard_mask: usize) -> usize {
     if shard_mask == 0 {
@@ -27,12 +32,17 @@ fn shard_for_key(key: &[u8], shard_mask: usize) -> usize {
     let mut h = (key.len() as u64).wrapping_mul(K);
     let (chunks, rem) = key.as_chunks::<8>();
     for &chunk in chunks {
-        h = (h.rotate_left(5) ^ u64::from_ne_bytes(chunk)).wrapping_mul(K);
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
     }
     for &b in rem {
         h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
     }
-    ((h ^ (h >> 32)) as usize) & shard_mask
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
+    h ^= h >> 33;
+    (h as usize) & shard_mask
 }
 
 /// Reusable optimistic reader handle for [`Engine`].
@@ -2908,5 +2918,173 @@ mod tests {
             "contiguous hot/cold shared-prefix hot eviction share must stay well below 50%, got {:.1}% ({hot3_evicted}/{total3})",
             hot3_share * 100.0
         );
+    }
+
+    /// Binomial(N, 1/P) upper-tail bound at z = 5.0 sigma (Pr[Z > 5] ~ 2.9e-7
+    /// per shard; union bound < 1e-3 across all lengths, prefixes, and shards).
+    fn max_shard_bound(n: usize, shards: usize) -> usize {
+        let mean = (n as f64) / (shards as f64);
+        let p = 1.0 / (shards as f64);
+        let sigma = ((n as f64) * p * (1.0 - p)).sqrt();
+        (mean + 5.0 * sigma).ceil() as usize
+    }
+
+    fn assert_balanced<F: Fn(&[u8], usize) -> usize>(
+        label: &str,
+        keys: &[Vec<u8>],
+        shards: usize,
+        hasher: F,
+    ) {
+        let mask = shards - 1;
+        let mut counts = vec![0usize; shards];
+        for k in keys {
+            let s1 = hasher(k, mask);
+            let s2 = hasher(k, mask);
+            assert_eq!(s1, s2, "{label}: hash must be deterministic");
+            assert!(s1 < shards, "{label}: shard index out of bounds");
+            counts[s1] += 1;
+        }
+        let max_c = *counts.iter().max().unwrap();
+        let min_c = *counts.iter().min().unwrap();
+        let bound = max_shard_bound(keys.len(), shards);
+        assert!(
+            min_c > 0 && max_c <= bound,
+            "{label} (N={}, P={shards}): imbalanced shard distribution {counts:?} (min={min_c}, max={max_c}, bound={bound})",
+            keys.len()
+        );
+    }
+
+    #[test]
+    fn shard_for_key_balances_sequential_keys_across_lengths_and_shard_counts() {
+        // 1. Named real-world shapes including 8, 16, 24, and 37-byte keys.
+        type KeyGen = fn(usize) -> Vec<u8>;
+        let shapes: &[(&str, KeyGen)] = &[
+            ("plain_8b", |i| format!("{i:08}").into_bytes()),
+            ("session_16b", |i| format!("session:{i:08}").into_bytes()),
+            ("key_16b", |i| format!("key:{i:012}").into_bytes()),
+            ("acct_24b", |i| format!("acct:0000:id:{i:011}").into_bytes()),
+            ("user_10b", |i| format!("user:{i:05}").into_bytes()),
+            ("bench_37b", |i| {
+                format!("org:0000:user:00000000:sess:{i:09}").into_bytes()
+            }),
+        ];
+        for &(name, make_key) in shapes {
+            for &n in &[1_000usize, 10_000usize] {
+                let keys: Vec<Vec<u8>> = (0..n).map(make_key).collect();
+                for &p in &[2usize, 8, 16] {
+                    assert_balanced(name, &keys, p, shard_for_key);
+                }
+            }
+        }
+
+        // 2. Exhaustive sweep over key lengths 1..=64 (sequential ASCII digits
+        // for len >= 4 / len >= 5, and sequential raw bytes for shorter keys).
+        for len in 1usize..=64 {
+            for &n in &[1_000usize, 10_000usize] {
+                if len < 2 && n > 256 {
+                    // Only 256 distinct 1-byte keys exist; check determinism +
+                    // all 16 shards covered across the 256 unique 1-byte keys.
+                    let keys: Vec<Vec<u8>> = (0u8..=255).map(|b| vec![b]).collect();
+                    for &p in &[2usize, 8, 16] {
+                        assert_balanced("len_1_all_bytes", &keys, p, shard_for_key);
+                    }
+                    continue;
+                }
+                let digits = if n == 1_000 { 4 } else { 5 };
+                let keys: Vec<Vec<u8>> = (0..n)
+                    .map(|i| {
+                        if len >= digits {
+                            let prefix_len = len - digits;
+                            let mut k = vec![b'k'; prefix_len];
+                            if digits == 4 {
+                                k.extend_from_slice(format!("{i:04}").as_bytes());
+                            } else {
+                                k.extend_from_slice(format!("{i:05}").as_bytes());
+                            }
+                            debug_assert_eq!(k.len(), len);
+                            k
+                        } else {
+                            // Exact `len`-byte big-endian sequential counter (len in 2..=4).
+                            let be = (i as u32).to_be_bytes();
+                            be[(4 - len)..].to_vec()
+                        }
+                    })
+                    .collect();
+                let label = format!("seq_len_{len}");
+                for &p in &[2usize, 8, 16] {
+                    assert_balanced(&label, &keys, p, shard_for_key);
+                }
+            }
+        }
+
+        // 3. Engine::shard_idx agrees with shard_for_key, and shard_for_key is
+        // uncorrelated with FNV-1a 64-bit (used by AofKeyGate's 64 stripes).
+        let eng = Engine::new(EngineConfig {
+            shards: 16,
+            ..EngineConfig::default()
+        });
+        let mut joint = [[0usize; 64]; 16];
+        for i in 0..10_000usize {
+            let k = format!("session:{i:08}");
+            let sid = eng.shard_idx(k.as_bytes());
+            assert_eq!(sid, shard_for_key(k.as_bytes(), 15));
+            let mut fnv: u64 = 0xcbf2_9ce4_8422_2325;
+            for &b in k.as_bytes() {
+                fnv ^= u64::from(b);
+                fnv = fnv.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+            joint[sid][(fnv as usize) & 63] += 1;
+        }
+        let nonzero_cells = joint.iter().flatten().filter(|&&c| c > 0).count();
+        assert!(
+            nonzero_cells > 950,
+            "shard_for_key and FNV-1a AOF stripe must be uncorrelated (got {nonzero_cells}/1024 non-zero cells)"
+        );
+    }
+
+    #[test]
+    fn legacy_shard_for_key_mutant_fails_on_8_16_24_byte_sequential_keys() {
+        // Exact pre-fix hash from main (15964b7) without fmix64 finalizer.
+        fn legacy_shard_for_key(key: &[u8], shard_mask: usize) -> usize {
+            if shard_mask == 0 {
+                return 0;
+            }
+            const K: u64 = 0x517c_c1b7_2722_0a95;
+            let mut h = (key.len() as u64).wrapping_mul(K);
+            let (chunks, rem) = key.as_chunks::<8>();
+            for &chunk in chunks {
+                h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
+            }
+            for &b in rem {
+                h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+            }
+            ((h ^ (h >> 32)) as usize) & shard_mask
+        }
+
+        let bound = max_shard_bound(1_000, 16);
+        for make_key in [
+            (|i: usize| format!("{i:08}").into_bytes()) as fn(usize) -> Vec<u8>,
+            |i| format!("session:{i:08}").into_bytes(),
+            |i| format!("key:{i:012}").into_bytes(),
+            |i| format!("acct:0000:id:{i:011}").into_bytes(),
+        ] {
+            let mut legacy_counts = [0usize; 16];
+            let mut new_counts = [0usize; 16];
+            for i in 0..1_000usize {
+                let k = make_key(i);
+                legacy_counts[legacy_shard_for_key(&k, 15)] += 1;
+                new_counts[shard_for_key(&k, 15)] += 1;
+            }
+            let legacy_max = *legacy_counts.iter().max().unwrap();
+            let new_max = *new_counts.iter().max().unwrap();
+            assert!(
+                legacy_max > bound,
+                "legacy mutant must fail balance bound {bound}, got max={legacy_max} ({legacy_counts:?})"
+            );
+            assert!(
+                new_max <= bound,
+                "new shard_for_key must pass balance bound {bound}, got max={new_max} ({new_counts:?})"
+            );
+        }
     }
 }
