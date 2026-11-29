@@ -292,6 +292,10 @@ const REPLY_FLUSH_THRESHOLD_BYTES: usize = 1024 * 1024;
 /// Upper bound on TLS `flush` + `close_notify` shutdown so a stalled or dead
 /// peer cannot pin a worker task on close.
 const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap buffered AOF write replies per pipeline batch so per-connection
+/// `pending_aof_replies` metadata stays bounded (`<= 24 KiB`) even on huge
+/// pipelined `SET` bursts whose replies are tiny (`+OK\r\n`).
+const AOF_BATCH_FLUSH_MAX_PENDING: usize = 1024;
 
 /// Quick O(1) lower-bound check on the byte length of the leading RESP frame
 /// so large incomplete bulk strings arriving in small TCP chunks avoid
@@ -337,13 +341,16 @@ fn process_accum_batch(
     local_cmds: &mut u64,
 ) -> bool {
     write_buf.clear();
+    conn.pending_aof_replies.clear();
     let mut offset = 0usize;
     let mut protocol_error = false;
     {
         // Lazily allocated: stays zero-alloc on the fast GET/SET paths.
         let mut args: Vec<&[u8]> = Vec::new();
         while offset < accum.len() {
-            if write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES {
+            if write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES
+                || conn.pending_aof_replies.len() >= AOF_BATCH_FLUSH_MAX_PENDING
+            {
                 break;
             }
             if conn.authenticated && !conn.in_multi {
@@ -454,6 +461,12 @@ fn process_accum_batch(
             }
         }
     }
+
+    // Flush all buffered AOF writes for this batch to the OS page cache
+    // (write(2)) once before any reply byte in `write_buf` leaves the process.
+    // Covers normal batch end, 1 MiB mid-batch flush, 1024-pending cap,
+    // MULTI/EXEC, QUIT, command errors, and protocol errors across TCP & TLS.
+    state.finalize_batch_aof(conn, write_buf);
 
     if offset == accum.len() {
         accum.clear();
