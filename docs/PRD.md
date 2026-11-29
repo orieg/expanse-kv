@@ -110,6 +110,14 @@ flowchart LR
 - **AOF (Append-Only File):** RESP-framed log with configurable `fsync` policy (`always`, `everysec`, `no`) and background AOF rewrite using consistent key-bookmark scans.
 - **Snapshot:** Compact binary snapshot format with CRC64 checksum verification on load.
 
+#### Current AOF Durability Semantics & Differences from Redis (`v0.2.0`, `AGENTS.md` §3.4)
+
+1. **Ordering guarantee & write cost:** Every mutating command (all 21 mutating commands, including multi-key `DEL`/`UNLINK`/`MSET`/`FLUSHDB`/`FLUSHALL`) logs in exact per-key apply order and preserves cross-key causal prefix ordering via 64-stripe `AofKeyGate` + pre-visibility global sequence numbers. Measured on `AMD Ryzen 9 9955HX 16-Core Processor`, commit `34954a1` (`workload: rw50_c32_p16`, `N = 50,000`, 32C, `P = 16`, `n = 20`; [`results/phase4/aof_order_bench.md`](../results/phase4/aof_order_bench.md)): `fsync=everysec` achieves `4.131 Mops/s` `[4.106, 4.162]` (4-block `t` `[4.043, 4.219]`), `0.50x` `[0.49, 0.50]` of the racy pre-PR `#74` baseline (`8.270 Mops/s`, which did not guarantee apply==log order and is not a safe configuration to revert to) and `1.18x` `[1.17, 1.20]` over PR `#74` (`3.494 Mops/s`); `fsync=always` achieves `11,458.2 ops/s` `[9,651.0, 12,224.0]` (`2.31x` `[2.03, 2.62]` over PR `#74` via coalesced group commit).
+2. **User-space buffering under `everysec` and `no` (differs from Redis/Valkey):** `AofWriter` buffers frames in a 256 KiB user-space `BufWriter`. Only `fsync=always` flushes and calls `sync_data()` before replying and therefore survives process `SIGKILL` with zero acknowledged-write loss. Under `fsync=everysec`, acknowledged writes remain in the user-space buffer until the buffer fills, the 1 s background `sync_aof_if_dirty()` tick fires, or the 4,096-write 1 s elapsed check triggers — so a process `SIGKILL` (not only power loss) can lose up to ~1 s of acknowledged writes. Under `fsync=no`, `BufWriter` is not flushed on a timer, so a process `SIGKILL` can lose acknowledged writes with no time bound until the buffer fills or graceful shutdown flushes it. By contrast, Redis/Valkey issue `write(2)` to the OS page cache before replying, so a process crash alone does not lose acknowledged writes.
+3. **Failed AOF append:** On an AOF write/sync I/O error, the client receives `-ERR AOF append failed: ...`, the already-applied in-memory mutation is not rolled back, and subsequent writes continue to advance the sequence and append to the log (potentially leaving a missing command until `BGREWRITEAOF` or restart).
+4. **Evictions and expiry deletes:** `maxmemory` eviction deletes and passive/active TTL expiry deletes are not logged to the AOF. TTL expiry is instead persisted via absolute `PXAT`/`PEXPIREAT` timestamps so replay reproduces expiry deterministically, whereas evicted keys reappear after AOF replay.
+5. **Unwrapped `EXEC` transactions:** Commands inside `MULTI`/`EXEC` are logged individually without enclosing `MULTI`/`EXEC` frames in the AOF, so a crash mid-`EXEC` can restore a partial transaction on replay.
+
 ---
 
 ## 5. Canonical Cargo Workspace Inventory
@@ -199,7 +207,7 @@ All performance and memory claims in this project are governed by the following 
     - Clears the QPS and p99 latency floors locked from the Phase 0 scaling curve `(target, BCa 95% CI lower bound)`, with explicit disclosure of any write-heavy cell where 16-shard Valkey or Dragonfly wins.
 
 ### Phase 4 — Persistence (`expanse-kv-persist`) & Operational Hardening *(Implemented & Measured)*
-- **Artifacts:** [`results/phase4/persist_gate.md`](../results/phase4/persist_gate.md).
+- **Artifacts:** [`results/phase4/persist_gate.md`](../results/phase4/persist_gate.md), [`results/phase4/aof_order_bench.md`](../results/phase4/aof_order_bench.md).
 - **Deliverables:** AOF writer/replayer, background AOF rewrite (`BGREWRITEAOF`), CRC64 binary snapshot save/load (`SAVE`/`BGSAVE` + startup load), graceful `SIGINT`/`SIGTERM` shutdown, crash-recovery fault injection.
 - **Gate:**
   - Local AOF replay of $10^6$ commands completes with 100% state checksum match and zero data loss under `fsync=always` across simulated `SIGKILL` fault injection `(target)`.

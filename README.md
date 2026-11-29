@@ -67,10 +67,36 @@ and TLS 1.3), indexed by the
     `Valkey` leads 100% new-key bulk `SET` populate (`9.80 Mops/s` vs
     `expanse-kv` `5.03 Mops/s` and `Dragonfly` `5.43 Mops/s`), uniform
     `100% GET`, and `256 B` overflow throughput.
-- **Crash-safe persistence:** 1M-command AOF replay (100% CRC64 match), 73/73
-  `SIGKILL` tail truncations with zero acknowledged-write loss under
-  `fsync=always`, and 64/64 snapshot single-bit corruptions rejected
+- **Crash-safe persistence (`fsync=always`):** 1M-command AOF replay (100% CRC64
+  match), 73/73 `SIGKILL` tail truncations with zero acknowledged-write loss
+  under `fsync=always` only, and 64/64 snapshot single-bit corruptions rejected
   ([`results/phase4/persist_gate.md`](results/phase4/persist_gate.md)).
+  - **AOF-on write cost (`workload: rw50_c32_p16`, `N = 50,000`, 32C, `P = 16`,
+    `n = 20`, measured: AMD Ryzen 9 9955HX 16-Core Processor, `34954a1`;
+    [`results/phase4/aof_order_bench.md`](results/phase4/aof_order_bench.md)):**
+    `fsync=everysec` measures `4.131 Mops/s` `[4.106, 4.162]` (4-block `t`
+    `[4.043, 4.219]`), `1.18x` `[1.17, 1.20]` over PR `#74` (`3.494 Mops/s`) and
+    `0.50x` `[0.49, 0.50]` of the racy pre-PR `#74` arm (`8.270 Mops/s`, which
+    did not guarantee apply==log order and is not a safe configuration to revert
+    to); `fsync=always` measures `11,458.2 ops/s` `[9,651.0, 12,224.0]`
+    (`2.31x` `[2.03, 2.62]` over PR `#74` via coalesced group commit). This
+    buys strict per-key apply==log order across all 21 mutating commands and
+    cross-key causal prefix ordering.
+  - **Current AOF semantics & Redis differences (full details in
+    [`docs/PRD.md`](docs/PRD.md) §4):**
+    - Only `fsync=always` guarantees survival of acknowledged writes across
+      process `SIGKILL`. Under `fsync=everysec` and `fsync=no`, bytes wait in a
+      256 KiB user-space `BufWriter` (unlike Redis/Valkey, which `write(2)` to
+      the OS page cache before replying), so a process kill — not just power
+      loss — can lose up to ~1 s of acknowledged writes under `everysec` and an
+      unbounded window under `no`.
+    - On a failed AOF append, the client receives an error, the in-memory
+      mutation stays applied, and subsequent writes continue to be logged.
+    - `maxmemory` evictions and passive/active TTL expiry deletes are not logged
+      (TTL expiry is persisted via absolute `PXAT`/`PEXPIREAT`; evicted keys
+      reappear after AOF replay).
+    - `EXEC` commands are logged individually without enclosing `MULTI`/`EXEC`
+      frames, so a crash mid-`EXEC` can restore a partial transaction on replay.
 
 ## Quick Start
 
@@ -111,6 +137,7 @@ scripts/bench_comparative.sh --cores 8 --n-keys 1000000 --blocks 4 --reps-per-bl
 | Inspect the routed Zipf control & 10M memory sweep | [`results/phase3/zipf_control_and_mem10m.md`](results/phase3/zipf_control_and_mem10m.md) |
 | Inspect upstream Tcl compatibility results | [`results/phase3/compat_tcl.md`](results/phase3/compat_tcl.md) |
 | Inspect Phase 4 persistence gate results | [`results/phase4/persist_gate.md`](results/phase4/persist_gate.md) |
+| Inspect AOF ordering throughput benchmark | [`results/phase4/aof_order_bench.md`](results/phase4/aof_order_bench.md) |
 | Contribute | [`CONTRIBUTING.md`](CONTRIBUTING.md) |
 | Report a vulnerability | [`SECURITY.md`](SECURITY.md) |
 
