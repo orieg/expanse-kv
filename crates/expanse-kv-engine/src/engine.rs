@@ -308,6 +308,10 @@ pub struct Engine {
     next_bitmap_id: AtomicU32,
     /// Optional deterministic test clock override (`0` = use `SystemTime::now()`).
     clock_override_ms: AtomicU64,
+    /// Round-robin starting shard cursor for [`Self::active_expire_cycle`].
+    expire_cursor: std::sync::atomic::AtomicUsize,
+    /// Rotating probe sequence for `allkeys-lru` eviction sampling.
+    lru_probe_seq: AtomicU64,
 }
 
 impl Default for Engine {
@@ -334,6 +338,8 @@ impl Engine {
             key_count: AtomicU64::new(0),
             next_bitmap_id: AtomicU32::new(1),
             clock_override_ms: AtomicU64::new(0),
+            expire_cursor: std::sync::atomic::AtomicUsize::new(0),
+            lru_probe_seq: AtomicU64::new(0),
         }
     }
 
@@ -369,6 +375,13 @@ impl Engine {
     #[inline]
     fn lru24_now(&self) -> u32 {
         ((self.now_ms() / 1000) & 0x00FF_FFFF) as u32
+    }
+
+    #[inline]
+    fn touch_lru_if_enabled(&self, handle: u64) {
+        if self.config.max_memory > 0 && self.config.eviction_policy == EvictionPolicy::AllKeysLru {
+            self.slab.touch_lru(handle, self.lru24_now());
+        }
     }
 
     /// Total tracked memory in bytes (`expanse-trie` `mem_used()` + `ValueSlab`).
@@ -527,15 +540,20 @@ impl Engine {
         }
     }
 
-    /// Actively sweeps up to `max_keys` expired entries from the ordered TTL tries.
+    /// Actively sweeps up to `max_keys` expired entries from the ordered TTL
+    /// tries, rotating the starting shard round-robin across calls so shard 0
+    /// cannot starve later shards when `max_keys` is reached.
     pub fn active_expire_cycle(&self, max_keys: usize) -> usize {
         let now = self.now_ms();
         let mut expired_count = 0usize;
+        let n = self.shards.len();
+        let start = self.expire_cursor.fetch_add(1, Ordering::Relaxed) & self.shard_mask;
 
-        for shard in &self.shards {
+        for offset in 0..n {
             if expired_count >= max_keys {
                 break;
             }
+            let shard = &self.shards[(start + offset) & self.shard_mask];
             let _guard = shard.mutation_lock.lock().expect("mutation lock poisoned");
             let mut after: Option<Vec<u8>> = None;
 
@@ -647,8 +665,30 @@ impl Engine {
                     if self.mem_used() <= limit {
                         return Ok(());
                     }
-                    // Sample up to 16 keys from this shard and evict the oldest LRU timestamp.
-                    let sample = scan_prefix_batch(&shard.data, &[PREFIX_STRING], None, 16);
+                    // Sample up to 16 keys from a rotating probe bookmark
+                    // across the shard's keyspace (wrapping to the start when
+                    // near the tail) and evict the oldest LRU timestamp.
+                    let seq = self.lru_probe_seq.fetch_add(1, Ordering::Relaxed);
+                    let mixed = seq
+                        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+                        .rotate_left(27)
+                        .wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                    let probe = [
+                        PREFIX_STRING,
+                        (mixed & 0xFF) as u8,
+                        ((mixed >> 8) & 0xFF) as u8,
+                    ];
+                    let mut sample =
+                        scan_prefix_batch(&shard.data, &[PREFIX_STRING], Some(&probe), 16);
+                    if sample.len() < 16 {
+                        let wrap = scan_prefix_batch(
+                            &shard.data,
+                            &[PREFIX_STRING],
+                            None,
+                            16 - sample.len(),
+                        );
+                        sample.extend(wrap);
+                    }
                     if sample.is_empty() {
                         return Err(EngineError::Oom);
                     }
@@ -718,6 +758,7 @@ impl Engine {
 
             if ValueSlab::is_inline(handle) {
                 if self.slab.read_inline_string_resp(handle, out).is_some() {
+                    self.touch_lru_if_enabled(handle);
                     return Ok(true);
                 }
                 // Handle was replaced or removed between trie lookup and slab read; retry.
@@ -751,6 +792,9 @@ impl Engine {
                 return Ok(false);
             }
             if let Some(r) = res {
+                if matches!(r, Ok(true)) {
+                    self.touch_lru_if_enabled(handle);
+                }
                 return r;
             }
             // Stale overflow handle due to concurrent swap; retry.
@@ -785,6 +829,7 @@ impl Engine {
             if ValueSlab::is_inline(handle) {
                 let mut buf = [0u8; INLINE_MAX_LEN];
                 if let Some(len) = self.slab.read_inline_string(handle, &mut buf) {
+                    self.touch_lru_if_enabled(handle);
                     return Ok(f_opt.take().map(|cb| cb(&buf[..len])));
                 }
                 // Handle was replaced or removed between trie lookup and slab read; retry.
@@ -813,6 +858,9 @@ impl Engine {
                 return Ok(None);
             }
             if let Some(res) = out {
+                if matches!(res, Ok(Some(_))) {
+                    self.touch_lru_if_enabled(handle);
+                }
                 return res;
             }
             // Stale overflow handle due to concurrent swap; retry.
@@ -2563,5 +2611,128 @@ mod tests {
                 "shard_count={shard_count}: SCAN over expired+live keys must return every live key exactly once in order"
             );
         }
+    }
+
+    #[test]
+    fn active_expire_cycle_rotates_start_shard_across_calls() {
+        let eng = Engine::new(EngineConfig {
+            shards: 4,
+            ..EngineConfig::default()
+        });
+        eng.set_clock_ms(10_000);
+        // Seed 20 expired keys into every shard so a `max_keys = 1` sweep
+        // always stops on its starting shard.
+        let mut per_shard_keys: [Vec<Vec<u8>>; 4] = Default::default();
+        let mut i = 0usize;
+        while per_shard_keys.iter().any(|v| v.len() < 10) {
+            let k = format!("rot:{i}").into_bytes();
+            let sid = eng.shard_idx(&k);
+            if per_shard_keys[sid].len() < 10 {
+                let _ = eng
+                    .set(
+                        &k,
+                        b"v",
+                        SetOptions {
+                            expiry_ms: Some(1_000),
+                            ..SetOptions::default()
+                        },
+                    )
+                    .unwrap();
+                per_shard_keys[sid].push(k);
+            }
+            i += 1;
+        }
+
+        // Run 4 sweeps with max_keys=1: rotating start shard must expire 1 key
+        // from each of the 4 shards (instead of 4 from shard 0 and 0 from 1..3).
+        for _ in 0..4 {
+            assert_eq!(eng.active_expire_cycle(1), 1);
+        }
+        for (sid, keys) in per_shard_keys.iter().enumerate() {
+            let remaining = keys
+                .iter()
+                .filter(|k| {
+                    let mut enc = Vec::new();
+                    encode_string_key(k, &mut enc);
+                    eng.shards[sid].data.reader().get(&enc).is_some()
+                })
+                .count();
+            assert_eq!(
+                remaining, 9,
+                "shard {sid} should have had 1 expired key swept by round-robin rotation, found {remaining} remaining"
+            );
+        }
+    }
+
+    #[test]
+    fn lru_eviction_samples_beyond_first_16_and_get_updates_recency() {
+        // 1. GET must update lru24 for both inline (<=64B) and overflow (>64B) strings.
+        let eng = Engine::new(EngineConfig {
+            shards: 1,
+            max_memory: 1024 * 1024,
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+        eng.set_clock_ms(100_000);
+        let _ = eng
+            .set(b"inline_k", b"short", SetOptions::default())
+            .unwrap();
+        let big = vec![b'B'; 128];
+        let _ = eng.set(b"overflow_k", &big, SetOptions::default()).unwrap();
+
+        let lru_before = |k: &[u8]| {
+            let mut enc = Vec::new();
+            encode_string_key(k, &mut enc);
+            let h = eng.shards[0].data.reader().get(&enc).unwrap();
+            eng.slab.with_entry(h, |e| e.lru24).unwrap()
+        };
+        assert_eq!(lru_before(b"inline_k"), 100);
+        assert_eq!(lru_before(b"overflow_k"), 100);
+
+        eng.set_clock_ms(250_000);
+        assert_eq!(eng.get(b"inline_k").unwrap(), Some(b"short".to_vec()));
+        assert_eq!(eng.get(b"overflow_k").unwrap(), Some(big));
+        assert_eq!(
+            lru_before(b"inline_k"),
+            250,
+            "GET must update lru24 on inline keys under allkeys-lru"
+        );
+        assert_eq!(
+            lru_before(b"overflow_k"),
+            250,
+            "GET must update lru24 on overflow keys under allkeys-lru"
+        );
+
+        // 2. Rotating LRU sampling must evict cold keys beyond the first 16
+        // lexicographic entries rather than always evicting `a_*` keys.
+        let eng2 = Engine::new(EngineConfig {
+            shards: 1,
+            max_memory: 128 * 1024,
+            eviction_policy: EvictionPolicy::AllKeysLru,
+        });
+        eng2.set_clock_ms(1_000_000);
+        let val = vec![b'V'; 512];
+        // Insert 200 keys across `000..199` (all cold at t=1000s), then touch
+        // the first 16 (`k:000..k:015`) at t=2000s so they are hot.
+        for i in 0..180usize {
+            let k = format!("k:{i:03}");
+            let _ = eng2.set(k.as_bytes(), &val, SetOptions::default()).unwrap();
+        }
+        eng2.set_clock_ms(2_000_000);
+        for i in 0..16usize {
+            let k = format!("k:{i:03}");
+            let _ = eng2.get(k.as_bytes()).unwrap();
+        }
+        // Trigger additional evictions with fresh keys at t=2000s.
+        for i in 200..260usize {
+            let k = format!("z:{i:03}");
+            let _ = eng2.set(k.as_bytes(), &val, SetOptions::default()).unwrap();
+        }
+        let evicted_beyond_first_16 = (16..180usize)
+            .filter(|i| eng2.get(format!("k:{i:03}").as_bytes()).unwrap().is_none())
+            .count();
+        assert!(
+            evicted_beyond_first_16 > 0,
+            "rotating LRU sampling must evict cold keys beyond the first 16 lexicographic entries"
+        );
     }
 }
