@@ -1521,3 +1521,90 @@ fn tls_large_replies_slow_reader_pipelined_and_quit_do_not_stall() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn sigkill_zero_acked_write_loss_under_everysec_and_no() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-sigkill-flush-{}", std::process::id()));
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let rt = build_rt();
+
+    for (policy_flag, policy_enum) in [("everysec", FsyncPolicy::EverySec), ("no", FsyncPolicy::No)]
+    {
+        let aof_path = tmp_dir.join(format!("appendonly-{policy_flag}.aof"));
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+
+        let mut child = std::process::Command::new(bin)
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--aof",
+                aof_path.to_str().unwrap(),
+                "--fsync",
+                policy_flag,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to spawn expanse-kv binary");
+
+        let connect_result = rt.block_on(async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut client = loop {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(s) => break s,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => return Err(format!("connect timed out for {policy_flag}: {e}")),
+                }
+            };
+
+            for i in 0..128usize {
+                let k = format!("sigkill:{i}");
+                let v = format!("val:{i}");
+                let reply = send_and_recv(&mut client, &[b"SET", k.as_bytes(), v.as_bytes()]).await;
+                assert_eq!(reply, b"+OK\r\n", "policy {policy_flag}: SET {i} failed");
+            }
+            Ok(())
+        });
+
+        // Hard-kill the server process immediately (SIGKILL on Unix) so any
+        // un-flushed user-space BufWriter bytes would be lost.
+        child.kill().expect("failed to kill child process");
+        let _exit = child.wait().expect("failed to reap child process");
+        connect_result.unwrap();
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: policy_enum,
+            ..ServerConfig::default()
+        };
+        let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg).unwrap();
+        let mut missing = 0usize;
+        for i in 0..128usize {
+            let k = format!("sigkill:{i}");
+            let expected = format!("val:{i}").into_bytes();
+            if replayed.engine.get(k.as_bytes()).unwrap() != Some(expected) {
+                missing += 1;
+            }
+        }
+        assert_eq!(
+            missing, 0,
+            "policy `{policy_flag}` lost {missing}/128 acknowledged writes across SIGKILL"
+        );
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
