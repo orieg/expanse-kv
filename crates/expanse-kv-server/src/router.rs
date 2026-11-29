@@ -3031,7 +3031,7 @@ fn check_command_arity(cmd: &[u8], n: usize) -> CommandArityCheck {
 /// `Some((matched, next_pattern_idx))` if a closing `]` exists, or `None` if
 /// the class is unclosed.
 ///
-/// Edge cases (matching Redis/Valkey `stringmatchlen`):
+/// Edge cases (see `docs/PRD.md` §4.2 — not yet verified against Valkey):
 /// - An immediate `]` after `[` or `[^` is treated as a literal `]` member.
 /// - Reversed ranges such as `[z-a]` swap endpoints (`lo.min(hi)..=lo.max(hi)`).
 /// - An unclosed `[` returns `None` and does not match.
