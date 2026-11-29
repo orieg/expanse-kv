@@ -114,7 +114,7 @@ impl AofWriter {
             .open(&path_buf)?;
         Ok(Self {
             path: path_buf,
-            writer: BufWriter::with_capacity(64 * 1024, file),
+            writer: BufWriter::with_capacity(256 * 1024, file),
             policy,
             last_sync: Instant::now(),
             scratch: Vec::with_capacity(256),
@@ -132,13 +132,37 @@ impl AofWriter {
     /// # Errors
     /// Returns [`AofError::Io`] on write, flush, or fsync failure.
     pub fn append(&mut self, args: &[&[u8]]) -> Result<(), AofError> {
-        self.scratch.clear();
-        encode_aof_command(args, &mut self.scratch);
-        self.writer.write_all(&self.scratch)?;
-        self.commands_appended += 1;
-        self.bytes_appended += self.scratch.len() as u64;
-        self.dirty = true;
+        let mut buf = std::mem::take(&mut self.scratch);
+        buf.clear();
+        encode_aof_command(args, &mut buf);
+        let res = self.append_raw(&buf);
+        self.scratch = buf;
+        res
+    }
 
+    /// Appends a pre-encoded RESP multibulk frame directly to the buffered AOF
+    /// stream without applying the fsync policy yet. Call
+    /// [`AofWriter::apply_fsync_policy`] once after writing one or more frames
+    /// to support coalesced group commit.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on write failure.
+    pub fn append_raw_buffered(&mut self, encoded: &[u8]) -> Result<(), AofError> {
+        self.writer.write_all(encoded)?;
+        self.commands_appended += 1;
+        self.bytes_appended += encoded.len() as u64;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Applies the configured [`FsyncPolicy`] to buffered writes.
+    ///
+    /// Under [`FsyncPolicy::Always`], flushes the buffer and calls
+    /// [`File::sync_data`] before returning.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on flush or fsync failure.
+    pub fn apply_fsync_policy(&mut self) -> Result<(), AofError> {
         match self.policy {
             FsyncPolicy::Always => {
                 self.writer.flush()?;
@@ -147,7 +171,9 @@ impl AofWriter {
                 self.dirty = false;
             }
             FsyncPolicy::EverySec => {
-                if self.last_sync.elapsed() >= Duration::from_secs(1) {
+                if (self.commands_appended & 4095) == 0
+                    && self.last_sync.elapsed() >= Duration::from_secs(1)
+                {
                     self.writer.flush()?;
                     self.writer.get_ref().sync_data()?;
                     self.last_sync = Instant::now();
@@ -157,6 +183,16 @@ impl AofWriter {
             FsyncPolicy::No => {}
         }
         Ok(())
+    }
+
+    /// Appends a pre-encoded RESP multibulk frame directly to the buffered AOF
+    /// stream and applies the configured [`FsyncPolicy`].
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on write, flush, or fsync failure.
+    pub fn append_raw(&mut self, encoded: &[u8]) -> Result<(), AofError> {
+        self.append_raw_buffered(encoded)?;
+        self.apply_fsync_policy()
     }
 
     /// Appends a batch of commands in one buffered write, applying the

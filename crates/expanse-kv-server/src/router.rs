@@ -1,9 +1,10 @@
 //! RESP2/RESP3 command router, per-connection state (`MULTI`/`EXEC`, `AUTH`,
 //! `HELLO`), and AOF persistence integration (`docs/PRD.md` §4.2, §7 Phase 3).
 
+use std::collections::BTreeMap;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use expanse_kv_core::resp::{
     encode_array_header, encode_bulk_string, encode_integer, encode_null, encode_null_bulk,
@@ -12,7 +13,9 @@ use expanse_kv_core::resp::{
 use expanse_kv_engine::{
     Engine, EngineError, EngineReader, KeyType, LexBound, ScoreBound, SetOptions,
 };
-use expanse_kv_persist::aof::{AofWriter, FsyncPolicy, replay_aof, rewrite_aof_atomic};
+use expanse_kv_persist::aof::{
+    AofWriter, FsyncPolicy, encode_aof_command, replay_aof, rewrite_aof_atomic,
+};
 use expanse_kv_persist::snapshot::{SnapshotRecord, load_snapshot, save_snapshot_atomic};
 
 fn encode_map_header(len: usize, out: &mut Vec<u8>) {
@@ -131,8 +134,143 @@ enum TxGuard<'a> {
     Write { _guard: TxWriteGuard<'a> },
 }
 
+/// Number of cache-line-padded per-key AOF ordering stripes.
+/// Power of two so `fnv1a_64(key) & (AOF_KEY_STRIPES - 1)` is a single bitmask.
+const AOF_KEY_STRIPES: usize = 64;
+
+/// Striped per-key mutex array enforcing exact `apply order == AOF append order`
+/// for concurrent single-key and multi-key mutations without serializing writes
+/// to distinct keys under the global `aof_mutex`.
+///
+/// Global deadlock-free lock hierarchy:
+/// `tx_gate -> aof_key_locks[0..63] (ascending) -> aof_mutex -> shard mutation_lock`.
+pub struct AofKeyGate {
+    stripes: [CachePadded<Mutex<()>>; AOF_KEY_STRIPES],
+}
+
+enum AofKeyGuard<'a> {
+    None,
+    Single { _guard: MutexGuard<'a, ()> },
+    Multi { _guards: Vec<MutexGuard<'a, ()>> },
+}
+
+#[inline]
+fn aof_key_stripe(key: &[u8]) -> usize {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in key {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    (h as usize) & (AOF_KEY_STRIPES - 1)
+}
+
+impl AofKeyGate {
+    /// Creates a new 64-stripe [`AofKeyGate`].
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            stripes: std::array::from_fn(|_| CachePadded(Mutex::new(()))),
+        }
+    }
+
+    #[inline]
+    fn lock_single(&self, key: &[u8]) -> AofKeyGuard<'_> {
+        let idx = aof_key_stripe(key);
+        AofKeyGuard::Single {
+            _guard: self.stripes[idx].0.lock().expect("aof key stripe poisoned"),
+        }
+    }
+
+    fn lock_multi(&self, keys: &[&[u8]]) -> AofKeyGuard<'_> {
+        let mut idxs: Vec<usize> = keys.iter().map(|k| aof_key_stripe(k)).collect();
+        idxs.sort_unstable();
+        idxs.dedup();
+        if idxs.len() == 1 {
+            return AofKeyGuard::Single {
+                _guard: self.stripes[idxs[0]]
+                    .0
+                    .lock()
+                    .expect("aof key stripe poisoned"),
+            };
+        }
+        let mut guards = Vec::with_capacity(idxs.len());
+        for idx in idxs {
+            guards.push(self.stripes[idx].0.lock().expect("aof key stripe poisoned"));
+        }
+        AofKeyGuard::Multi { _guards: guards }
+    }
+}
+
+impl Default for AofKeyGate {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 type AofPreAppendHook = std::sync::Arc<dyn Fn(&[&[u8]]) + Send + Sync>;
+
+/// Sequenced AOF commit state pairing [`AofWriter`] with a small reorder
+/// buffer so mutations execute in parallel across [`AofKeyGate`] stripes while
+/// emitting to the single AOF stream in strict pre-visibility global sequence
+/// order (preserving both same-key and cross-key causal order, plus coalesced
+/// group commit under [`FsyncPolicy::Always`]).
+pub struct AofCommitState {
+    writer: AofWriter,
+    next_emit_seq: u64,
+    pending: BTreeMap<u64, Option<Vec<u8>>>,
+    waiter_results: BTreeMap<u64, Result<(), String>>,
+}
+
+impl AofCommitState {
+    fn new(writer: AofWriter) -> Self {
+        Self {
+            writer,
+            next_emit_seq: 0,
+            pending: BTreeMap::new(),
+            waiter_results: BTreeMap::new(),
+        }
+    }
+}
+
+/// RAII sequence ticket issued after acquiring [`AofKeyGate`] and before the
+/// engine mutation becomes visible. Dropping an uncommitted ticket skips its
+/// sequence slot so concurrent waiters never stall on no-op or errored commands.
+struct AofSeqTicket<'a> {
+    state: &'a ServerState,
+    seq: Option<u64>,
+}
+
+impl<'a> AofSeqTicket<'a> {
+    #[inline]
+    fn none(state: &'a ServerState) -> Self {
+        Self { state, seq: None }
+    }
+
+    #[inline]
+    fn acquire(state: &'a ServerState) -> Self {
+        let seq = state.aof_next_seq.fetch_add(1, Ordering::AcqRel);
+        Self {
+            state,
+            seq: Some(seq),
+        }
+    }
+
+    fn commit(mut self, args: &[&[u8]], encode_buf: &mut Vec<u8>) -> Result<(), String> {
+        let Some(seq) = self.seq.take() else {
+            return Ok(());
+        };
+        self.state.commit_aof_ordered(seq, Some((args, encode_buf)))
+    }
+}
+
+impl Drop for AofSeqTicket<'_> {
+    fn drop(&mut self) {
+        if let Some(seq) = self.seq.take() {
+            let _skip = self.state.commit_aof_ordered(seq, None);
+        }
+    }
+}
 
 /// Shared server state accessed concurrently by all client connections.
 pub struct ServerState {
@@ -142,15 +280,23 @@ pub struct ServerState {
     pub metrics: ServerMetrics,
     /// Optional password required before executing commands.
     pub requirepass: Option<Vec<u8>>,
-    /// Optional Append-Only File writer protected by a mutex.
-    pub aof: Option<Mutex<AofWriter>>,
+    /// Optional sequenced Append-Only File commit state protected by a mutex.
+    pub aof: Option<Mutex<AofCommitState>>,
+    /// Condition variable waking ordered AOF waiters once their sequence slot
+    /// has been emitted (and fsynced under `FsyncPolicy::Always`).
+    pub aof_cond: Condvar,
+    /// Monotonic pre-visibility sequence counter for ordered AOF emission.
+    pub aof_next_seq: AtomicU64,
     /// Configured AOF fsync policy (used when reopening after `BGREWRITEAOF`).
     pub aof_fsync: FsyncPolicy,
     /// Optional snapshot path.
     pub snapshot_path: Option<PathBuf>,
     /// Striped reader-writer gate providing linearizable isolation for
-    /// `MULTI`/`EXEC`, `MSET`, and `BGREWRITEAOF` against concurrent commands.
+    /// `MULTI`/`EXEC`, `MSET`, `FLUSHDB`, `FLUSHALL`, and `BGREWRITEAOF`.
     pub tx_gate: StripedTxGate,
+    /// 64-stripe per-key ordering gate held across engine mutation and AOF
+    /// append when AOF logging is enabled.
+    pub aof_key_gate: AofKeyGate,
     /// Test-only deterministic hook invoked immediately before `append_aof`
     /// to test apply-order vs AOF-append-order races.
     #[cfg(test)]
@@ -170,9 +316,12 @@ impl ServerState {
             metrics: ServerMetrics::default(),
             requirepass: None,
             aof: None,
+            aof_cond: Condvar::new(),
+            aof_next_seq: AtomicU64::new(0),
             aof_fsync: config.fsync_policy,
             snapshot_path: None,
             tx_gate: StripedTxGate::new(),
+            aof_key_gate: AofKeyGate::new(),
             #[cfg(test)]
             aof_pre_append_hook: None,
         };
@@ -265,7 +414,7 @@ impl ServerState {
                 }
                 let writer = AofWriter::open(path, config.fsync_policy)
                     .map_err(|e| format!("failed to open AOF `{}`: {e}", path.display()))?;
-                Some(Mutex::new(writer))
+                Some(Mutex::new(AofCommitState::new(writer)))
             }
             None => None,
         };
@@ -275,9 +424,12 @@ impl ServerState {
             metrics: ServerMetrics::default(),
             requirepass: config.requirepass.as_ref().map(|s| s.as_bytes().to_vec()),
             aof,
+            aof_cond: Condvar::new(),
+            aof_next_seq: AtomicU64::new(0),
             aof_fsync: config.fsync_policy,
             snapshot_path: config.snapshot_path.clone(),
             tx_gate: StripedTxGate::new(),
+            aof_key_gate: AofKeyGate::new(),
             #[cfg(test)]
             aof_pre_append_hook: None,
         })
@@ -290,7 +442,7 @@ impl ServerState {
             && let Some(aof_mutex) = &self.aof
             && let Ok(mut guard) = aof_mutex.lock()
         {
-            let _sync_res = guard.sync_if_dirty();
+            let _sync_res = guard.writer.sync_if_dirty();
         }
     }
 
@@ -405,7 +557,7 @@ impl ServerState {
         let mut guard = aof_mutex
             .lock()
             .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
-        let target_path = guard.path().to_path_buf();
+        let target_path = guard.writer.path().to_path_buf();
         let now_ms = self.engine.now_ms();
         let _written = rewrite_aof_atomic(&target_path, |sink| {
             let mut cursor: Option<Vec<u8>> = None;
@@ -465,7 +617,7 @@ impl ServerState {
         })
         .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
 
-        *guard = AofWriter::open(&target_path, self.aof_fsync)
+        guard.writer = AofWriter::open(&target_path, self.aof_fsync)
             .map_err(|e| format!("ERR failed to reopen rewritten AOF: {e}"))?;
         Ok(())
     }
@@ -480,6 +632,7 @@ impl ServerState {
                 .lock()
                 .map_err(|_| "AOF mutex poisoned".to_string())?;
             guard
+                .writer
                 .flush_and_sync()
                 .map_err(|e| format!("AOF flush failed: {e}"))?;
         }
@@ -533,16 +686,19 @@ impl ServerState {
                 b"SET" => {
                     let _rg = self.tx_gate.read(conn.worker_stripe);
                     let reply_start = out.len();
-                    // Hold aof_mutex across both engine mutation and AOF append
-                    // (lock order: tx_gate -> aof_mutex -> shard mutation_lock)
-                    // so concurrent mutations always log in exact apply order.
-                    let mut aof_guard = match self.lock_aof_for_write(true) {
-                        Ok(g) => g,
-                        Err(e) => {
-                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            encode_simple_error(e.as_bytes(), out);
-                            return;
-                        }
+                    // Hold this key's AOF stripe and assign a pre-visibility
+                    // global sequence ticket BEFORE engine mutation so both
+                    // same-key apply order and cross-key causal order are
+                    // preserved without serializing distinct-key mutations.
+                    let _key_guard = if self.aof.is_some() && args.len() >= 2 {
+                        self.aof_key_gate.lock_single(args[1])
+                    } else {
+                        AofKeyGuard::None
+                    };
+                    let seq_ticket = if self.aof.is_some() {
+                        AofSeqTicket::acquire(self)
+                    } else {
+                        AofSeqTicket::none(self)
                     };
                     let mutated = self.handle_set(args, conn.resp3, reader, out);
                     if mutated {
@@ -550,9 +706,7 @@ impl ServerState {
                         if let Some(ref hook) = self.aof_pre_append_hook {
                             hook(args);
                         }
-                        if let Some(ref mut guard) = aof_guard
-                            && let Err(e) = self.append_aof_locked(guard, args)
-                        {
+                        if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
                             out.truncate(reply_start);
                             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                             encode_simple_error(e.as_bytes(), out);
@@ -617,49 +771,138 @@ impl ServerState {
         self.dispatch_direct(args, conn, reader, out, true);
     }
 
-    /// Acquires the AOF mutex prior to applying a mutating command when AOF
-    /// logging is enabled.
+    /// Commits (or skips, when `payload` is `None`) global sequence slot `seq`
+    /// in strict ascending order into the single AOF file.
     ///
-    /// Global lock hierarchy: `tx_gate -> aof_mutex -> shard mutation_lock`.
-    /// Read-only commands and `active_expire_cycle` never acquire `aof_mutex`.
-    /// Passive/active TTL expiry deletes and `maxmemory` eviction deletes are
-    /// not logged to the AOF (TTL expiry is persisted via absolute `PXAT` /
-    /// `PEXPIREAT` timestamps; eviction remains in-memory only).
-    fn lock_aof_for_write(
-        &self,
-        log_aof: bool,
-    ) -> Result<Option<MutexGuard<'_, AofWriter>>, String> {
-        if log_aof && let Some(aof_mutex) = &self.aof {
-            let guard = aof_mutex
-                .lock()
-                .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
-            return Ok(Some(guard));
-        }
-        Ok(None)
-    }
-
-    /// Appends an already-applied mutating command while holding `aof_mutex`.
+    /// Pre-encodes the RESP frame outside `aof_mutex`. When `seq == next_emit_seq`,
+    /// writes `seq` plus any contiguous ready entries from `pending`, applies
+    /// the configured [`FsyncPolicy`] once for the coalesced batch (group commit
+    /// under `FsyncPolicy::Always`), and wakes waiting threads. When
+    /// `seq > next_emit_seq`, stashes `seq` in `pending` and waits on
+    /// `self.aof_cond` until `seq` has been emitted and synced.
+    ///
+    /// Global deadlock-free lock hierarchy:
+    /// `tx_gate -> aof_key_locks[0..63] (ascending) -> aof_mutex -> shard mutation_lock`.
+    /// Because `aof_next_seq` is always acquired *after* `aof_key_locks`, a
+    /// thread with a lower sequence number already holds all of its key stripes
+    /// and can never block on a higher-sequence thread's key stripes.
     ///
     /// On I/O failure, the caller truncates the client reply and returns an
     /// error; the already-applied in-memory mutation is not rolled back
     /// (append-after-apply semantics; a subsequent rewrite or restart
-    /// reconciles state).
-    fn append_aof_locked(&self, guard: &mut AofWriter, args: &[&[u8]]) -> Result<(), String> {
-        let rewritten = rewrite_relative_ttl_for_aof(args, self.engine.now_ms());
-        if let Some(ref owned) = rewritten {
-            let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
-            guard
-                .append(&refs)
-                .map_err(|e| format!("ERR AOF append failed: {e}"))?;
+    /// reconciles state). Passive/active TTL expiry deletes and `maxmemory`
+    /// eviction deletes are not logged to the AOF (TTL expiry is persisted via
+    /// absolute `PXAT`/`PEXPIREAT` timestamps; eviction remains in-memory only).
+    fn commit_aof_ordered(
+        &self,
+        seq: u64,
+        payload: Option<(&[&[u8]], &mut Vec<u8>)>,
+    ) -> Result<(), String> {
+        let Some(aof_mutex) = &self.aof else {
+            return Ok(());
+        };
+        let encoded_opt: Option<&[u8]> = if let Some((args, encode_buf)) = payload {
+            let rewritten = rewrite_relative_ttl_for_aof(args, self.engine.now_ms());
+            encode_buf.clear();
+            if let Some(ref owned) = rewritten {
+                let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+                encode_aof_command(&refs, encode_buf);
+            } else {
+                encode_aof_command(args, encode_buf);
+            }
+            Some(encode_buf.as_slice())
         } else {
-            guard
-                .append(args)
-                .map_err(|e| format!("ERR AOF append failed: {e}"))?;
+            None
+        };
+
+        let mut st = aof_mutex
+            .lock()
+            .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+
+        if seq != st.next_emit_seq {
+            st.pending.insert(seq, encoded_opt.map(<[u8]>::to_vec));
+            while st.next_emit_seq <= seq {
+                st = self
+                    .aof_cond
+                    .wait(st)
+                    .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+            }
+            return st.waiter_results.remove(&seq).unwrap_or(Ok(()));
         }
-        self.metrics
-            .aof_appends_total
-            .fetch_add(1, Ordering::Relaxed);
-        Ok(())
+
+        // Fast path: our sequence is next in line. Emit ourselves + drain any
+        // contiguous ready waiters in one coalesced batch.
+        let mut wrote_any = false;
+        let mut appended_count = 0u64;
+        let mut own_result = Ok(());
+        if let Some(bytes) = encoded_opt {
+            match st.writer.append_raw_buffered(bytes) {
+                Ok(()) => {
+                    wrote_any = true;
+                    appended_count += 1;
+                }
+                Err(e) => {
+                    own_result = Err(format!("ERR AOF append failed: {e}"));
+                }
+            }
+        }
+        st.next_emit_seq = seq + 1;
+
+        let mut drained_seqs: Vec<(u64, Result<(), String>)> = Vec::new();
+        loop {
+            let cur_seq = st.next_emit_seq;
+            let Some(next_payload) = st.pending.remove(&cur_seq) else {
+                break;
+            };
+            let res = if let Some(bytes) = next_payload {
+                match st.writer.append_raw_buffered(&bytes) {
+                    Ok(()) => {
+                        wrote_any = true;
+                        appended_count += 1;
+                        Ok(())
+                    }
+                    Err(e) => Err(format!("ERR AOF append failed: {e}")),
+                }
+            } else {
+                Ok(())
+            };
+            drained_seqs.push((cur_seq, res));
+            st.next_emit_seq = cur_seq + 1;
+        }
+
+        let sync_res = if wrote_any {
+            st.writer
+                .apply_fsync_policy()
+                .map_err(|e| format!("ERR AOF append failed: {e}"))
+        } else {
+            Ok(())
+        };
+
+        if appended_count > 0 {
+            self.metrics
+                .aof_appends_total
+                .fetch_add(appended_count, Ordering::Relaxed);
+        }
+
+        if own_result.is_ok()
+            && let Err(ref e) = sync_res
+        {
+            own_result = Err(e.clone());
+        }
+
+        if !drained_seqs.is_empty() {
+            for (dseq, mut dres) in drained_seqs {
+                if dres.is_ok()
+                    && let Err(ref e) = sync_res
+                {
+                    dres = Err(e.clone());
+                }
+                st.waiter_results.insert(dseq, dres);
+            }
+            self.aof_cond.notify_all();
+        }
+
+        own_result
     }
 
     fn dispatch_direct(
@@ -694,11 +937,12 @@ impl ServerState {
         // hold it across both the engine operation and the trailing AOF append:
         // - Inside EXEC (`in_tx`), the outer EXEC already holds an exclusive write guard.
         // - `BGREWRITEAOF` acquires its own exclusive write guard in `rewrite_aof_inner`.
-        // - `MSET` acquires an exclusive write guard for multi-key atomicity + AOF.
+        // - `MSET`, `FLUSHDB`, and `FLUSHALL` acquire an exclusive write guard so
+        //   multi-key / whole-db mutations stay strictly ordered against every key.
         // - All other commands acquire this worker's cache-padded read stripe.
         let _tx_guard = if in_tx || cmd == b"BGREWRITEAOF" {
             TxGuard::None
-        } else if cmd == b"MSET" {
+        } else if matches!(cmd, b"MSET" | b"FLUSHDB" | b"FLUSHALL") {
             TxGuard::Write {
                 _guard: self.tx_gate.write(),
             }
@@ -708,20 +952,34 @@ impl ServerState {
             }
         };
 
-        // Hold aof_mutex across both engine mutation and trailing AOF append
-        // for every mutating command (lock order: tx_gate -> aof_mutex ->
-        // shard mutation_lock) so concurrent mutations log in exact apply order.
-        let mut aof_guard = if log_aof && is_mutating_command(cmd) {
-            match self.lock_aof_for_write(true) {
-                Ok(g) => g,
-                Err(e) => {
-                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(e.as_bytes(), out);
-                    return;
-                }
+        // Hold per-key AOF stripe lock(s) across both engine mutation and
+        // trailing AOF append when AOF logging is enabled (lock order:
+        // tx_gate -> aof_key_locks[0..63] ascending -> aof_mutex).
+        // Commands already holding tx_gate.write() (in_tx, MSET, FLUSHDB,
+        // FLUSHALL) are globally exclusive and skip per-key stripe locks.
+        let _key_guard = if log_aof
+            && self.aof.is_some()
+            && !in_tx
+            && is_mutating_command(cmd)
+            && !matches!(cmd, b"MSET" | b"FLUSHDB" | b"FLUSHALL")
+            && args.len() >= 2
+        {
+            if matches!(cmd, b"DEL" | b"UNLINK") && args.len() > 2 {
+                self.aof_key_gate.lock_multi(&args[1..])
+            } else {
+                self.aof_key_gate.lock_single(args[1])
             }
         } else {
-            None
+            AofKeyGuard::None
+        };
+
+        // Acquire pre-visibility global AOF sequence ticket *after* key stripe
+        // lock(s) and *before* mutating engine state. Dropping an uncommitted
+        // ticket automatically skips its slot so waiters never hang.
+        let seq_ticket = if log_aof && self.aof.is_some() && is_mutating_command(cmd) {
+            AofSeqTicket::acquire(self)
+        } else {
+            AofSeqTicket::none(self)
         };
 
         match cmd {
@@ -1429,9 +1687,7 @@ impl ServerState {
             if let Some(ref hook) = self.aof_pre_append_hook {
                 hook(args);
             }
-            if let Some(ref mut guard) = aof_guard
-                && let Err(e) = self.append_aof_locked(guard, args)
-            {
+            if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
                 out.truncate(reply_start);
                 self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                 encode_simple_error(e.as_bytes(), out);
@@ -1940,6 +2196,8 @@ pub struct ConnState {
     pub should_close: bool,
     /// Worker stripe index used for [`StripedTxGate`] read locks.
     pub worker_stripe: usize,
+    /// Reusable buffer for pre-encoding AOF RESP frames outside `aof_mutex`.
+    pub aof_encode_buf: Vec<u8>,
 }
 
 impl ConnState {
@@ -1955,6 +2213,7 @@ impl ConnState {
             client_name: None,
             should_close: false,
             worker_stripe: 0,
+            aof_encode_buf: Vec::new(),
         }
     }
 }
@@ -2401,6 +2660,150 @@ mod tests {
             None,
             vec![b"SET".to_vec(), b"k".to_vec(), b"v1".to_vec()],
             vec![b"PEXPIREAT".to_vec(), b"k".to_vec(), b"1".to_vec()],
+        );
+    }
+
+    #[test]
+    fn aof_append_order_matches_apply_order_for_multi_key_commands() {
+        // 1. Multi-key DEL (k_other, k) vs concurrent SET k
+        run_race_case(
+            "multi_del_vs_set",
+            Some((b"k", b"init")),
+            vec![b"DEL".to_vec(), b"k_other".to_vec(), b"k".to_vec()],
+            vec![b"SET".to_vec(), b"k".to_vec(), b"after_del".to_vec()],
+        );
+        // 2. Concurrent SET k vs multi-key DEL (k_other, k)
+        run_race_case(
+            "set_vs_multi_del",
+            None,
+            vec![b"SET".to_vec(), b"k".to_vec(), b"before_del".to_vec()],
+            vec![b"DEL".to_vec(), b"k_other".to_vec(), b"k".to_vec()],
+        );
+        // 3. MSET (k_other, x, k, v1) vs concurrent SET k v2
+        run_race_case(
+            "mset_vs_set",
+            None,
+            vec![
+                b"MSET".to_vec(),
+                b"k_other".to_vec(),
+                b"x".to_vec(),
+                b"k".to_vec(),
+                b"v1".to_vec(),
+            ],
+            vec![b"SET".to_vec(), b"k".to_vec(), b"v2".to_vec()],
+        );
+        // 4. SET k v1 vs concurrent FLUSHDB
+        run_race_case(
+            "set_vs_flushdb",
+            None,
+            vec![b"SET".to_vec(), b"k".to_vec(), b"v1".to_vec()],
+            vec![b"FLUSHDB".to_vec()],
+        );
+    }
+
+    #[test]
+    fn aof_cross_key_causal_order_preserved_under_concurrent_writes() {
+        // Choose two keys guaranteed to land on distinct AOF key stripes.
+        let key_a = b"causal_key_a".as_slice();
+        let mut key_b_owned = b"causal_key_b_0".to_vec();
+        let stripe_a = aof_key_stripe(key_a);
+        for i in 0..1000u32 {
+            let candidate = format!("causal_key_b_{i}").into_bytes();
+            if aof_key_stripe(&candidate) != stripe_a {
+                key_b_owned = candidate;
+                break;
+            }
+        }
+        assert_ne!(aof_key_stripe(key_a), aof_key_stripe(&key_b_owned));
+
+        let tmp_dir =
+            std::env::temp_dir().join(format!("expanse-kv-aof-causal-{}", std::process::id()));
+        if tmp_dir.exists() {
+            std::fs::remove_dir_all(&tmp_dir).unwrap();
+        }
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let aof_path = tmp_dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+
+        let a_applied = Arc::new(AtomicBool::new(false));
+        let b_done = Arc::new(AtomicBool::new(false));
+        let a_applied_hook = Arc::clone(&a_applied);
+        let b_done_hook = Arc::clone(&b_done);
+        state.aof_pre_append_hook = Some(Arc::new(move |args: &[&[u8]]| {
+            if args.len() == 3 && args[0] == b"SET" && args[1] == key_a {
+                a_applied_hook.store(true, Ordering::Release);
+                for _ in 0..50_000 {
+                    if b_done_hook.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }));
+
+        let state = Arc::new(state);
+        let st_a = Arc::clone(&state);
+        let st_b = Arc::clone(&state);
+        let a_applied_b = Arc::clone(&a_applied);
+        let b_done_b = Arc::clone(&b_done);
+        let key_b_thread = key_b_owned.clone();
+
+        let t_a = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            conn.worker_stripe = 0;
+            let mut reader = st_a.engine.reader();
+            let mut out = Vec::new();
+            st_a.handle_command(&[b"SET", key_a, b"1"], &mut conn, &mut reader, &mut out);
+            assert_eq!(out, b"+OK\r\n");
+        });
+
+        let t_b = std::thread::spawn(move || {
+            while !a_applied_b.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let mut conn = ConnState::new(true);
+            conn.worker_stripe = 1;
+            let mut reader = st_b.engine.reader();
+            let mut out = Vec::new();
+            // Client 2 reads key_a (sees "1" before Client 1 appends!) then writes key_b.
+            st_b.handle_command(&[b"GET", key_a], &mut conn, &mut reader, &mut out);
+            assert_eq!(out, b"$1\r\n1\r\n");
+            out.clear();
+            st_b.handle_command(
+                &[b"SET", &key_b_thread, b"1"],
+                &mut conn,
+                &mut reader,
+                &mut out,
+            );
+            assert_eq!(out, b"+OK\r\n");
+            b_done_b.store(true, Ordering::Release);
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        state.flush_aof().unwrap();
+        drop(state);
+
+        let raw = std::fs::read(&aof_path).unwrap();
+        let pos_a = raw
+            .windows(key_a.len())
+            .position(|w| w == key_a)
+            .expect("key_a missing from AOF");
+        let pos_b = raw
+            .windows(key_b_owned.len())
+            .position(|w| w == key_b_owned.as_slice())
+            .expect("key_b missing from AOF");
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+
+        assert!(
+            pos_a < pos_b,
+            "cross-key causal violation: key_b (offset {pos_b}) logged before key_a (offset {pos_a})"
         );
     }
 }
