@@ -85,12 +85,12 @@ and TLS 1.3), indexed by the
     and cross-key causal prefix ordering.
   - **Current AOF semantics & Redis differences (full details in
     [`docs/PRD.md`](docs/PRD.md) §4):**
-    - Only `fsync=always` guarantees survival of acknowledged writes across
-      process `SIGKILL`. Under `fsync=everysec` and `fsync=no`, bytes wait in a
-      256 KiB user-space `BufWriter` (unlike Redis/Valkey, which `write(2)` to
-      the OS page cache before replying), so a process kill — not just power
-      loss — can lose up to ~1 s of acknowledged writes under `everysec` and an
-      unbounded window under `no`.
+    - All three AOF policies (`always`, `everysec`, `no`) flush acknowledged
+      frames to the OS page cache (`write(2)`) before replying (coalesced per
+      commit batch), so a process `SIGKILL` loses zero acknowledged writes
+      (matching Redis/Valkey). Only `fsync=always` calls `sync_data()` before
+      every reply for power-loss durability; `everysec` fsyncs at most once per
+      second, and `no` leaves disk flushing to the OS.
     - On a failed AOF append or sync, the client receives an error, the
       in-memory mutation stays applied, and the AOF latches a faulted state so
       no subsequent writes append past a gap or partial frame (reads remain
