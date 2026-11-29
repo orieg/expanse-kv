@@ -14,10 +14,11 @@ use expanse_kv_engine::{
     Engine, EngineError, EngineReader, KeyType, LexBound, ScoreBound, SetOptions,
 };
 use expanse_kv_persist::aof::{
-    AofWriter, FsyncPolicy, encode_aof_command, is_aof_mutating_command, replay_aof,
+    AofError, AofWriter, FsyncPolicy, encode_aof_command, is_aof_mutating_command, replay_aof,
     rewrite_aof_atomic_and_open,
 };
 use expanse_kv_persist::snapshot::{SnapshotRecord, load_snapshot, save_snapshot_atomic};
+use expanse_kv_persist::sync_parent_dir;
 
 fn encode_map_header(len: usize, out: &mut Vec<u8>) {
     out.extend_from_slice(format!("%{len}\r\n").as_bytes());
@@ -462,6 +463,16 @@ impl ServerState {
                     let _stats = replay_aof(path, true, |cmd| {
                         sink.clear();
                         temp.dispatch_direct(cmd, &mut replay_state, &mut reader, &mut sink, false);
+                        if sink.starts_with(b"-") {
+                            let err_line = sink
+                                .split(|&b| b == b'\r' || b == b'\n')
+                                .next()
+                                .unwrap_or(&sink);
+                            return Err(format!(
+                                "replayed AOF command returned error: {}",
+                                String::from_utf8_lossy(err_line)
+                            ));
+                        }
                         Ok(())
                     })
                     .map_err(|e| format!("failed to replay AOF `{}`: {e}", path.display()))?;
@@ -645,13 +656,25 @@ impl ServerState {
                         let pttl = self.engine.pttl(&key);
                         match ktype {
                             KeyType::String => {
-                                if let Ok(Some(val)) = self.engine.get(&key) {
+                                if let Some(val) = self.engine.get(&key).map_err(|e| {
+                                    AofError::Apply(format!(
+                                        "engine read error during AOF rewrite: {e}"
+                                    ))
+                                })? {
                                     sink.write_command(&[b"SET", &key, &val])?;
                                 }
                             }
                             KeyType::Hash => {
                                 let mut hcur: Option<Vec<u8>> = None;
-                                while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
+                                loop {
+                                    let hp = self
+                                        .engine
+                                        .hscan(&key, hcur.as_deref(), 256)
+                                        .map_err(|e| {
+                                            AofError::Apply(format!(
+                                                "engine hscan error during AOF rewrite: {e}"
+                                            ))
+                                        })?;
                                     for (f, v) in hp.items {
                                         sink.write_command(&[b"HSET", &key, &f, &v])?;
                                     }
@@ -662,24 +685,28 @@ impl ServerState {
                                 }
                             }
                             KeyType::ZSet => {
-                                if let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) {
-                                    for (m, s) in items {
-                                        let s_str = format_score(s);
-                                        sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
-                                    }
+                                let items = self
+                                    .engine
+                                    .zrange_by_rank(&key, 0, -1, false)
+                                    .map_err(|e| {
+                                        AofError::Apply(format!(
+                                            "engine zrange error during AOF rewrite: {e}"
+                                        ))
+                                    })?;
+                                for (m, s) in items {
+                                    let s_str = format_score(s);
+                                    sink.write_command(&[b"ZADD", &key, s_str.as_bytes(), &m])?;
                                 }
                             }
                             KeyType::Bitmap => {
-                                if let Ok(bits) = self.engine.bitmap_set_offsets(&key) {
-                                    for off in bits {
-                                        let off_s = off.to_string();
-                                        sink.write_command(&[
-                                            b"SETBIT",
-                                            &key,
-                                            off_s.as_bytes(),
-                                            b"1",
-                                        ])?;
-                                    }
+                                let bits = self.engine.bitmap_set_offsets(&key).map_err(|e| {
+                                    AofError::Apply(format!(
+                                        "engine bitmap error during AOF rewrite: {e}"
+                                    ))
+                                })?;
+                                for off in bits {
+                                    let off_s = off.to_string();
+                                    sink.write_command(&[b"SETBIT", &key, off_s.as_bytes(), b"1"])?;
                                 }
                             }
                         }
@@ -701,8 +728,15 @@ impl ServerState {
         // `guard.writer` never stays attached to the unlinked old inode.
         guard.writer = new_writer;
 
-        // Any error occurring after the atomic rename must latch the AOF fault
-        // state so subsequent writes never succeed on an unverified log.
+        // Fsync the parent directory so the atomic rename is durable across
+        // power loss; any post-rename error latches the AOF fault state so
+        // subsequent writes never succeed on an unverified log.
+        if let Err(e) = sync_parent_dir(&target_path) {
+            let msg = format!("ERR AOF rewrite parent-dir sync failed: {e}");
+            guard.faulted = Some(msg.clone());
+            self.aof_faulted.store(true, Ordering::Release);
+            return Err(msg);
+        }
         #[cfg(test)]
         if let Some(ref hook) = self.aof_io_fault_hook
             && let Err(e) = hook(AofIoOp::PostRename, &target_path, &[])
@@ -3984,6 +4018,55 @@ mod tests {
             Some(b"hv1".to_vec())
         );
         drop(legacy_state);
+
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+
+    #[test]
+    fn aof_replay_fails_startup_on_command_error() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("expanse-kv-aof-replay-err-{}", std::process::id()));
+        if tmp_dir.exists() {
+            std::fs::remove_dir_all(&tmp_dir).unwrap();
+        }
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        // 1. WRONGTYPE error during replay must fail startup loudly.
+        let wt_aof = tmp_dir.join("wrongtype.aof");
+        let mut raw = Vec::new();
+        encode_aof_command(&[b"SET", b"k1", b"v1"], &mut raw);
+        encode_aof_command(&[b"HSET", b"k1", b"f", b"v"], &mut raw);
+        std::fs::write(&wt_aof, &raw).unwrap();
+        let wt_cfg = ServerConfig {
+            aof_path: Some(wt_aof),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let wt_err = ServerState::from_config(&wt_cfg)
+            .err()
+            .expect("AOF replay must fail when a command returns WRONGTYPE");
+        assert!(
+            wt_err.contains("WRONGTYPE"),
+            "expected WRONGTYPE in replay error, got: {wt_err}"
+        );
+
+        // 2. Unknown command during replay must fail startup loudly.
+        let unk_aof = tmp_dir.join("unknown.aof");
+        let mut raw2 = Vec::new();
+        encode_aof_command(&[b"NO_SUCH_CMD", b"a", b"b"], &mut raw2);
+        std::fs::write(&unk_aof, &raw2).unwrap();
+        let unk_cfg = ServerConfig {
+            aof_path: Some(unk_aof),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let unk_err = ServerState::from_config(&unk_cfg)
+            .err()
+            .expect("AOF replay must fail on unknown command");
+        assert!(
+            unk_err.contains("unknown command"),
+            "expected unknown command in replay error, got: {unk_err}"
+        );
 
         std::fs::remove_dir_all(&tmp_dir).unwrap();
     }
