@@ -118,17 +118,68 @@ fn write_fixed_dec(mut v: u64, dst: &mut [u8]) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyShape {
+    Prefix37,
+    Seq8,
+    Seq16,
+    Seq24,
+}
+
+impl KeyShape {
+    fn parse(s: &str) -> Self {
+        match s {
+            "prefix37" => Self::Prefix37,
+            "seq8" => Self::Seq8,
+            "seq16" => Self::Seq16,
+            "seq24" => Self::Seq24,
+            other => panic!("unknown key-shape `{other}`"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Prefix37 => "prefix37",
+            Self::Seq8 => "seq8",
+            Self::Seq16 => "seq16",
+            Self::Seq24 => "seq24",
+        }
+    }
+}
+
 #[inline]
-fn format_key(id: u64, out: &mut Vec<u8>) {
-    // Exact 37-byte key: "org:0000:user:000000:session:00000000"
+fn format_key_shape(shape: KeyShape, id: u64, out: &mut Vec<u8>) {
     out.clear();
-    let mut buf = *b"org:0000:user:000000:session:00000000";
-    let org = id % 64;
-    let user = (id / 64) % 4096;
-    write_fixed_dec(org, &mut buf[4..8]);
-    write_fixed_dec(user, &mut buf[14..20]);
-    write_fixed_dec(id, &mut buf[29..37]);
-    out.extend_from_slice(&buf);
+    match shape {
+        KeyShape::Prefix37 => {
+            // Exact 37-byte key: "org:0000:user:000000:session:00000000"
+            let mut buf = *b"org:0000:user:000000:session:00000000";
+            let org = id % 64;
+            let user = (id / 64) % 4096;
+            write_fixed_dec(org, &mut buf[4..8]);
+            write_fixed_dec(user, &mut buf[14..20]);
+            write_fixed_dec(id, &mut buf[29..37]);
+            out.extend_from_slice(&buf);
+        }
+        KeyShape::Seq8 => {
+            // Exact 8-byte sequential decimal key: "00000000"
+            let mut buf = *b"00000000";
+            write_fixed_dec(id, &mut buf);
+            out.extend_from_slice(&buf);
+        }
+        KeyShape::Seq16 => {
+            // Exact 16-byte sequential key: "key:000000000000"
+            let mut buf = *b"key:000000000000";
+            write_fixed_dec(id, &mut buf[4..16]);
+            out.extend_from_slice(&buf);
+        }
+        KeyShape::Seq24 => {
+            // Exact 24-byte sequential key: "key:seq:0000000000000000"
+            let mut buf = *b"key:seq:0000000000000000";
+            write_fixed_dec(id, &mut buf[8..24]);
+            out.extend_from_slice(&buf);
+        }
+    }
 }
 
 #[inline]
@@ -345,7 +396,14 @@ fn read_loadavg_1m() -> Option<f64> {
     None
 }
 
-fn populate(host: &str, ports: &[u16], n_keys: u64, conns: usize, val_len: usize) -> f64 {
+fn populate(
+    host: &str,
+    ports: &[u16],
+    n_keys: u64,
+    conns: usize,
+    val_len: usize,
+    key_shape: KeyShape,
+) -> f64 {
     let val = vec![b'x'; val_len];
     let n_shards = ports.len() as u64;
     let workers = if n_shards > 1 {
@@ -382,7 +440,7 @@ fn populate(host: &str, ports: &[u16], n_keys: u64, conns: usize, val_len: usize
                 batch.clear();
                 let mut count = 0usize;
                 while cur < limit && count < pipe {
-                    format_key(cur, &mut key);
+                    format_key_shape(key_shape, cur, &mut key);
                     append_set(&key, &val_owned, &mut batch);
                     cur += step;
                     count += 1;
@@ -399,12 +457,13 @@ fn populate(host: &str, ports: &[u16], n_keys: u64, conns: usize, val_len: usize
     t0.elapsed().as_secs_f64()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Workload {
     Read100,
     Rw95,
     Rw95Zipf,
     Rw50,
+    EvictSteady,
     PrefixScan,
 }
 
@@ -415,6 +474,7 @@ impl Workload {
             "rw95" => Self::Rw95,
             "rw95_zipf" => Self::Rw95Zipf,
             "rw50" => Self::Rw50,
+            "evict_steady" => Self::EvictSteady,
             "prefix_scan" => Self::PrefixScan,
             other => panic!("unknown workload `{other}`"),
         }
@@ -426,6 +486,7 @@ impl Workload {
             Self::Rw95 => "rw95",
             Self::Rw95Zipf => "rw95_zipf",
             Self::Rw50 => "rw50",
+            Self::EvictSteady => "evict_steady",
             Self::PrefixScan => "prefix_scan",
         }
     }
@@ -435,6 +496,11 @@ struct ReplicateResult {
     qps: f64,
     batch_p50_us: f64,
     batch_p99_us: f64,
+    reader_qps: f64,
+    reader_p99_us: f64,
+    writer_qps: f64,
+    writer_p99_us: f64,
+    sets_executed: u64,
     checksum: u64,
     hot_shard_share: f64,
 }
@@ -444,19 +510,23 @@ struct BenchParams<'a> {
     ports: &'a [u16],
     n_keys: u64,
     conns: usize,
+    reader_conns: usize,
     pipeline: usize,
     total_ops: usize,
     val_len: usize,
+    key_shape: KeyShape,
 }
 
 fn run_point_replicate(
     params: &BenchParams<'_>,
     write_pct: u64,
     zipf: Option<Zipfian>,
+    evict_base_id: Option<u64>,
     rep_seed: u64,
 ) -> ReplicateResult {
     let val = vec![b'v'; params.val_len];
     let n_shards = params.ports.len() as u64;
+    let key_shape = params.key_shape;
 
     // Equal-socket (params.conns) and equal-pipeline (params.pipeline) routed
     // Zipfian driver for multi-shard arms: `groups = conns / n_shards` client
@@ -522,7 +592,7 @@ fn run_point_replicate(
                     let rank = z.sample(&mut rng);
                     let id = splitmix64(rank) % n_keys;
                     let sidx = (id % n_shards) as usize;
-                    format_key(id, &mut key);
+                    format_key_shape(key_shape, id, &mut key);
                     if write_pct > 0 && ((r >> 32) % 100) < write_pct {
                         append_set(&key, &val_owned, &mut bufs[sidx]);
                     } else {
@@ -578,6 +648,11 @@ fn run_point_replicate(
             qps: (total_ops_done as f64) / max_elapsed,
             batch_p50_us: percentile_sorted(&all_lats_ns, 50.0) as f64 / 1000.0,
             batch_p99_us: percentile_sorted(&all_lats_ns, 99.0) as f64 / 1000.0,
+            reader_qps: 0.0,
+            reader_p99_us: 0.0,
+            writer_qps: 0.0,
+            writer_p99_us: 0.0,
+            sets_executed: 0,
             checksum: total_checksum,
             hot_shard_share,
         };
@@ -595,25 +670,30 @@ fn run_point_replicate(
         let val_owned = val.clone();
         let n_keys = params.n_keys;
         let pipeline = params.pipeline;
+        let is_reader_only = tid < params.reader_conns;
         let shard_idx = (tid as u64) % n_shards;
         let shard_keys = if n_shards > 1 {
             (n_keys - shard_idx).div_ceil(n_shards).max(1)
         } else {
             n_keys
         };
+        let thread_evict_base =
+            evict_base_id.map(|base| base + (tid as u64) * ((batches_per_conn * pipeline) as u64));
         handles.push(thread::spawn(move || {
             let mut rng =
                 XorShift64(rep_seed ^ ((tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
             let mut key = Vec::with_capacity(64);
             let mut latencies_ns: Vec<u64> = Vec::with_capacity(batches_per_conn);
             let mut checksum = 0u64;
+            let mut sets_done = 0u64;
+            let mut op_seq = 0u64;
 
             let port = ports_owned[tid % ports_owned.len()];
             let mut stream =
                 TcpStream::connect(format!("{host_owned}:{port}")).expect("connect worker");
             stream.set_nodelay(true).expect("set_nodelay");
             let mut reader = ReplyReader::new();
-            let mut batch = Vec::with_capacity(pipeline * 128);
+            let mut batch = Vec::with_capacity(pipeline * (val_owned.len() + 64));
 
             bar.wait();
             let t0 = Instant::now();
@@ -621,19 +701,30 @@ fn run_point_replicate(
                 batch.clear();
                 for _ in 0..pipeline {
                     let r = rng.next();
-                    let id = if let Some(z) = zipf {
-                        let rank = z.sample(&mut rng);
-                        splitmix64(rank) % n_keys
-                    } else if n_shards > 1 {
-                        (r % shard_keys) * n_shards + shard_idx
-                    } else {
-                        r % n_keys
-                    };
-                    format_key(id, &mut key);
-                    if write_pct > 0 && ((r >> 32) % 100) < write_pct {
+                    if let Some(ev_base) = thread_evict_base
+                        && !is_reader_only
+                    {
+                        let id = ev_base + op_seq;
+                        op_seq += 1;
+                        format_key_shape(key_shape, id, &mut key);
                         append_set(&key, &val_owned, &mut batch);
+                        sets_done += 1;
                     } else {
-                        append_get(&key, &mut batch);
+                        let id = if let Some(z) = zipf {
+                            let rank = z.sample(&mut rng);
+                            splitmix64(rank) % n_keys
+                        } else if n_shards > 1 {
+                            (r % shard_keys) * n_shards + shard_idx
+                        } else {
+                            r % n_keys
+                        };
+                        format_key_shape(key_shape, id, &mut key);
+                        if !is_reader_only && write_pct > 0 && ((r >> 32) % 100) < write_pct {
+                            append_set(&key, &val_owned, &mut batch);
+                            sets_done += 1;
+                        } else {
+                            append_get(&key, &mut batch);
+                        }
                     }
                 }
                 let bt = Instant::now();
@@ -642,28 +733,74 @@ fn run_point_replicate(
                 latencies_ns.push(bt.elapsed().as_nanos() as u64);
             }
             let elapsed = t0.elapsed().as_secs_f64();
-            (elapsed, latencies_ns, checksum)
+            (is_reader_only, elapsed, latencies_ns, checksum, sets_done)
         }));
     }
 
     let mut max_elapsed = 0.0f64;
+    let mut reader_max_elapsed = 0.0f64;
+    let mut writer_max_elapsed = 0.0f64;
     let mut all_lats_ns: Vec<u64> = Vec::with_capacity(params.conns * batches_per_conn);
+    let mut reader_lats_ns: Vec<u64> = Vec::new();
+    let mut writer_lats_ns: Vec<u64> = Vec::new();
     let mut total_checksum = 0u64;
+    let mut total_sets = 0u64;
     for h in handles {
-        let (elapsed, lats, cs) = h.join().expect("worker panicked");
+        let (is_reader_only, elapsed, lats, cs, sets_done) = h.join().expect("worker panicked");
         if elapsed > max_elapsed {
             max_elapsed = elapsed;
         }
+        if is_reader_only {
+            if elapsed > reader_max_elapsed {
+                reader_max_elapsed = elapsed;
+            }
+            reader_lats_ns.extend_from_slice(&lats);
+        } else {
+            if elapsed > writer_max_elapsed {
+                writer_max_elapsed = elapsed;
+            }
+            writer_lats_ns.extend_from_slice(&lats);
+        }
         all_lats_ns.extend_from_slice(&lats);
         total_checksum = total_checksum.wrapping_add(cs);
+        total_sets += sets_done;
     }
 
     all_lats_ns.sort_unstable();
-    let total_ops = (params.conns * batches_per_conn * params.pipeline) as f64;
+    reader_lats_ns.sort_unstable();
+    writer_lats_ns.sort_unstable();
+    let ops_per_thread = (batches_per_conn * params.pipeline) as f64;
+    let total_ops = (params.conns as f64) * ops_per_thread;
+    let reader_qps = if params.reader_conns > 0 && reader_max_elapsed > 0.0 {
+        ((params.reader_conns as f64) * ops_per_thread) / reader_max_elapsed
+    } else {
+        0.0
+    };
+    let writer_conns = params.conns.saturating_sub(params.reader_conns);
+    let writer_qps = if writer_conns > 0 && writer_max_elapsed > 0.0 {
+        ((writer_conns as f64) * ops_per_thread) / writer_max_elapsed
+    } else {
+        0.0
+    };
+    let reader_p99_us = if reader_lats_ns.is_empty() {
+        0.0
+    } else {
+        percentile_sorted(&reader_lats_ns, 99.0) as f64 / 1000.0
+    };
+    let writer_p99_us = if writer_lats_ns.is_empty() {
+        0.0
+    } else {
+        percentile_sorted(&writer_lats_ns, 99.0) as f64 / 1000.0
+    };
     ReplicateResult {
         qps: total_ops / max_elapsed,
         batch_p50_us: percentile_sorted(&all_lats_ns, 50.0) as f64 / 1000.0,
         batch_p99_us: percentile_sorted(&all_lats_ns, 99.0) as f64 / 1000.0,
+        reader_qps,
+        reader_p99_us,
+        writer_qps,
+        writer_p99_us,
+        sets_executed: total_sets,
         checksum: total_checksum,
         hot_shard_share: 0.0,
     }
@@ -730,6 +867,7 @@ fn main() {
     let mut ports: Vec<u16> = vec![6379];
     let mut n_keys: u64 = 1_000_000;
     let mut conns: usize = 32;
+    let mut reader_conns: usize = 0;
     let mut pipeline: usize = 16;
     let mut total_ops: usize = 3_200_000;
     let mut replicates: usize = 5;
@@ -738,6 +876,7 @@ fn main() {
     let mut populate_only = false;
     let mut skip_populate = false;
     let mut workload = Workload::Read100;
+    let mut key_shape = KeyShape::Prefix37;
 
     let mut i = 1;
     while i < args.len() {
@@ -765,6 +904,14 @@ fn main() {
             "--conns" => {
                 i += 1;
                 conns = args[i].parse().expect("conns");
+            }
+            "--reader-conns" => {
+                i += 1;
+                reader_conns = args[i].parse().expect("reader-conns");
+            }
+            "--key-shape" => {
+                i += 1;
+                key_shape = KeyShape::parse(&args[i]);
             }
             "--pipeline" => {
                 i += 1;
@@ -797,19 +944,24 @@ fn main() {
         i += 1;
     }
 
+    assert!(
+        reader_conns < conns,
+        "--reader-conns ({reader_conns}) must be less than --conns ({conns})"
+    );
     let load_before = read_loadavg_1m().unwrap_or(-1.0);
     if populate_only {
-        let pop_secs = populate(&host, &ports, n_keys, conns, val_len);
+        let pop_secs = populate(&host, &ports, n_keys, conns, val_len, key_shape);
         let load_after = read_loadavg_1m().unwrap_or(-1.0);
         println!(
-            "{{\"n_keys\":{n_keys},\"shards\":{},\"value_bytes\":{val_len},\"populate_secs\":{pop_secs:.3},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2}}}",
+            "{{\"n_keys\":{n_keys},\"key_shape\":\"{}\",\"shards\":{},\"value_bytes\":{val_len},\"populate_secs\":{pop_secs:.3},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2}}}",
+            key_shape.name(),
             ports.len()
         );
         return;
     }
 
     if !skip_populate {
-        let pop_secs = populate(&host, &ports, n_keys, conns, val_len);
+        let pop_secs = populate(&host, &ports, n_keys, conns, val_len, key_shape);
         assert!(
             pop_secs >= 0.0,
             "populate elapsed time must be non-negative"
@@ -821,9 +973,11 @@ fn main() {
         ports: &ports,
         n_keys,
         conns,
+        reader_conns,
         pipeline,
         total_ops,
         val_len,
+        key_shape,
     };
 
     if workload == Workload::PrefixScan {
@@ -857,49 +1011,70 @@ fn main() {
         return;
     }
 
-    let (write_pct, zipf) = match workload {
-        Workload::Read100 => (0, None),
-        Workload::Rw95 => (5, None),
-        Workload::Rw95Zipf => (5, Some(Zipfian::new(n_keys, 0.99))),
-        Workload::Rw50 => (50, None),
+    let (write_pct, zipf, is_evict_steady) = match workload {
+        Workload::Read100 => (0, None, false),
+        Workload::Rw95 => (5, None, false),
+        Workload::Rw95Zipf => (5, Some(Zipfian::new(n_keys, 0.99)), false),
+        Workload::Rw50 => (50, None, false),
+        Workload::EvictSteady => (100, None, true),
         Workload::PrefixScan => unreachable!(),
     };
 
+    let ops_per_rep_stride =
+        ((total_ops / conns).max(pipeline) / pipeline * pipeline * conns) as u64;
+    let warmup_evict_base = is_evict_steady.then_some(n_keys);
+
     // 1 warmup replicate (not recorded)
-    let warmup = run_point_replicate(&params, write_pct, zipf, 0x9999_0000);
+    let warmup = run_point_replicate(&params, write_pct, zipf, warmup_evict_base, 0x9999_0000);
     assert!(warmup.qps > 0.0, "warmup replicate recorded zero QPS");
 
     let mut qps_samples = Vec::with_capacity(replicates);
     let mut p50_samples = Vec::with_capacity(replicates);
     let mut p99_samples = Vec::with_capacity(replicates);
+    let mut reader_qps_sum = 0.0f64;
+    let mut reader_p99_sum = 0.0f64;
+    let mut writer_qps_sum = 0.0f64;
+    let mut writer_p99_sum = 0.0f64;
     let mut hot_share_sum = 0.0f64;
+    let mut timed_sets_executed = 0u64;
     let mut checksum = 0u64;
     for r in 0..replicates {
+        let rep_evict_base =
+            is_evict_steady.then_some(n_keys + ((r as u64) + 1) * ops_per_rep_stride);
         let res = run_point_replicate(
             &params,
             write_pct,
             zipf,
+            rep_evict_base,
             0xCAFE_BABE_0000_0000u64 ^ ((seed_offset + r as u64 + 1) * 0x517c_c1b7_2722_0a95),
         );
         qps_samples.push(res.qps);
         p50_samples.push(res.batch_p50_us);
         p99_samples.push(res.batch_p99_us);
+        reader_qps_sum += res.reader_qps;
+        reader_p99_sum += res.reader_p99_us;
+        writer_qps_sum += res.writer_qps;
+        writer_p99_sum += res.writer_p99_us;
         hot_share_sum += res.hot_shard_share;
+        timed_sets_executed += res.sets_executed;
         checksum = checksum.wrapping_add(res.checksum);
     }
-    let hot_shard_share = if replicates > 0 {
-        hot_share_sum / (replicates as f64)
-    } else {
-        0.0
-    };
+    let rep_f = (replicates.max(1)) as f64;
+    let hot_shard_share = hot_share_sum / rep_f;
+    let reader_qps_mean = reader_qps_sum / rep_f;
+    let reader_p99_us_mean = reader_p99_sum / rep_f;
+    let writer_qps_mean = writer_qps_sum / rep_f;
+    let writer_p99_us_mean = writer_p99_sum / rep_f;
+    let total_sets_executed = warmup.sets_executed + timed_sets_executed;
     let load_after = read_loadavg_1m().unwrap_or(-1.0);
     let qps_ci = bca_ci_95(&qps_samples, 2_000, 0x1234_5678);
     let p50_ci = bca_ci_95(&p50_samples, 2_000, 0x2345_6789);
     let p99_ci = bca_ci_95(&p99_samples, 2_000, 0x3456_789A);
 
     println!(
-        "{{\"workload\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"hot_shard_share\":{hot_shard_share:.4},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"replicates_qps\":{qps_samples:?},\"replicates_p50_us\":{p50_samples:?},\"replicates_p99_us\":{p99_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
+        "{{\"workload\":\"{}\",\"key_shape\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"reader_conns\":{reader_conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"timed_sets_executed\":{timed_sets_executed},\"total_sets_executed\":{total_sets_executed},\"hot_shard_share\":{hot_shard_share:.4},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"reader_qps_mean\":{reader_qps_mean:.1},\"reader_p99_us_mean\":{reader_p99_us_mean:.2},\"writer_qps_mean\":{writer_qps_mean:.1},\"writer_p99_us_mean\":{writer_p99_us_mean:.2},\"replicates_qps\":{qps_samples:?},\"replicates_p50_us\":{p50_samples:?},\"replicates_p99_us\":{p99_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
         workload.name(),
+        key_shape.name(),
         ports.len(),
         qps_ci.mean,
         qps_ci.ci_low,
@@ -909,4 +1084,29 @@ fn main() {
         p99_ci.ci_low,
         p99_ci.ci_high
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn key_shapes_have_exact_byte_lengths_and_distinct_ids() {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for (shape, expected_len) in [
+            (KeyShape::Prefix37, 37usize),
+            (KeyShape::Seq8, 8usize),
+            (KeyShape::Seq16, 16usize),
+            (KeyShape::Seq24, 24usize),
+        ] {
+            assert_eq!(KeyShape::parse(shape.name()), shape);
+            format_key_shape(shape, 42, &mut a);
+            format_key_shape(shape, 43, &mut b);
+            assert_eq!(a.len(), expected_len, "shape {shape:?} len mismatch");
+            assert_eq!(b.len(), expected_len, "shape {shape:?} len mismatch");
+            assert_ne!(a, b, "shape {shape:?} collided on distinct IDs");
+        }
+        assert_eq!(Workload::parse("evict_steady"), Workload::EvictSteady);
+    }
 }
