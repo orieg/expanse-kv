@@ -14,7 +14,8 @@ use expanse_kv_engine::{
     Engine, EngineError, EngineReader, KeyType, LexBound, ScoreBound, SetOptions,
 };
 use expanse_kv_persist::aof::{
-    AofWriter, FsyncPolicy, encode_aof_command, replay_aof, rewrite_aof_atomic_and_open,
+    AofWriter, FsyncPolicy, encode_aof_command, is_aof_mutating_command, replay_aof,
+    rewrite_aof_atomic_and_open,
 };
 use expanse_kv_persist::snapshot::{SnapshotRecord, load_snapshot, save_snapshot_atomic};
 
@@ -224,6 +225,12 @@ type AofIoFaultHook =
 
 const AOF_FAULTED_ERR: &[u8] = b"ERR AOF is in error state; run BGREWRITEAOF to recover";
 
+enum AofLogMode<'a> {
+    None,
+    Direct,
+    InTx(&'a mut (Vec<u8>, u64)),
+}
+
 /// Sequenced AOF commit state pairing [`AofWriter`] with a small reorder
 /// buffer so mutations execute in parallel across [`AofKeyGate`] stripes while
 /// emitting to the single AOF stream in strict pre-visibility global sequence
@@ -232,7 +239,7 @@ const AOF_FAULTED_ERR: &[u8] = b"ERR AOF is in error state; run BGREWRITEAOF to 
 pub struct AofCommitState {
     writer: AofWriter,
     next_emit_seq: u64,
-    pending: BTreeMap<u64, Option<Vec<u8>>>,
+    pending: BTreeMap<u64, Option<(Vec<u8>, u64)>>,
     waiter_results: BTreeMap<u64, Result<(), String>>,
     /// Latched error state set on the first AOF append, short-write, or fsync
     /// failure so no subsequent command appends past a gap or partial frame.
@@ -282,12 +289,20 @@ impl<'a> AofSeqTicket<'a> {
         };
         self.state.commit_aof_ordered(seq, Some((args, encode_buf)))
     }
+
+    fn commit_raw(mut self, pre_encoded: &[u8], cmd_count: u64) -> Result<(), String> {
+        let Some(seq) = self.seq.take() else {
+            return Ok(());
+        };
+        self.state
+            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)))
+    }
 }
 
 impl Drop for AofSeqTicket<'_> {
     fn drop(&mut self) {
         if let Some(seq) = self.seq.take() {
-            let _skip = self.state.commit_aof_ordered(seq, None);
+            let _skip = self.state.commit_aof_raw_ordered(seq, None);
         }
     }
 }
@@ -863,11 +878,136 @@ impl ServerState {
                     encode_simple_error(AOF_FAULTED_ERR, out);
                     return;
                 }
-                encode_array_header(queued.len(), out);
-                for qcmd in &queued {
-                    let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
-                    // Pass log_aof=true via dispatch_in_tx (skip nested tx_gate lock).
-                    self.dispatch_direct_inner(&refs, conn, reader, out, true, true);
+                let reply_start = out.len();
+                let seq_ticket = if self.aof.is_some() {
+                    AofSeqTicket::acquire(self)
+                } else {
+                    AofSeqTicket::none(self)
+                };
+                let mut tx_aof_sink: (Vec<u8>, u64) = (Vec::new(), 0);
+
+                // Detect persistence commands (`SAVE`, `BGSAVE`, `BGREWRITEAOF`)
+                // queued inside `MULTI`: execute them only AFTER the entire
+                // transaction commits in memory and AOF (still under
+                // `tx_gate.write()`), preserving exact reply order so rewrites
+                // and snapshots never split a transaction.
+                #[derive(Clone, Copy)]
+                enum DeferredAdmin {
+                    Save,
+                    BgSave,
+                    BgRewriteAof,
+                }
+                let has_deferred_admin = queued.iter().any(|qcmd| {
+                    qcmd.first().is_some_and(|c| {
+                        let mut buf = [0u8; 24];
+                        matches!(
+                            uppercase_stack(c, &mut buf),
+                            b"SAVE" | b"BGSAVE" | b"BGREWRITEAOF"
+                        )
+                    })
+                });
+
+                if !has_deferred_admin {
+                    encode_array_header(queued.len(), out);
+                    for qcmd in &queued {
+                        let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
+                        // Buffer mutated commands into `tx_aof_sink` so they commit
+                        // atomically inside a single `MULTI ... EXEC` AOF frame.
+                        self.dispatch_direct_inner(
+                            &refs,
+                            conn,
+                            reader,
+                            out,
+                            AofLogMode::InTx(&mut tx_aof_sink),
+                        );
+                    }
+                    if tx_aof_sink.1 > 0 {
+                        conn.aof_encode_buf.clear();
+                        encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
+                        conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
+                        encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
+                        if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
+                            out.truncate(reply_start);
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(e.as_bytes(), out);
+                        }
+                    }
+                } else {
+                    let mut replies: Vec<Vec<u8>> = vec![Vec::new(); queued.len()];
+                    let mut deferred: Vec<(usize, DeferredAdmin)> = Vec::new();
+                    for (idx, qcmd) in queued.iter().enumerate() {
+                        let admin_op = qcmd.first().and_then(|c| {
+                            let mut buf = [0u8; 24];
+                            match uppercase_stack(c, &mut buf) {
+                                b"SAVE" => Some(DeferredAdmin::Save),
+                                b"BGSAVE" => Some(DeferredAdmin::BgSave),
+                                b"BGREWRITEAOF" => Some(DeferredAdmin::BgRewriteAof),
+                                _ => None,
+                            }
+                        });
+                        if let Some(op) = admin_op {
+                            deferred.push((idx, op));
+                            continue;
+                        }
+                        let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
+                        self.dispatch_direct_inner(
+                            &refs,
+                            conn,
+                            reader,
+                            &mut replies[idx],
+                            AofLogMode::InTx(&mut tx_aof_sink),
+                        );
+                    }
+                    if tx_aof_sink.1 > 0 {
+                        conn.aof_encode_buf.clear();
+                        encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
+                        conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
+                        encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
+                        if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(e.as_bytes(), out);
+                            return;
+                        }
+                    } else {
+                        drop(seq_ticket);
+                    }
+                    // Now that the full transaction is committed in memory and
+                    // AOF, run deferred persistence commands under the same
+                    // `tx_gate.write()` guard and place their replies in the
+                    // original slot positions.
+                    for (idx, op) in deferred {
+                        let slot = &mut replies[idx];
+                        match op {
+                            DeferredAdmin::Save => match self.save_snapshot() {
+                                Ok(()) => encode_simple_string(b"OK", slot),
+                                Err(msg) => {
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(msg.as_bytes(), slot);
+                                }
+                            },
+                            DeferredAdmin::BgSave => match self.save_snapshot() {
+                                Ok(()) => encode_simple_string(b"Background saving started", slot),
+                                Err(msg) => {
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(msg.as_bytes(), slot);
+                                }
+                            },
+                            DeferredAdmin::BgRewriteAof => match self.rewrite_aof_inner(true) {
+                                Ok(()) => encode_simple_string(
+                                    b"Background append only file rewriting started",
+                                    slot,
+                                ),
+                                Err(msg) => {
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(msg.as_bytes(), slot);
+                                }
+                            },
+                        }
+                    }
+                    encode_array_header(replies.len(), out);
+                    for reply in &replies {
+                        out.extend_from_slice(reply);
+                    }
                 }
                 return;
             }
@@ -917,10 +1057,10 @@ impl ServerState {
         seq: u64,
         payload: Option<(&[&[u8]], &mut Vec<u8>)>,
     ) -> Result<(), String> {
-        let Some(aof_mutex) = &self.aof else {
+        if self.aof.is_none() {
             return Ok(());
-        };
-        let encoded_opt: Option<&[u8]> = if let Some((args, encode_buf)) = payload {
+        }
+        let encoded_opt: Option<(&[u8], u64)> = if let Some((args, encode_buf)) = payload {
             let rewritten = rewrite_relative_ttl_for_aof(args, self.engine.now_ms());
             encode_buf.clear();
             if let Some(ref owned) = rewritten {
@@ -929,9 +1069,20 @@ impl ServerState {
             } else {
                 encode_aof_command(args, encode_buf);
             }
-            Some(encode_buf.as_slice())
+            Some((encode_buf.as_slice(), 1))
         } else {
             None
+        };
+        self.commit_aof_raw_ordered(seq, encoded_opt)
+    }
+
+    fn commit_aof_raw_ordered(
+        &self,
+        seq: u64,
+        encoded_opt: Option<(&[u8], u64)>,
+    ) -> Result<(), String> {
+        let Some(aof_mutex) = &self.aof else {
+            return Ok(());
         };
 
         let mut st = aof_mutex
@@ -939,7 +1090,8 @@ impl ServerState {
             .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
 
         if seq != st.next_emit_seq {
-            st.pending.insert(seq, encoded_opt.map(<[u8]>::to_vec));
+            st.pending
+                .insert(seq, encoded_opt.map(|(b, c)| (b.to_vec(), c)));
             while st.next_emit_seq <= seq {
                 st = self
                     .aof_cond
@@ -958,6 +1110,7 @@ impl ServerState {
         let mut appended_count = 0u64;
         let append_entry = |st: &mut AofCommitState,
                             bytes: &[u8],
+                            cmd_count: u64,
                             wrote_any: &mut bool,
                             appended_count: &mut u64|
          -> Result<(), String> {
@@ -976,7 +1129,7 @@ impl ServerState {
             match st.writer.append_raw_buffered(bytes) {
                 Ok(()) => {
                     *wrote_any = true;
-                    *appended_count += 1;
+                    *appended_count += cmd_count;
                     Ok(())
                 }
                 Err(e) => {
@@ -988,8 +1141,8 @@ impl ServerState {
             }
         };
 
-        let mut own_result = if let Some(bytes) = encoded_opt {
-            append_entry(&mut st, bytes, &mut wrote_any, &mut appended_count)
+        let mut own_result = if let Some((bytes, count)) = encoded_opt {
+            append_entry(&mut st, bytes, count, &mut wrote_any, &mut appended_count)
         } else {
             Ok(())
         };
@@ -1001,10 +1154,10 @@ impl ServerState {
             let Some(next_payload) = st.pending.remove(&cur_seq) else {
                 break;
             };
-            let (has_payload, res) = if let Some(bytes) = next_payload {
+            let (has_payload, res) = if let Some((bytes, count)) = next_payload {
                 (
                     true,
-                    append_entry(&mut st, &bytes, &mut wrote_any, &mut appended_count),
+                    append_entry(&mut st, &bytes, count, &mut wrote_any, &mut appended_count),
                 )
             } else {
                 (false, Ok(()))
@@ -1082,7 +1235,12 @@ impl ServerState {
         out: &mut Vec<u8>,
         log_aof: bool,
     ) {
-        self.dispatch_direct_inner(args, conn, reader, out, log_aof, false);
+        let mode = if log_aof {
+            AofLogMode::Direct
+        } else {
+            AofLogMode::None
+        };
+        self.dispatch_direct_inner(args, conn, reader, out, mode);
     }
 
     fn dispatch_direct_inner(
@@ -1091,9 +1249,10 @@ impl ServerState {
         conn: &mut ConnState,
         reader: &mut EngineReader<'_>,
         out: &mut Vec<u8>,
-        log_aof: bool,
-        in_tx: bool,
+        mode: AofLogMode<'_>,
     ) {
+        let log_aof = !matches!(mode, AofLogMode::None);
+        let in_tx = matches!(mode, AofLogMode::InTx(_));
         if args.is_empty() {
             return;
         }
@@ -1122,6 +1281,7 @@ impl ServerState {
         };
 
         if log_aof
+            && !in_tx
             && self.aof.is_some()
             && is_mutating_command(cmd)
             && self.aof_faulted.load(Ordering::Acquire)
@@ -1153,15 +1313,17 @@ impl ServerState {
         };
 
         // Acquire pre-visibility global AOF sequence ticket *after* key stripe
-        // lock(s) and *before* mutating engine state. Dropping an uncommitted
-        // ticket automatically skips its slot so waiters never hang.
-        let seq_ticket = if log_aof && self.aof.is_some() && is_mutating_command(cmd) {
+        // lock(s) and *before* mutating engine state. Inside `EXEC` (`in_tx`),
+        // the outer `EXEC` holds a single sequence ticket for the framed
+        // `MULTI ... EXEC` batch.
+        let seq_ticket = if log_aof && !in_tx && self.aof.is_some() && is_mutating_command(cmd) {
             AofSeqTicket::acquire(self)
         } else {
             AofSeqTicket::none(self)
         };
         #[cfg(test)]
         if log_aof
+            && !in_tx
             && self.aof.is_some()
             && is_mutating_command(cmd)
             && let Some(ref hook) = self.aof_pre_apply_hook
@@ -1246,29 +1408,60 @@ impl ServerState {
                 );
                 encode_bulk_string(info.as_bytes(), out);
             }
-            b"SAVE" => match self.save_snapshot() {
-                Ok(()) => encode_simple_string(b"OK", out),
-                Err(msg) => {
+            b"SAVE" => {
+                if in_tx {
                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(msg.as_bytes(), out);
+                    encode_simple_error(
+                        b"ERR SAVE cannot be called inside a MULTI/EXEC transaction",
+                        out,
+                    );
+                } else {
+                    match self.save_snapshot() {
+                        Ok(()) => encode_simple_string(b"OK", out),
+                        Err(msg) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(msg.as_bytes(), out);
+                        }
+                    }
                 }
-            },
-            b"BGSAVE" => match self.save_snapshot() {
-                Ok(()) => encode_simple_string(b"Background saving started", out),
-                Err(msg) => {
+            }
+            b"BGSAVE" => {
+                if in_tx {
                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(msg.as_bytes(), out);
+                    encode_simple_error(
+                        b"ERR BGSAVE cannot be called inside a MULTI/EXEC transaction",
+                        out,
+                    );
+                } else {
+                    match self.save_snapshot() {
+                        Ok(()) => encode_simple_string(b"Background saving started", out),
+                        Err(msg) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(msg.as_bytes(), out);
+                        }
+                    }
                 }
-            },
-            b"BGREWRITEAOF" => match self.rewrite_aof_inner(in_tx) {
-                Ok(()) => {
-                    encode_simple_string(b"Background append only file rewriting started", out)
-                }
-                Err(msg) => {
+            }
+            b"BGREWRITEAOF" => {
+                if in_tx {
                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(msg.as_bytes(), out);
+                    encode_simple_error(
+                        b"ERR BGREWRITEAOF cannot be called inside a MULTI/EXEC transaction",
+                        out,
+                    );
+                } else {
+                    match self.rewrite_aof_inner(false) {
+                        Ok(()) => encode_simple_string(
+                            b"Background append only file rewriting started",
+                            out,
+                        ),
+                        Err(msg) => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(msg.as_bytes(), out);
+                        }
+                    }
                 }
-            },
+            }
             b"MEMORY" => {
                 if args.len() >= 3 && ascii_upper(args[1]).as_slice() == b"USAGE" {
                     match self.engine.memory_usage(args[2]) {
@@ -1870,14 +2063,27 @@ impl ServerState {
                 "mutating command {:?} must be listed in is_mutating_command",
                 String::from_utf8_lossy(cmd)
             );
-            #[cfg(test)]
-            if let Some(ref hook) = self.aof_pre_append_hook {
-                hook(args);
-            }
-            if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
-                out.truncate(reply_start);
-                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                encode_simple_error(e.as_bytes(), out);
+            if let AofLogMode::InTx(sink) = mode {
+                if self.aof.is_some() {
+                    let rewritten = rewrite_relative_ttl_for_aof(args, self.engine.now_ms());
+                    if let Some(ref owned) = rewritten {
+                        let refs: Vec<&[u8]> = owned.iter().map(Vec::as_slice).collect();
+                        encode_aof_command(&refs, &mut sink.0);
+                    } else {
+                        encode_aof_command(args, &mut sink.0);
+                    }
+                    sink.1 += 1;
+                }
+            } else {
+                #[cfg(test)]
+                if let Some(ref hook) = self.aof_pre_append_hook {
+                    hook(args);
+                }
+                if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
+                    out.truncate(reply_start);
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(e.as_bytes(), out);
+                }
             }
         }
     }
@@ -2458,30 +2664,7 @@ fn format_score(score: f64) -> String {
 /// AOF logging is enabled.
 #[inline]
 fn is_mutating_command(cmd: &[u8]) -> bool {
-    matches!(
-        cmd,
-        b"SET"
-            | b"MSET"
-            | b"INCR"
-            | b"DECR"
-            | b"INCRBY"
-            | b"DECRBY"
-            | b"DEL"
-            | b"UNLINK"
-            | b"EXPIRE"
-            | b"PEXPIRE"
-            | b"EXPIREAT"
-            | b"PEXPIREAT"
-            | b"PERSIST"
-            | b"HSET"
-            | b"HDEL"
-            | b"ZADD"
-            | b"ZREM"
-            | b"ZREMRANGEBYSCORE"
-            | b"SETBIT"
-            | b"FLUSHDB"
-            | b"FLUSHALL"
-    )
+    is_aof_mutating_command(cmd)
 }
 
 #[inline]
@@ -3596,6 +3779,212 @@ mod tests {
         assert_eq!(replayed.engine.get(b"before").unwrap(), Some(b"1".to_vec()));
         assert_eq!(replayed.engine.get(b"acked").unwrap(), None);
         assert_eq!(replayed.engine.get(b"after").unwrap(), Some(b"3".to_vec()));
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+
+    #[test]
+    fn aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("expanse-kv-aof-multi-exec-{}", std::process::id()));
+        if tmp_dir.exists() {
+            std::fs::remove_dir_all(&tmp_dir).unwrap();
+        }
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let aof_path = tmp_dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"pre", b"1"]),
+            b"+OK\r\n"
+        );
+        let len_after_pre = std::fs::metadata(&aof_path).unwrap().len();
+
+        // Read-only MULTI/EXEC must not write any frames to the AOF.
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"GET", b"pre"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"EXEC"]),
+            b"*1\r\n$1\r\n1\r\n"
+        );
+        assert_eq!(
+            std::fs::metadata(&aof_path).unwrap().len(),
+            len_after_pre,
+            "read-only EXEC must not append to AOF"
+        );
+
+        // Mutating MULTI/EXEC must be framed in MULTI ... EXEC in the AOF.
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"tx1", b"a"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"GET", b"pre"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"tx2", b"b"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"EXEC"]),
+            b"*3\r\n+OK\r\n$1\r\n1\r\n+OK\r\n"
+        );
+        state.flush_aof().unwrap();
+        drop(state);
+
+        let full_raw = std::fs::read(&aof_path).unwrap();
+        let tx_slice = &full_raw[len_after_pre as usize..];
+        let mut multi_frame = Vec::new();
+        encode_aof_command(&[b"MULTI"], &mut multi_frame);
+        let mut exec_frame = Vec::new();
+        encode_aof_command(&[b"EXEC"], &mut exec_frame);
+        assert!(
+            tx_slice.starts_with(&multi_frame),
+            "mutating EXEC must start with MULTI frame"
+        );
+        assert!(
+            tx_slice.ends_with(&exec_frame),
+            "mutating EXEC must end with EXEC frame"
+        );
+
+        // Full replay restores pre + tx1 + tx2.
+        let full_replayed = ServerState::from_config(&cfg).unwrap();
+        assert_eq!(
+            full_replayed.engine.get(b"pre").unwrap(),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            full_replayed.engine.get(b"tx1").unwrap(),
+            Some(b"a".to_vec())
+        );
+        assert_eq!(
+            full_replayed.engine.get(b"tx2").unwrap(),
+            Some(b"b".to_vec())
+        );
+        drop(full_replayed);
+
+        // Truncate right after `SET tx1 a` (before `SET tx2 b` and `EXEC`):
+        // replay must discard the entire partial transaction.
+        let tx2_pos = full_raw
+            .windows(3)
+            .position(|w| w == b"tx2")
+            .expect("tx2 present in AOF");
+        let cut_aof = tmp_dir.join("truncated.aof");
+        std::fs::write(&cut_aof, &full_raw[..tx2_pos]).unwrap();
+        let cut_cfg = ServerConfig {
+            aof_path: Some(cut_aof),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let cut_replayed = ServerState::from_config(&cut_cfg).unwrap();
+        assert_eq!(
+            cut_replayed.engine.get(b"pre").unwrap(),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            cut_replayed.engine.get(b"tx1").unwrap(),
+            None,
+            "partial transaction must not apply tx1 on truncated replay"
+        );
+        assert_eq!(cut_replayed.engine.get(b"tx2").unwrap(), None);
+        drop(cut_replayed);
+
+        // BGREWRITEAOF and SAVE inside MULTI/EXEC are accepted and deferred
+        // until after the full transaction commits in memory and AOF (keeping
+        // reply order), so neither the rewritten AOF nor the snapshot sees a
+        // split half-transaction.
+        let rw_aof = tmp_dir.join("tx-bgrewrite.aof");
+        let rw_snap = tmp_dir.join("tx-save.ekv");
+        let rw_cfg = ServerConfig {
+            aof_path: Some(rw_aof.clone()),
+            snapshot_path: Some(rw_snap.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let rw_state = ServerState::from_config(&rw_cfg).unwrap();
+        let mut rw_conn = ConnState::new(true);
+        assert_eq!(exec_cmd(&rw_state, &mut rw_conn, &[b"MULTI"]), b"+OK\r\n");
+        assert_eq!(
+            exec_cmd(&rw_state, &mut rw_conn, &[b"INCR", b"c"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&rw_state, &mut rw_conn, &[b"BGREWRITEAOF"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&rw_state, &mut rw_conn, &[b"SAVE"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&rw_state, &mut rw_conn, &[b"INCR", b"c"]),
+            b"+QUEUED\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&rw_state, &mut rw_conn, &[b"EXEC"]),
+            b"*4\r\n:1\r\n+Background append only file rewriting started\r\n+OK\r\n:2\r\n"
+        );
+        rw_state.flush_aof().unwrap();
+        drop(rw_state);
+
+        // Both the rewritten AOF and the snapshot must observe the complete
+        // transaction (`c == 2`, not split `c == 1` or double-applied `c == 3`).
+        let aof_only_cfg = ServerConfig {
+            aof_path: Some(rw_aof),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let rw_replayed = ServerState::from_config(&aof_only_cfg).unwrap();
+        assert_eq!(rw_replayed.engine.get(b"c").unwrap(), Some(b"2".to_vec()));
+        drop(rw_replayed);
+
+        let snap_only_cfg = ServerConfig {
+            snapshot_path: Some(rw_snap),
+            ..ServerConfig::default()
+        };
+        let snap_replayed = ServerState::from_config(&snap_only_cfg).unwrap();
+        assert_eq!(snap_replayed.engine.get(b"c").unwrap(), Some(b"2".to_vec()));
+        drop(snap_replayed);
+
+        // Pre-#85 backwards-compatibility: a legacy flat AOF without any
+        // MULTI/EXEC frames must load identically.
+        let legacy_aof = tmp_dir.join("legacy-unframed.aof");
+        let mut legacy_raw = Vec::new();
+        encode_aof_command(&[b"SET", b"legacy_k1", b"v1"], &mut legacy_raw);
+        encode_aof_command(&[b"INCR", b"legacy_ctr"], &mut legacy_raw);
+        encode_aof_command(&[b"HSET", b"legacy_h", b"f1", b"hv1"], &mut legacy_raw);
+        std::fs::write(&legacy_aof, &legacy_raw).unwrap();
+        let legacy_cfg = ServerConfig {
+            aof_path: Some(legacy_aof),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let legacy_state = ServerState::from_config(&legacy_cfg).unwrap();
+        assert_eq!(
+            legacy_state.engine.get(b"legacy_k1").unwrap(),
+            Some(b"v1".to_vec())
+        );
+        assert_eq!(
+            legacy_state.engine.get(b"legacy_ctr").unwrap(),
+            Some(b"1".to_vec())
+        );
+        assert_eq!(
+            legacy_state.engine.hget(b"legacy_h", b"f1").unwrap(),
+            Some(b"hv1".to_vec())
+        );
+        drop(legacy_state);
+
         std::fs::remove_dir_all(&tmp_dir).unwrap();
     }
 }

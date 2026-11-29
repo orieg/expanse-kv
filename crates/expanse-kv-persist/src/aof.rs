@@ -21,6 +21,45 @@ use expanse_kv_core::resp::{
     parse_command_into,
 };
 
+/// Returns `true` if `cmd` (ASCII case-insensitive) is one of the 21 mutating
+/// commands that `expanse-kv` writes into the AOF. Used both by the command
+/// router and by [`replay_aof`] to reject corrupted or non-mutating commands
+/// (such as a damaged `EXEC` marker like `EXEB`) inside a `MULTI` block.
+#[must_use]
+pub fn is_aof_mutating_command(cmd: &[u8]) -> bool {
+    if cmd.len() > 24 {
+        return false;
+    }
+    let mut upper = [0u8; 24];
+    for (dst, &src) in upper.iter_mut().zip(cmd.iter()) {
+        *dst = src.to_ascii_uppercase();
+    }
+    matches!(
+        &upper[..cmd.len()],
+        b"SET"
+            | b"MSET"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"DECRBY"
+            | b"DEL"
+            | b"UNLINK"
+            | b"EXPIRE"
+            | b"PEXPIRE"
+            | b"EXPIREAT"
+            | b"PEXPIREAT"
+            | b"PERSIST"
+            | b"HSET"
+            | b"HDEL"
+            | b"ZADD"
+            | b"ZREM"
+            | b"ZREMRANGEBYSCORE"
+            | b"SETBIT"
+            | b"FLUSHDB"
+            | b"FLUSHALL"
+    )
+}
+
 /// Encodes a RESP multibulk command into `out`.
 pub fn encode_aof_command(args: &[&[u8]], out: &mut Vec<u8>) {
     encode_array_header(args.len(), out);
@@ -310,6 +349,10 @@ where
 
     let mut commands_replayed: u64 = 0;
     let mut bytes_consumed: u64 = 0;
+    let mut committed_bytes: u64 = 0;
+    let mut in_tx = false;
+    let mut tx_start_offset: u64 = 0;
+    let mut tx_commands: Vec<Vec<Vec<u8>>> = Vec::new();
     let mut eof = false;
 
     loop {
@@ -329,12 +372,61 @@ where
             while offset < buf.len() {
                 match parse_command_into(&buf[offset..], &mut args, limits) {
                     Ok(CommandStatus::Complete { consumed }) => {
-                        if !args.is_empty() {
-                            on_command(&args).map_err(AofError::Apply)?;
-                            commands_replayed += 1;
-                        }
+                        let cmd_offset = bytes_consumed;
                         offset += consumed;
                         bytes_consumed += consumed as u64;
+                        if args.is_empty() {
+                            continue;
+                        }
+                        if args.len() == 1 && args[0].eq_ignore_ascii_case(b"MULTI") {
+                            if in_tx {
+                                return Err(AofError::Apply(format!(
+                                    "nested MULTI in AOF at byte offset {cmd_offset}"
+                                )));
+                            }
+                            in_tx = true;
+                            tx_start_offset = cmd_offset;
+                            tx_commands.clear();
+                        } else if args.len() == 1 && args[0].eq_ignore_ascii_case(b"EXEC") {
+                            if !in_tx {
+                                return Err(AofError::Apply(format!(
+                                    "stray EXEC without MULTI in AOF at byte offset {cmd_offset}"
+                                )));
+                            }
+                            for qcmd in tx_commands.drain(..) {
+                                let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
+                                on_command(&refs).map_err(AofError::Apply)?;
+                                commands_replayed += 1;
+                            }
+                            in_tx = false;
+                            committed_bytes = bytes_consumed;
+                        } else if args.len() == 1 && args[0].eq_ignore_ascii_case(b"DISCARD") {
+                            return Err(AofError::Apply(format!(
+                                "unexpected DISCARD in AOF at byte offset {cmd_offset}"
+                            )));
+                        } else if in_tx {
+                            if !is_aof_mutating_command(args[0]) {
+                                let safe: String = args[0]
+                                    .iter()
+                                    .take(32)
+                                    .map(|&b| {
+                                        if b.is_ascii_graphic() {
+                                            char::from(b)
+                                        } else {
+                                            '?'
+                                        }
+                                    })
+                                    .collect();
+                                return Err(AofError::Apply(format!(
+                                    "unexpected command '{safe}' inside MULTI block at byte offset {cmd_offset}"
+                                )));
+                            }
+                            tx_commands.push(args.iter().map(|a| a.to_vec()).collect());
+                        } else {
+                            on_command(&args).map_err(AofError::Apply)?;
+                            commands_replayed += 1;
+                            committed_bytes = bytes_consumed;
+                        }
                     }
                     Ok(CommandStatus::Incomplete) => {
                         need_more = true;
@@ -369,24 +461,85 @@ where
         }
     }
 
-    let truncated_tail_bytes = buf.len() as u64;
+    let trailing_partial_bytes = buf.len() as u64;
+    let truncated_tail_bytes = if in_tx {
+        (bytes_consumed - tx_start_offset) + trailing_partial_bytes
+    } else {
+        trailing_partial_bytes
+    };
     drop(reader);
 
     if truncated_tail_bytes > 0 {
-        if !truncate_incomplete_tail || tail_contains_subsequent_frame(&buf) {
+        if trailing_partial_bytes > 0 && tail_contains_subsequent_frame(&buf) {
             return Err(AofError::Protocol {
                 offset: bytes_consumed,
                 error: RespError::InvalidLength,
             });
         }
+        if !truncate_incomplete_tail {
+            return Err(AofError::Protocol {
+                offset: if in_tx {
+                    tx_start_offset
+                } else {
+                    bytes_consumed
+                },
+                error: RespError::InvalidLength,
+            });
+        }
+        if in_tx && !tx_commands.is_empty() {
+            // Preserve any discarded complete commands from an unterminated
+            // MULTI block in a synced sidecar file and emit a loud error before
+            // truncating so a missing EXEC marker mid-log never destroys data
+            // silently. Use `create_new(true)` and step the sequence counter so
+            // repeated recoveries (e.g. PID 1 in a container) never overwrite
+            // an earlier backup, and preserve the AOF's file permissions.
+            let base_name = path_ref
+                .file_name()
+                .map_or_else(|| "aof".to_string(), |s| s.to_string_lossy().into_owned());
+            let mut src = File::open(path_ref)?;
+            let src_perms = src.metadata()?.permissions();
+            std::io::Seek::seek(&mut src, std::io::SeekFrom::Start(committed_bytes))?;
+
+            let (bak_path, mut bak_file) = loop {
+                let seq = AOF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let bak_name = format!("{base_name}.truncated.{}.{seq}.bak", std::process::id());
+                let candidate = path_ref.with_file_name(bak_name);
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    use std::os::unix::fs::PermissionsExt;
+                    opts.mode(src_perms.mode() & 0o777);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => break (candidate, f),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(AofError::Io(e)),
+                }
+            };
+            std::fs::set_permissions(&bak_path, src_perms)?;
+            std::io::copy(&mut src, &mut bak_file)?;
+            bak_file.sync_all()?;
+            drop(bak_file);
+            drop(src);
+
+            eprintln!(
+                "ERROR: AOF replay discarding unterminated MULTI block ({} complete command(s), {} bytes at offset {}); preserved discarded tail at {}",
+                tx_commands.len(),
+                truncated_tail_bytes,
+                tx_start_offset,
+                bak_path.display()
+            );
+        }
         let f = OpenOptions::new().write(true).open(path_ref)?;
-        f.set_len(bytes_consumed)?;
+        f.set_len(committed_bytes)?;
         f.sync_all()?;
     }
 
     Ok(AofReplayStats {
         commands_replayed,
-        bytes_consumed,
+        bytes_consumed: committed_bytes,
         truncated_tail_bytes,
     })
 }
@@ -740,5 +893,200 @@ mod tests {
             leftover_tmps.is_empty(),
             "rewrite_aof_atomic leaked temp file(s) on rename error: {leftover_tmps:?}"
         );
+    }
+
+    #[test]
+    fn replay_multi_exec_atomic_truncation_and_malformed_rejection() {
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-multi-exec-replay-{}",
+            std::process::id()
+        ));
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Build a valid AOF with a plain command (backwards-compat) followed
+        // by a MULTI ... EXEC transaction.
+        let path = dir.join("valid.aof");
+        let pre_len: u64;
+        {
+            let mut w = AofWriter::open(&path, FsyncPolicy::Always).unwrap();
+            w.append(&[b"SET", b"pre", b"0"]).unwrap();
+            pre_len = std::fs::metadata(&path).unwrap().len();
+            w.append(&[b"MULTI"]).unwrap();
+            w.append(&[b"SET", b"tx1", b"a"]).unwrap();
+            w.append(&[b"SET", b"tx2", b"b"]).unwrap();
+            w.append(&[b"EXEC"]).unwrap();
+            w.flush_and_sync().unwrap();
+        }
+        let full_bytes = std::fs::read(&path).unwrap();
+
+        // Full replay applies pre + both tx commands atomically.
+        let mut seen = Vec::new();
+        let stats = replay_aof(&path, false, |args| {
+            seen.push((args[1].to_vec(), args[2].to_vec()));
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stats.commands_replayed, 3);
+        assert_eq!(stats.truncated_tail_bytes, 0);
+        assert_eq!(
+            seen,
+            vec![
+                (b"pre".to_vec(), b"0".to_vec()),
+                (b"tx1".to_vec(), b"a".to_vec()),
+                (b"tx2".to_vec(), b"b".to_vec()),
+            ]
+        );
+
+        // 2. Truncate at every byte inside the MULTI ... EXEC block (after
+        // `pre_len` and before `full_bytes.len()`): replay must discard the
+        // entire incomplete transaction and truncate back to `pre_len`.
+        let cut_path = dir.join("cut.aof");
+        for cut in (pre_len as usize + 1)..full_bytes.len() {
+            std::fs::write(&cut_path, &full_bytes[..cut]).unwrap();
+            let mut cut_seen = Vec::new();
+            let cut_stats = replay_aof(&cut_path, true, |args| {
+                cut_seen.push(args[1].to_vec());
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(
+                cut_seen,
+                vec![b"pre".to_vec()],
+                "cut at byte {cut}: incomplete MULTI block must not partially apply"
+            );
+            assert_eq!(cut_stats.bytes_consumed, pre_len);
+            assert_eq!(std::fs::metadata(&cut_path).unwrap().len(), pre_len);
+        }
+
+        // Unterminated trailing MULTI with truncate_incomplete_tail=false errors.
+        let mid_tx_cut = (pre_len as usize) + (full_bytes.len() - pre_len as usize) / 2;
+        std::fs::write(&cut_path, &full_bytes[..mid_tx_cut]).unwrap();
+        let err_unterm = replay_aof(&cut_path, false, |_| Ok(()));
+        assert!(matches!(err_unterm, Err(AofError::Protocol { .. })));
+
+        // 3. Damage case A: corrupted EXEC marker (`EXEC` -> `EXEB`) mid-log
+        // followed by 20 durable SETs must fail loud and leave the file intact.
+        let damaged_path = dir.join("damaged-exec.aof");
+        let mut damaged_raw = Vec::new();
+        encode_aof_command(&[b"SET", b"pre", b"0"], &mut damaged_raw);
+        encode_aof_command(&[b"MULTI"], &mut damaged_raw);
+        encode_aof_command(&[b"SET", b"tx1", b"a"], &mut damaged_raw);
+        encode_aof_command(&[b"EXEB"], &mut damaged_raw);
+        for i in 0..20u32 {
+            let k = format!("post{i}");
+            encode_aof_command(&[b"SET", k.as_bytes(), b"v"], &mut damaged_raw);
+        }
+        std::fs::write(&damaged_path, &damaged_raw).unwrap();
+        let damaged_res = replay_aof(&damaged_path, true, |_| Ok(()));
+        assert!(
+            matches!(damaged_res, Err(AofError::Apply(_))),
+            "corrupted EXEB marker inside MULTI must be rejected, got {damaged_res:?}"
+        );
+        assert_eq!(
+            std::fs::metadata(&damaged_path).unwrap().len(),
+            damaged_raw.len() as u64,
+            "corrupted EXEB file must not be truncated"
+        );
+
+        // 4. Damage case B: dropped EXEC marker mid-log followed by 20 SETs
+        // must preserve the entire discarded tail in a sidecar `.bak` file
+        // before truncating so complete commands are never destroyed silently.
+        let bak_dir = dir.join("missing-exec-check");
+        std::fs::create_dir_all(&bak_dir).unwrap();
+        let missing_exec_path = bak_dir.join("missing-exec.aof");
+        let mut missing_raw = Vec::new();
+        encode_aof_command(&[b"SET", b"pre", b"0"], &mut missing_raw);
+        let pre_only_len = missing_raw.len();
+        encode_aof_command(&[b"MULTI"], &mut missing_raw);
+        encode_aof_command(&[b"SET", b"tx1", b"a"], &mut missing_raw);
+        for i in 0..20u32 {
+            let k = format!("post{i}");
+            encode_aof_command(&[b"SET", k.as_bytes(), b"v"], &mut missing_raw);
+        }
+        std::fs::write(&missing_exec_path, &missing_raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&missing_exec_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
+        let mut kept = Vec::new();
+        let mstats = replay_aof(&missing_exec_path, true, |args| {
+            kept.push(args[1].to_vec());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(kept, vec![b"pre".to_vec()]);
+        assert_eq!(mstats.bytes_consumed, pre_only_len as u64);
+
+        // Run a second recovery on the same path (simulating container PID 1
+        // restart with a pre-existing backup): must create a second distinct
+        // `.bak` file via `create_new` and never overwrite the first.
+        std::fs::write(&missing_exec_path, &missing_raw).unwrap();
+        let _mstats2 = replay_aof(&missing_exec_path, true, |_| Ok(())).unwrap();
+
+        let bak_files: Vec<_> = std::fs::read_dir(&bak_dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|ext| ext == "bak"))
+            .collect();
+        assert_eq!(
+            bak_files.len(),
+            2,
+            "two consecutive recoveries must produce 2 distinct .bak files without overwriting"
+        );
+        for bak in &bak_files {
+            assert_eq!(
+                std::fs::read(bak).unwrap(),
+                missing_raw[pre_only_len..],
+                "sidecar .bak must contain the exact discarded tail bytes"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(bak).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode, 0o600,
+                    "sidecar .bak must inherit the AOF file permissions (0600), got {mode:o}"
+                );
+            }
+        }
+
+        // 5. Reject nested MULTI, stray EXEC, and unexpected DISCARD.
+        let bad_cases: &[(&str, &[&[&[u8]]])] = &[
+            (
+                "nested_multi",
+                &[
+                    &[b"MULTI"],
+                    &[b"SET", b"a", b"1"],
+                    &[b"MULTI"],
+                    &[b"SET", b"b", b"2"],
+                    &[b"EXEC"],
+                ],
+            ),
+            ("stray_exec", &[&[b"SET", b"a", b"1"], &[b"EXEC"]]),
+            (
+                "unexpected_discard",
+                &[&[b"MULTI"], &[b"SET", b"a", b"1"], &[b"DISCARD"]],
+            ),
+        ];
+        for (name, cmds) in bad_cases {
+            let mut raw = Vec::new();
+            for cmd in *cmds {
+                encode_aof_command(cmd, &mut raw);
+            }
+            std::fs::write(&cut_path, &raw).unwrap();
+            let res = replay_aof(&cut_path, true, |_| Ok(()));
+            assert!(
+                matches!(res, Err(AofError::Apply(_))),
+                "malformed case `{name}` must be rejected, got {res:?}"
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

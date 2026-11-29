@@ -98,8 +98,10 @@ and TLS 1.3), indexed by the
     - `maxmemory` evictions and passive/active TTL expiry deletes are not logged
       (TTL expiry is persisted via absolute `PXAT`/`PEXPIREAT`; evicted keys
       reappear after AOF replay).
-    - `EXEC` commands are logged individually without enclosing `MULTI`/`EXEC`
-      frames, so a crash mid-`EXEC` can restore a partial transaction on replay.
+    - Non-empty mutating `MULTI`/`EXEC` transactions are framed in enclosing
+      `MULTI` ... `EXEC` records in the AOF; replay discards incomplete
+      trailing `MULTI` blocks atomically and rejects nested or stray
+      transaction markers.
 
 ## Quick Start
 
