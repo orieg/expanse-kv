@@ -4,6 +4,7 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod cursor;
 pub mod metrics;
 pub mod router;
 pub mod server;

@@ -32,6 +32,7 @@ fn encode_double(v: f64, out: &mut Vec<u8>) {
 }
 
 use crate::config::ServerConfig;
+use crate::cursor::{CursorNamespace, CursorTable, InputCursor, parse_input_cursor};
 use crate::metrics::ServerMetrics;
 
 /// Number of cache-line-padded reader stripes in [`StripedTxGate`].
@@ -338,6 +339,11 @@ pub struct ServerState {
     /// 64-stripe per-key ordering gate held across engine mutation and AOF
     /// append when AOF logging is enabled.
     pub aof_key_gate: AofKeyGate,
+    /// Bounded server-wide cursor table mapping numeric `u64` (`< 2^63`) wire
+    /// IDs to ordered key bookmarks for `SCAN` and `HSCAN`. Leaf lock: never
+    /// acquired while holding `aof` or `aof_key_gate`, and never held across
+    /// engine calls.
+    pub cursors: Mutex<CursorTable>,
     /// Test-only deterministic hook invoked immediately after
     /// `AofSeqTicket::acquire` and before engine mutation to test per-key
     /// `AofKeyGate` serialization against sequence-inversion races.
@@ -373,6 +379,7 @@ impl ServerState {
             snapshot_path: None,
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
+            cursors: Mutex::new(CursorTable::new()),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -528,6 +535,7 @@ impl ServerState {
             snapshot_path: config.snapshot_path.clone(),
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
+            cursors: Mutex::new(CursorTable::new()),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -1842,7 +1850,7 @@ impl ServerState {
 
             // --- Scans ---
             b"SCAN" => {
-                self.handle_scan(args, out);
+                self.handle_scan(conn.id, args, out);
             }
             b"KEYS" => {
                 if args.len() != 2 {
@@ -1993,7 +2001,7 @@ impl ServerState {
                 }
             }
             b"HSCAN" => {
-                self.handle_hscan(args, out);
+                self.handle_hscan(conn.id, args, out);
             }
 
             // --- Sorted Sets ---
@@ -2405,14 +2413,14 @@ impl ServerState {
         }
     }
 
-    fn handle_scan(&self, args: &[&[u8]], out: &mut Vec<u8>) {
+    fn handle_scan(&self, conn_id: u64, args: &[&[u8]], out: &mut Vec<u8>) {
         if args.len() < 2 {
             self.err_arity("scan", out);
             return;
         }
-        let cursor = match decode_cursor(args[1]) {
+        let parsed_cursor = match parse_input_cursor(args[1]) {
             Ok(c) => c,
-            Err(()) => {
+            Err(_) => {
                 self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                 encode_simple_error(b"ERR invalid cursor", out);
                 return;
@@ -2445,9 +2453,34 @@ impl ServerState {
             }
         }
 
+        let (cursor, prev_cursor_id) = match parsed_cursor {
+            InputCursor::Start => (None, None),
+            InputCursor::Legacy(bm) => (Some(bm), None),
+            InputCursor::Numeric(id) => {
+                let resolved = self
+                    .cursors
+                    .lock()
+                    .expect("cursor table poisoned")
+                    .resolve(id, &CursorNamespace::Scan);
+                match resolved {
+                    Ok(bm) => (Some(bm), Some(id)),
+                    Err(_) => {
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        encode_simple_error(b"ERR invalid cursor", out);
+                        return;
+                    }
+                }
+            }
+        };
+
         let prefix = pattern.map_or(b"".as_slice(), extract_glob_prefix);
         let page = self.engine.scan(cursor.as_deref(), prefix, count);
-        let next_cur = encode_cursor(page.next_cursor.as_deref());
+        let next_cur = self.cursors.lock().expect("cursor table poisoned").advance(
+            conn_id,
+            CursorNamespace::Scan,
+            prev_cursor_id,
+            page.next_cursor,
+        );
         let matched: Vec<Vec<u8>> = match pattern {
             Some(pat) => page
                 .items
@@ -2465,14 +2498,14 @@ impl ServerState {
         }
     }
 
-    fn handle_hscan(&self, args: &[&[u8]], out: &mut Vec<u8>) {
+    fn handle_hscan(&self, conn_id: u64, args: &[&[u8]], out: &mut Vec<u8>) {
         if args.len() < 3 {
             self.err_arity("hscan", out);
             return;
         }
-        let cursor = match decode_cursor(args[2]) {
+        let parsed_cursor = match parse_input_cursor(args[2]) {
             Ok(c) => c,
-            Err(()) => {
+            Err(_) => {
                 self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                 encode_simple_error(b"ERR invalid cursor", out);
                 return;
@@ -2505,9 +2538,37 @@ impl ServerState {
             }
         }
 
+        let ns = CursorNamespace::HScan {
+            key: args[1].to_vec(),
+        };
+        let (cursor, prev_cursor_id) = match parsed_cursor {
+            InputCursor::Start => (None, None),
+            InputCursor::Legacy(bm) => (Some(bm), None),
+            InputCursor::Numeric(id) => {
+                let resolved = self
+                    .cursors
+                    .lock()
+                    .expect("cursor table poisoned")
+                    .resolve(id, &ns);
+                match resolved {
+                    Ok(bm) => (Some(bm), Some(id)),
+                    Err(_) => {
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        encode_simple_error(b"ERR invalid cursor", out);
+                        return;
+                    }
+                }
+            }
+        };
+
         match self.engine.hscan(args[1], cursor.as_deref(), count) {
             Ok(page) => {
-                let next_cur = encode_cursor(page.next_cursor.as_deref());
+                let next_cur = self.cursors.lock().expect("cursor table poisoned").advance(
+                    conn_id,
+                    ns,
+                    prev_cursor_id,
+                    page.next_cursor,
+                );
                 let matched: Vec<(Vec<u8>, Vec<u8>)> = match pattern {
                     Some(pat) => page
                         .items
@@ -2918,52 +2979,6 @@ fn parse_score_bound(bytes: &[u8]) -> Option<ScoreBound> {
         parse_f64(rest).map(ScoreBound::Exclusive)
     } else {
         parse_f64(bytes).map(ScoreBound::Inclusive)
-    }
-}
-
-/// Encodes a stateless bookmark cursor as hex (`"0"` when scan is complete).
-fn encode_cursor(cursor: Option<&[u8]>) -> String {
-    match cursor {
-        None => "0".to_string(),
-        Some(bytes) => {
-            let mut s = String::with_capacity(2 + bytes.len() * 2);
-            s.push_str("1:");
-            for &b in bytes {
-                s.push_str(&format!("{b:02x}"));
-            }
-            s
-        }
-    }
-}
-
-/// Decodes a `SCAN`/`HSCAN` cursor (`"0"` -> start, `"1:<hex>"` -> bookmark).
-fn decode_cursor(raw: &[u8]) -> Result<Option<Vec<u8>>, ()> {
-    if raw == b"0" {
-        return Ok(None);
-    }
-    let Some(hex) = raw.strip_prefix(b"1:") else {
-        return Err(());
-    };
-    if (hex.len() & 1) != 0 {
-        return Err(());
-    }
-    let mut out = Vec::with_capacity(hex.len() / 2);
-    let mut i = 0;
-    while i < hex.len() {
-        let hi = hex_nibble(hex[i])?;
-        let lo = hex_nibble(hex[i + 1])?;
-        out.push((hi << 4) | lo);
-        i += 2;
-    }
-    Ok(Some(out))
-}
-
-fn hex_nibble(b: u8) -> Result<u8, ()> {
-    match b {
-        b'0'..=b'9' => Ok(b - b'0'),
-        b'a'..=b'f' => Ok(b - b'a' + 10),
-        b'A'..=b'F' => Ok(b - b'A' + 10),
-        _ => Err(()),
     }
 }
 
@@ -4711,6 +4726,373 @@ mod tests {
                     String::from_utf8_lossy(&direct_out),
                 );
             }
+        }
+    }
+
+    fn parse_scan_reply(raw: &[u8]) -> (String, Vec<Vec<u8>>) {
+        use expanse_kv_core::resp::{ParseStatus, RespFrame, parse_frame};
+        let ParseStatus::Complete { frame, .. } = parse_frame(raw).expect("valid RESP reply")
+        else {
+            panic!("incomplete RESP frame");
+        };
+        let RespFrame::Array(top) = frame else {
+            panic!(
+                "expected 2-element RESP array, got {:?}",
+                String::from_utf8_lossy(raw)
+            );
+        };
+        assert_eq!(top.len(), 2);
+        let RespFrame::BulkString(cur_bytes) = &top[0] else {
+            panic!("expected bulk string cursor");
+        };
+        let RespFrame::Array(items) = &top[1] else {
+            panic!("expected array of items");
+        };
+        let cur = String::from_utf8(cur_bytes.to_vec()).expect("utf8 cursor");
+        let out = items
+            .iter()
+            .map(|f| match f {
+                RespFrame::BulkString(b) => b.to_vec(),
+                _ => panic!("expected bulk string item"),
+            })
+            .collect();
+        (cur, out)
+    }
+
+    #[test]
+    fn scan_and_hscan_numeric_cursors_under_concurrent_inserts_and_deletes() {
+        use std::collections::HashSet;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let state = Arc::new(ServerState::from_config(&ServerConfig::default()).unwrap());
+        let mut setup_conn = ConnState::new(true);
+        setup_conn.id = 1;
+
+        // Stable keys/fields present throughout the entire scan.
+        let stable_keys: Vec<Vec<u8>> = (0..120u32)
+            .map(|i| format!("stable:k:{i:04}").into_bytes())
+            .collect();
+        for k in &stable_keys {
+            assert_eq!(
+                exec_cmd(&state, &mut setup_conn, &[b"SET", k.as_slice(), b"v"]),
+                b"+OK\r\n"
+            );
+        }
+        let stable_fields: Vec<Vec<u8>> = (0..120u32)
+            .map(|i| format!("stable:f:{i:04}").into_bytes())
+            .collect();
+        for f in &stable_fields {
+            let _ = exec_cmd(
+                &state,
+                &mut setup_conn,
+                &[b"HSET", b"myhash", f.as_slice(), b"hv"],
+            );
+        }
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let st_w = Arc::clone(&state);
+        let stop_w = Arc::clone(&stop);
+        let writer = std::thread::spawn(move || {
+            let mut wconn = ConnState::new(true);
+            wconn.id = 50;
+            let mut round = 0u64;
+            while !stop_w.load(Ordering::Relaxed) {
+                let k = format!("churn:k:{}", round % 64).into_bytes();
+                let f = format!("churn:f:{}", round % 64).into_bytes();
+                if (round & 1) == 0 {
+                    let _ = exec_cmd(&st_w, &mut wconn, &[b"SET", &k, b"v"]);
+                    let _ = exec_cmd(&st_w, &mut wconn, &[b"HSET", b"myhash", &f, b"v"]);
+                } else {
+                    let _ = exec_cmd(&st_w, &mut wconn, &[b"DEL", &k]);
+                    let _ = exec_cmd(&st_w, &mut wconn, &[b"HDEL", b"myhash", &f]);
+                }
+                round += 1;
+            }
+        });
+
+        // Full SCAN iteration.
+        let mut scan_conn = ConnState::new(true);
+        scan_conn.id = 2;
+        let mut cur = "0".to_string();
+        let mut seen_keys = HashSet::new();
+        let mut pages = 0usize;
+        loop {
+            let out = exec_cmd(
+                &state,
+                &mut scan_conn,
+                &[b"SCAN", cur.as_bytes(), b"COUNT", b"5"],
+            );
+            let (next_cur, items) = parse_scan_reply(&out);
+            pages += 1;
+            for k in items {
+                seen_keys.insert(k);
+            }
+            if next_cur == "0" {
+                break;
+            }
+            let id: u64 = next_cur.parse().expect("SCAN cursor must be decimal u64");
+            assert!(id > 0 && id <= crate::cursor::MAX_CURSOR_ID);
+            cur = next_cur;
+        }
+        assert!(pages > 5);
+        for k in &stable_keys {
+            assert!(
+                seen_keys.contains(k),
+                "stable key {:?} missed during concurrent SCAN",
+                String::from_utf8_lossy(k)
+            );
+        }
+
+        // Full HSCAN iteration.
+        let mut hcur = "0".to_string();
+        let mut seen_fields = HashSet::new();
+        let mut hpages = 0usize;
+        loop {
+            let out = exec_cmd(
+                &state,
+                &mut scan_conn,
+                &[b"HSCAN", b"myhash", hcur.as_bytes(), b"COUNT", b"5"],
+            );
+            let (next_cur, items) = parse_scan_reply(&out);
+            hpages += 1;
+            for pair in items.as_chunks::<2>().0 {
+                seen_fields.insert(pair[0].clone());
+            }
+            if next_cur == "0" {
+                break;
+            }
+            let id: u64 = next_cur.parse().expect("HSCAN cursor must be decimal u64");
+            assert!(id > 0 && id <= crate::cursor::MAX_CURSOR_ID);
+            hcur = next_cur;
+        }
+        assert!(hpages > 5);
+        for f in &stable_fields {
+            assert!(
+                seen_fields.contains(f),
+                "stable field {:?} missed during concurrent HSCAN",
+                String::from_utf8_lossy(f)
+            );
+        }
+
+        stop.store(true, Ordering::Relaxed);
+        writer.join().unwrap();
+
+        // Accounting returns to zero when all scans finish (no leak).
+        let tbl = state.cursors.lock().unwrap();
+        assert_eq!(tbl.len(), 0);
+        assert_eq!(tbl.total_bytes(), 0);
+        assert_eq!(tbl.tracked_conns(), 0);
+    }
+
+    #[test]
+    fn scan_cursor_wrong_namespace_wrong_key_unknown_and_restart() {
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let mut conn = ConnState::new(true);
+        conn.id = 1;
+        for i in 0..20u32 {
+            let k = format!("k:{i:03}").into_bytes();
+            let _ = exec_cmd(&state, &mut conn, &[b"SET", &k, b"v"]);
+            let _ = exec_cmd(&state, &mut conn, &[b"HSET", b"h1", &k, b"v"]);
+            let _ = exec_cmd(&state, &mut conn, &[b"HSET", b"h2", &k, b"v"]);
+        }
+
+        let (scan_cur, _) = parse_scan_reply(&exec_cmd(
+            &state,
+            &mut conn,
+            &[b"SCAN", b"0", b"COUNT", b"2"],
+        ));
+        let (h1_cur, _) = parse_scan_reply(&exec_cmd(
+            &state,
+            &mut conn,
+            &[b"HSCAN", b"h1", b"0", b"COUNT", b"2"],
+        ));
+        assert_ne!(scan_cur, "0");
+        assert_ne!(h1_cur, "0");
+
+        // Wrong namespace: SCAN cursor in HSCAN, HSCAN cursor in SCAN.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"HSCAN", b"h1", scan_cur.as_bytes()]),
+            b"-ERR invalid cursor\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SCAN", h1_cur.as_bytes()]),
+            b"-ERR invalid cursor\r\n"
+        );
+        // Wrong hash key: h1 cursor in h2.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"HSCAN", b"h2", h1_cur.as_bytes()]),
+            b"-ERR invalid cursor\r\n"
+        );
+        // Unknown numeric cursor.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SCAN", b"999999999"]),
+            b"-ERR invalid cursor\r\n"
+        );
+        // Restart (new ServerState with empty CursorTable) rejects pre-restart cursor.
+        let restarted = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let mut conn2 = ConnState::new(true);
+        conn2.id = 1;
+        assert_eq!(
+            exec_cmd(&restarted, &mut conn2, &[b"SCAN", scan_cur.as_bytes()]),
+            b"-ERR invalid cursor\r\n"
+        );
+    }
+
+    #[test]
+    fn scan_cursor_legacy_text_input_cross_conn_resume_and_disconnect() {
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let mut conn1 = ConnState::new(true);
+        conn1.id = 11;
+        for i in 0..15u32 {
+            let k = format!("key:{i:02}").into_bytes();
+            let _ = exec_cmd(&state, &mut conn1, &[b"SET", &k, b"v"]);
+        }
+
+        // Legacy 1:<hex> input is still accepted and returns a numeric next cursor.
+        let legacy = crate::cursor::encode_legacy_cursor(b"key:03");
+        let (num_cur, items) = parse_scan_reply(&exec_cmd(
+            &state,
+            &mut conn1,
+            &[b"SCAN", legacy.as_bytes(), b"COUNT", b"3"],
+        ));
+        assert!(!items.is_empty());
+        assert_ne!(num_cur, "0");
+        let _: u64 = num_cur
+            .parse()
+            .expect("numeric next cursor after legacy input");
+
+        // Drop conn1 (simulating disconnect) and resume on pooled conn2.
+        drop(conn1);
+        let mut conn2 = ConnState::new(true);
+        conn2.id = 22;
+        let (next_cur, items2) = parse_scan_reply(&exec_cmd(
+            &state,
+            &mut conn2,
+            &[b"SCAN", num_cur.as_bytes(), b"COUNT", b"3"],
+        ));
+        assert!(!items2.is_empty());
+        assert_ne!(next_cur, "0");
+        {
+            let tbl = state.cursors.lock().unwrap();
+            assert_eq!(tbl.conn_entries(11), 1);
+            assert_eq!(tbl.conn_entries(22), 1);
+        }
+        // Finish scan on conn2 -> accounting returns to zero.
+        let mut cur = next_cur;
+        while cur != "0" {
+            let (nc, _) = parse_scan_reply(&exec_cmd(
+                &state,
+                &mut conn2,
+                &[b"SCAN", cur.as_bytes(), b"COUNT", b"100"],
+            ));
+            cur = nc;
+        }
+        let tbl = state.cursors.lock().unwrap();
+        assert_eq!(tbl.len(), 0);
+        assert_eq!(tbl.total_bytes(), 0);
+        assert_eq!(tbl.tracked_conns(), 0);
+    }
+
+    #[test]
+    fn scan_cursor_oversized_key_falls_back_to_legacy_and_completes() {
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        // Configure a small per-entry limit to exercise the oversized fallback cleanly.
+        *state.cursors.lock().unwrap() =
+            crate::cursor::CursorTable::with_limits(64, 4096, 32, 1024, 32);
+
+        let mut conn = ConnState::new(true);
+        conn.id = 1;
+        let _ = exec_cmd(&state, &mut conn, &[b"SET", b"a_short", b"v"]);
+        let long_key = vec![b'b'; 48];
+        let _ = exec_cmd(&state, &mut conn, &[b"SET", &long_key, b"v"]);
+        let _ = exec_cmd(&state, &mut conn, &[b"SET", b"c_short", b"v"]);
+
+        let mut cur = "0".to_string();
+        let mut saw_legacy_fallback = false;
+        let mut seen = Vec::new();
+        loop {
+            let (nc, items) = parse_scan_reply(&exec_cmd(
+                &state,
+                &mut conn,
+                &[b"SCAN", cur.as_bytes(), b"COUNT", b"1"],
+            ));
+            seen.extend(items);
+            if nc.starts_with("1:") {
+                saw_legacy_fallback = true;
+            }
+            if nc == "0" {
+                break;
+            }
+            cur = nc;
+        }
+        assert!(
+            saw_legacy_fallback,
+            "expected legacy 1:<hex> fallback for oversized key"
+        );
+        assert!(seen.contains(&b"a_short".to_vec()));
+        assert!(seen.contains(&long_key));
+        assert!(seen.contains(&b"c_short".to_vec()));
+    }
+
+    #[test]
+    fn scan_concurrent_scanners_and_multi_exec_no_deadlock_with_tx_gate() {
+        use std::sync::Arc;
+
+        let state = Arc::new(ServerState::from_config(&ServerConfig::default()).unwrap());
+        let mut init_conn = ConnState::new(true);
+        init_conn.id = 1;
+        for i in 0..80u32 {
+            let k = format!("tx:k:{i:03}").into_bytes();
+            let _ = exec_cmd(&state, &mut init_conn, &[b"SET", &k, b"v"]);
+        }
+
+        let mut handles = Vec::new();
+        // 4 concurrent SCAN/HSCAN threads.
+        for t in 0..4u64 {
+            let st = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                let mut c = ConnState::new(true);
+                c.id = 100 + t;
+                c.worker_stripe = t as usize;
+                for _ in 0..5 {
+                    let mut cur = "0".to_string();
+                    loop {
+                        let (nc, _) = parse_scan_reply(&exec_cmd(
+                            &st,
+                            &mut c,
+                            &[b"SCAN", cur.as_bytes(), b"COUNT", b"4"],
+                        ));
+                        if nc == "0" {
+                            break;
+                        }
+                        cur = nc;
+                    }
+                }
+            }));
+        }
+        // 2 concurrent MULTI/EXEC writers acquiring exclusive tx_gate + SCAN inside MULTI.
+        for t in 0..2u64 {
+            let st = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                let mut c = ConnState::new(true);
+                c.id = 200 + t;
+                c.worker_stripe = (4 + t) as usize;
+                for i in 0..30u32 {
+                    let k = format!("tx:m:{t}:{i}").into_bytes();
+                    assert_eq!(exec_cmd(&st, &mut c, &[b"MULTI"]), b"+OK\r\n");
+                    assert_eq!(exec_cmd(&st, &mut c, &[b"SET", &k, b"v"]), b"+QUEUED\r\n");
+                    assert_eq!(
+                        exec_cmd(&st, &mut c, &[b"SCAN", b"0", b"COUNT", b"5"]),
+                        b"+QUEUED\r\n"
+                    );
+                    let out = exec_cmd(&st, &mut c, &[b"EXEC"]);
+                    assert!(out.starts_with(b"*2\r\n"));
+                }
+            }));
+        }
+        for h in handles {
+            h.join().expect("thread panicked or deadlocked");
         }
     }
 }
