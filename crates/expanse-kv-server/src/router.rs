@@ -297,6 +297,11 @@ pub struct ServerState {
     /// 64-stripe per-key ordering gate held across engine mutation and AOF
     /// append when AOF logging is enabled.
     pub aof_key_gate: AofKeyGate,
+    /// Test-only deterministic hook invoked immediately after
+    /// `AofSeqTicket::acquire` and before engine mutation to test per-key
+    /// `AofKeyGate` serialization against sequence-inversion races.
+    #[cfg(test)]
+    aof_pre_apply_hook: Option<AofPreAppendHook>,
     /// Test-only deterministic hook invoked immediately before `append_aof`
     /// to test apply-order vs AOF-append-order races.
     #[cfg(test)]
@@ -322,6 +327,8 @@ impl ServerState {
             snapshot_path: None,
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
+            #[cfg(test)]
+            aof_pre_apply_hook: None,
             #[cfg(test)]
             aof_pre_append_hook: None,
         };
@@ -430,6 +437,8 @@ impl ServerState {
             snapshot_path: config.snapshot_path.clone(),
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
+            #[cfg(test)]
+            aof_pre_apply_hook: None,
             #[cfg(test)]
             aof_pre_append_hook: None,
         })
@@ -700,6 +709,12 @@ impl ServerState {
                     } else {
                         AofSeqTicket::none(self)
                     };
+                    #[cfg(test)]
+                    if self.aof.is_some()
+                        && let Some(ref hook) = self.aof_pre_apply_hook
+                    {
+                        hook(args);
+                    }
                     let mutated = self.handle_set(args, conn.resp3, reader, out);
                     if mutated {
                         #[cfg(test)]
@@ -791,9 +806,10 @@ impl ServerState {
     /// error; the already-applied in-memory mutation is not rolled back
     /// (append-after-apply semantics; only a successful `BGREWRITEAOF` before
     /// restart repairs the missing AOF command, while a restart without a prior
-    /// rewrite drops the unlogged in-memory change permanently). Passive/active TTL expiry deletes and `maxmemory`
-    /// eviction deletes are not logged to the AOF (TTL expiry is persisted via
-    /// absolute `PXAT`/`PEXPIREAT` timestamps; eviction remains in-memory only).
+    /// rewrite drops the unlogged in-memory change permanently). Passive/active
+    /// TTL expiry deletes and `maxmemory` eviction deletes are not logged to
+    /// the AOF (TTL expiry is persisted via absolute `PXAT`/`PEXPIREAT`
+    /// timestamps; eviction remains in-memory only).
     fn commit_aof_ordered(
         &self,
         seq: u64,
@@ -982,6 +998,14 @@ impl ServerState {
         } else {
             AofSeqTicket::none(self)
         };
+        #[cfg(test)]
+        if log_aof
+            && self.aof.is_some()
+            && is_mutating_command(cmd)
+            && let Some(ref hook) = self.aof_pre_apply_hook
+        {
+            hook(args);
+        }
 
         match cmd {
             // --- Connection & Server ---
@@ -2805,6 +2829,154 @@ mod tests {
         assert!(
             pos_a < pos_b,
             "cross-key causal violation: key_b (offset {pos_b}) logged before key_a (offset {pos_a})"
+        );
+    }
+
+    fn run_pre_apply_inversion_case(
+        case_name: &str,
+        seed: Option<(&[u8], &[u8])>,
+        cmd_a: Vec<Vec<u8>>,
+        cmd_b: Vec<Vec<u8>>,
+    ) {
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "expanse-kv-aof-pre-apply-{}-{}",
+            std::process::id(),
+            case_name
+        ));
+        if tmp_dir.exists() {
+            std::fs::remove_dir_all(&tmp_dir).unwrap();
+        }
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+        let aof_path = tmp_dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+
+        if let Some((k, v)) = seed {
+            let mut c = ConnState::new(true);
+            let mut r = state.engine.reader();
+            let mut out = Vec::new();
+            state.handle_command(&[b"SET", k, v], &mut c, &mut r, &mut out);
+        }
+
+        let a_has_ticket = Arc::new(AtomicBool::new(false));
+        let b_applied = Arc::new(AtomicBool::new(false));
+
+        let a_has_ticket_hook = Arc::clone(&a_has_ticket);
+        let b_applied_wait = Arc::clone(&b_applied);
+        let cmd_a_tag = cmd_a.clone();
+        state.aof_pre_apply_hook = Some(Arc::new(move |args: &[&[u8]]| {
+            let matches_a = args.len() == cmd_a_tag.len()
+                && args
+                    .iter()
+                    .zip(cmd_a_tag.iter())
+                    .all(|(a, b)| *a == b.as_slice());
+            if matches_a && !a_has_ticket_hook.swap(true, Ordering::SeqCst) {
+                for _ in 0..100_000 {
+                    if b_applied_wait.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }));
+
+        let b_applied_hook = Arc::clone(&b_applied);
+        let cmd_b_tag = cmd_b.clone();
+        state.aof_pre_append_hook = Some(Arc::new(move |args: &[&[u8]]| {
+            let matches_b = args.len() == cmd_b_tag.len()
+                && args
+                    .iter()
+                    .zip(cmd_b_tag.iter())
+                    .all(|(a, b)| *a == b.as_slice());
+            if matches_b {
+                b_applied_hook.store(true, Ordering::Release);
+            }
+        }));
+
+        let state = Arc::new(state);
+        let st_a = Arc::clone(&state);
+        let st_b = Arc::clone(&state);
+        let a_has_ticket_b = Arc::clone(&a_has_ticket);
+
+        let t_a = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            conn.worker_stripe = 0;
+            let mut reader = st_a.engine.reader();
+            let mut out = Vec::new();
+            let refs: Vec<&[u8]> = cmd_a.iter().map(Vec::as_slice).collect();
+            st_a.handle_command(&refs, &mut conn, &mut reader, &mut out);
+        });
+
+        let t_b = std::thread::spawn(move || {
+            while !a_has_ticket_b.load(Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let mut conn = ConnState::new(true);
+            conn.worker_stripe = 1;
+            let mut reader = st_b.engine.reader();
+            let mut out = Vec::new();
+            let refs: Vec<&[u8]> = cmd_b.iter().map(Vec::as_slice).collect();
+            st_b.handle_command(&refs, &mut conn, &mut reader, &mut out);
+        });
+
+        t_a.join().unwrap();
+        t_b.join().unwrap();
+        state.flush_aof().unwrap();
+
+        let live = state.engine.get(b"k").unwrap();
+        drop(state);
+
+        let replayed = ServerState::from_config(&cfg).unwrap();
+        let after = replayed.engine.get(b"k").unwrap();
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+
+        assert_eq!(
+            after, live,
+            "case `{case_name}`: pre-apply sequence inversion diverged AOF replay ({after:?}) from live ({live:?})"
+        );
+    }
+
+    #[test]
+    fn aof_key_gate_prevents_pre_apply_sequence_inversion() {
+        // 1. SET fast path vs SET fast path on same key
+        run_pre_apply_inversion_case(
+            "set_vs_set",
+            None,
+            vec![b"SET".to_vec(), b"k".to_vec(), b"vA".to_vec()],
+            vec![b"SET".to_vec(), b"k".to_vec(), b"vB".to_vec()],
+        );
+        // 2. SET fast path vs DEL (dispatch_direct_inner) on same key
+        run_pre_apply_inversion_case(
+            "set_vs_del",
+            None,
+            vec![b"SET".to_vec(), b"k".to_vec(), b"alive".to_vec()],
+            vec![b"DEL".to_vec(), b"k".to_vec()],
+        );
+        // 3. DEL (dispatch_direct_inner) vs SET fast path on same key
+        run_pre_apply_inversion_case(
+            "del_vs_set",
+            Some((b"k", b"seed")),
+            vec![b"DEL".to_vec(), b"k".to_vec()],
+            vec![b"SET".to_vec(), b"k".to_vec(), b"after_del".to_vec()],
+        );
+        // 4. INCR (dispatch_direct_inner RMW) vs SET fast path on same key
+        run_pre_apply_inversion_case(
+            "incr_vs_set",
+            Some((b"k", b"0")),
+            vec![b"INCR".to_vec(), b"k".to_vec()],
+            vec![b"SET".to_vec(), b"k".to_vec(), b"100".to_vec()],
+        );
+        // 5. Multi-key DEL (lock_multi) vs SET fast path (lock_single) on shared key
+        run_pre_apply_inversion_case(
+            "multi_del_vs_set",
+            Some((b"k", b"seed")),
+            vec![b"DEL".to_vec(), b"k_other".to_vec(), b"k".to_vec()],
+            vec![b"SET".to_vec(), b"k".to_vec(), b"after_multi_del".to_vec()],
         );
     }
 }
