@@ -1207,6 +1207,12 @@ impl Engine {
     /// starting strictly after `cursor`, yielding up to `count` live keys in
     /// global byte-lexicographical order across all `P` shards.
     ///
+    /// Bounds total inspected entries per call (including skipped expired keys)
+    /// to `count * 10` clamped to `[64, 2 * MAX_SCAN_COUNT]` so scanning across
+    /// a large run of expired keys returns an intermediate cursor (possibly
+    /// with an empty or partial `items` list) instead of doing unbounded work
+    /// in a single call.
+    ///
     /// Never holds a reclamation epoch pin across calls (`AGENTS.md` §2.5).
     #[must_use]
     pub fn scan(&self, cursor: Option<&[u8]>, prefix: &[u8], count: usize) -> ScanPage<Vec<u8>> {
@@ -1252,12 +1258,17 @@ impl Engine {
             };
         }
 
-        // P-way stateless merge with bounded per-shard fetch and exact safe cutoff.
+        // P-way stateless merge with bounded per-shard fetch, exact safe
+        // cutoff, and a per-call work budget bounding skipped expired entries.
         let p = self.shards.len();
         let per_shard = (count / p).max(8).saturating_mul(2);
+        let work_budget = count
+            .saturating_mul(10)
+            .clamp(64, MAX_SCAN_COUNT.saturating_mul(2));
         let mut items = Vec::with_capacity(count);
         let mut last_raw: Option<Vec<u8>> = None;
         let mut has_more = false;
+        let mut inspected = 0usize;
 
         loop {
             let mut merged: Vec<(Vec<u8>, u64)> = Vec::with_capacity(per_shard * p);
@@ -1289,7 +1300,7 @@ impl Engine {
 
             let mut reached_limit = false;
             let mut consumed_all_merged = true;
-            for (idx, (ek, handle)) in merged.iter().enumerate() {
+            for (ek, handle) in &merged {
                 if let Some(ref cut) = cutoff
                     && ek > cut
                 {
@@ -1299,13 +1310,13 @@ impl Engine {
                 let Ok(raw_key) = decode_string_key(ek) else {
                     continue;
                 };
-                if items.len() == count {
+                if items.len() == count || inspected >= work_budget {
                     has_more = true;
                     reached_limit = true;
                     consumed_all_merged = false;
-                    let _ = idx;
                     break;
                 }
+                inspected += 1;
                 last_raw = Some(raw_key.to_vec());
                 let live = ValueSlab::is_inline(*handle)
                     || self
@@ -1324,7 +1335,7 @@ impl Engine {
                 has_more = false;
                 break;
             }
-            if items.len() == count {
+            if items.len() == count || inspected >= work_budget {
                 has_more = any_non_exhausted || !consumed_all_merged;
                 break;
             }
@@ -2445,5 +2456,83 @@ mod tests {
             nil_reads, 0,
             "concurrent GET must never observe transient nil on an always-present key"
         );
+    }
+
+    #[test]
+    fn scan_bounds_skipped_expired_entries_and_advances_cursor_exactly_once() {
+        for shard_count in [1usize, 8usize] {
+            let eng = Engine::new(EngineConfig {
+                shards: shard_count,
+                ..EngineConfig::default()
+            });
+
+            // Insert 5,000 already-expired keys followed lexicographically by
+            // 25 live keys.
+            let expired_opts = SetOptions {
+                expiry_ms: Some(1),
+                ..SetOptions::default()
+            };
+            for i in 0..5_000usize {
+                let k = format!("exp:{i:05}");
+                let _ = eng.set(k.as_bytes(), b"v", expired_opts).unwrap();
+            }
+            let mut expected_live = Vec::with_capacity(25);
+            for i in 0..25usize {
+                let k = format!("z_live:{i:02}").into_bytes();
+                let _ = eng.set(&k, b"live", SetOptions::default()).unwrap();
+                expected_live.push(k);
+            }
+
+            // First SCAN COUNT 10 call MUST stop within the per-call work
+            // budget (not scan all 5,000 expired keys to reach `z_live:00`).
+            let first = eng.scan(None, b"", 10);
+            assert!(
+                first.items.is_empty(),
+                "shard_count={shard_count}: first SCAN COUNT 10 over 5,000 expired keys must return empty page within work budget, got {} live items",
+                first.items.len()
+            );
+            let first_cur = first
+                .next_cursor
+                .as_ref()
+                .expect("first SCAN must return an advancing intermediate cursor");
+            assert!(
+                first_cur.starts_with(b"exp:"),
+                "shard_count={shard_count}: first cursor should stop inside expired run, got {:?}",
+                String::from_utf8_lossy(first_cur)
+            );
+
+            // Walk the entire keyspace via repeated SCAN COUNT 10 calls:
+            // cursors must strictly advance, multiple pages must be required,
+            // and the union of items must equal `expected_live` exactly once.
+            let mut collected = Vec::new();
+            let mut cursor: Option<Vec<u8>> = None;
+            let mut pages = 0usize;
+            loop {
+                let page = eng.scan(cursor.as_deref(), b"", 10);
+                pages += 1;
+                collected.extend(page.items);
+                match (&cursor, &page.next_cursor) {
+                    (Some(prev), Some(next)) => {
+                        assert!(
+                            next > prev,
+                            "shard_count={shard_count}: SCAN cursor failed to strictly advance ({prev:?} -> {next:?})"
+                        );
+                    }
+                    (_, None) => break,
+                    (None, Some(_)) => {}
+                }
+                cursor = page.next_cursor;
+                assert!(pages <= 2_000, "SCAN did not terminate");
+            }
+
+            assert!(
+                pages >= 20,
+                "shard_count={shard_count}: expected bounded multi-page traversal over 5,000 expired keys, took only {pages} page(s)"
+            );
+            assert_eq!(
+                collected, expected_live,
+                "shard_count={shard_count}: SCAN over expired+live keys must return every live key exactly once in order"
+            );
+        }
     }
 }
