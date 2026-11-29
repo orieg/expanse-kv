@@ -885,28 +885,128 @@ impl ServerState {
                     AofSeqTicket::none(self)
                 };
                 let mut tx_aof_sink: (Vec<u8>, u64) = (Vec::new(), 0);
-                encode_array_header(queued.len(), out);
-                for qcmd in &queued {
-                    let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
-                    // Buffer mutated commands into `tx_aof_sink` so they commit
-                    // atomically inside a single `MULTI ... EXEC` AOF frame.
-                    self.dispatch_direct_inner(
-                        &refs,
-                        conn,
-                        reader,
-                        out,
-                        AofLogMode::InTx(&mut tx_aof_sink),
-                    );
+
+                // Detect persistence commands (`SAVE`, `BGSAVE`, `BGREWRITEAOF`)
+                // queued inside `MULTI`: execute them only AFTER the entire
+                // transaction commits in memory and AOF (still under
+                // `tx_gate.write()`), preserving exact reply order so rewrites
+                // and snapshots never split a transaction.
+                #[derive(Clone, Copy)]
+                enum DeferredAdmin {
+                    Save,
+                    BgSave,
+                    BgRewriteAof,
                 }
-                if tx_aof_sink.1 > 0 {
-                    conn.aof_encode_buf.clear();
-                    encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
-                    conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
-                    encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
-                    if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
-                        out.truncate(reply_start);
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        encode_simple_error(e.as_bytes(), out);
+                let has_deferred_admin = queued.iter().any(|qcmd| {
+                    qcmd.first().is_some_and(|c| {
+                        let mut buf = [0u8; 24];
+                        matches!(
+                            uppercase_stack(c, &mut buf),
+                            b"SAVE" | b"BGSAVE" | b"BGREWRITEAOF"
+                        )
+                    })
+                });
+
+                if !has_deferred_admin {
+                    encode_array_header(queued.len(), out);
+                    for qcmd in &queued {
+                        let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
+                        // Buffer mutated commands into `tx_aof_sink` so they commit
+                        // atomically inside a single `MULTI ... EXEC` AOF frame.
+                        self.dispatch_direct_inner(
+                            &refs,
+                            conn,
+                            reader,
+                            out,
+                            AofLogMode::InTx(&mut tx_aof_sink),
+                        );
+                    }
+                    if tx_aof_sink.1 > 0 {
+                        conn.aof_encode_buf.clear();
+                        encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
+                        conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
+                        encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
+                        if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
+                            out.truncate(reply_start);
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(e.as_bytes(), out);
+                        }
+                    }
+                } else {
+                    let mut replies: Vec<Vec<u8>> = vec![Vec::new(); queued.len()];
+                    let mut deferred: Vec<(usize, DeferredAdmin)> = Vec::new();
+                    for (idx, qcmd) in queued.iter().enumerate() {
+                        let admin_op = qcmd.first().and_then(|c| {
+                            let mut buf = [0u8; 24];
+                            match uppercase_stack(c, &mut buf) {
+                                b"SAVE" => Some(DeferredAdmin::Save),
+                                b"BGSAVE" => Some(DeferredAdmin::BgSave),
+                                b"BGREWRITEAOF" => Some(DeferredAdmin::BgRewriteAof),
+                                _ => None,
+                            }
+                        });
+                        if let Some(op) = admin_op {
+                            deferred.push((idx, op));
+                            continue;
+                        }
+                        let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
+                        self.dispatch_direct_inner(
+                            &refs,
+                            conn,
+                            reader,
+                            &mut replies[idx],
+                            AofLogMode::InTx(&mut tx_aof_sink),
+                        );
+                    }
+                    if tx_aof_sink.1 > 0 {
+                        conn.aof_encode_buf.clear();
+                        encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
+                        conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
+                        encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
+                        if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(e.as_bytes(), out);
+                            return;
+                        }
+                    } else {
+                        drop(seq_ticket);
+                    }
+                    // Now that the full transaction is committed in memory and
+                    // AOF, run deferred persistence commands under the same
+                    // `tx_gate.write()` guard and place their replies in the
+                    // original slot positions.
+                    for (idx, op) in deferred {
+                        let slot = &mut replies[idx];
+                        match op {
+                            DeferredAdmin::Save => match self.save_snapshot() {
+                                Ok(()) => encode_simple_string(b"OK", slot),
+                                Err(msg) => {
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(msg.as_bytes(), slot);
+                                }
+                            },
+                            DeferredAdmin::BgSave => match self.save_snapshot() {
+                                Ok(()) => encode_simple_string(b"Background saving started", slot),
+                                Err(msg) => {
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(msg.as_bytes(), slot);
+                                }
+                            },
+                            DeferredAdmin::BgRewriteAof => match self.rewrite_aof_inner(true) {
+                                Ok(()) => encode_simple_string(
+                                    b"Background append only file rewriting started",
+                                    slot,
+                                ),
+                                Err(msg) => {
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(msg.as_bytes(), slot);
+                                }
+                            },
+                        }
+                    }
+                    encode_array_header(replies.len(), out);
+                    for reply in &replies {
+                        out.extend_from_slice(reply);
                     }
                 }
                 return;
@@ -3800,11 +3900,15 @@ mod tests {
         assert_eq!(cut_replayed.engine.get(b"tx2").unwrap(), None);
         drop(cut_replayed);
 
-        // BGREWRITEAOF, SAVE, and BGSAVE must be rejected inside MULTI/EXEC so
-        // transactions are never split across an AOF rewrite or mid-tx snapshot.
+        // BGREWRITEAOF and SAVE inside MULTI/EXEC are accepted and deferred
+        // until after the full transaction commits in memory and AOF (keeping
+        // reply order), so neither the rewritten AOF nor the snapshot sees a
+        // split half-transaction.
         let rw_aof = tmp_dir.join("tx-bgrewrite.aof");
+        let rw_snap = tmp_dir.join("tx-save.ekv");
         let rw_cfg = ServerConfig {
-            aof_path: Some(rw_aof),
+            aof_path: Some(rw_aof.clone()),
+            snapshot_path: Some(rw_snap.clone()),
             fsync_policy: FsyncPolicy::Always,
             ..ServerConfig::default()
         };
@@ -3824,34 +3928,34 @@ mod tests {
             b"+QUEUED\r\n"
         );
         assert_eq!(
-            exec_cmd(&rw_state, &mut rw_conn, &[b"BGSAVE"]),
-            b"+QUEUED\r\n"
-        );
-        assert_eq!(
             exec_cmd(&rw_state, &mut rw_conn, &[b"INCR", b"c"]),
             b"+QUEUED\r\n"
         );
-        let rw_exec_out = exec_cmd(&rw_state, &mut rw_conn, &[b"EXEC"]);
-        let rw_exec_str = String::from_utf8_lossy(&rw_exec_out);
-        assert!(
-            rw_exec_str
-                .contains("-ERR BGREWRITEAOF cannot be called inside a MULTI/EXEC transaction"),
-            "BGREWRITEAOF inside EXEC must be rejected, got {rw_exec_str:?}"
-        );
-        assert!(
-            rw_exec_str.contains("-ERR SAVE cannot be called inside a MULTI/EXEC transaction"),
-            "SAVE inside EXEC must be rejected, got {rw_exec_str:?}"
-        );
-        assert!(
-            rw_exec_str.contains("-ERR BGSAVE cannot be called inside a MULTI/EXEC transaction"),
-            "BGSAVE inside EXEC must be rejected, got {rw_exec_str:?}"
+        assert_eq!(
+            exec_cmd(&rw_state, &mut rw_conn, &[b"EXEC"]),
+            b"*4\r\n:1\r\n+Background append only file rewriting started\r\n+OK\r\n:2\r\n"
         );
         rw_state.flush_aof().unwrap();
         drop(rw_state);
 
-        let rw_replayed = ServerState::from_config(&rw_cfg).unwrap();
+        // Both the rewritten AOF and the snapshot must observe the complete
+        // transaction (`c == 2`, not split `c == 1` or double-applied `c == 3`).
+        let aof_only_cfg = ServerConfig {
+            aof_path: Some(rw_aof),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let rw_replayed = ServerState::from_config(&aof_only_cfg).unwrap();
         assert_eq!(rw_replayed.engine.get(b"c").unwrap(), Some(b"2".to_vec()));
         drop(rw_replayed);
+
+        let snap_only_cfg = ServerConfig {
+            snapshot_path: Some(rw_snap),
+            ..ServerConfig::default()
+        };
+        let snap_replayed = ServerState::from_config(&snap_only_cfg).unwrap();
+        assert_eq!(snap_replayed.engine.get(b"c").unwrap(), Some(b"2".to_vec()));
+        drop(snap_replayed);
 
         // Pre-#85 backwards-compatibility: a legacy flat AOF without any
         // MULTI/EXEC frames must load identically.

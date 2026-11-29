@@ -490,21 +490,35 @@ where
             // Preserve any discarded complete commands from an unterminated
             // MULTI block in a synced sidecar file and emit a loud error before
             // truncating so a missing EXEC marker mid-log never destroys data
-            // silently.
-            let mut bak_name = path_ref
+            // silently. Use `create_new(true)` and step the sequence counter so
+            // repeated recoveries (e.g. PID 1 in a container) never overwrite
+            // an earlier backup, and preserve the AOF's file permissions.
+            let base_name = path_ref
                 .file_name()
                 .map_or_else(|| "aof".to_string(), |s| s.to_string_lossy().into_owned());
-            let seq = AOF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
-            bak_name.push_str(&format!(".truncated.{}.{seq}.bak", std::process::id()));
-            let bak_path = path_ref.with_file_name(bak_name);
-
             let mut src = File::open(path_ref)?;
+            let src_perms = src.metadata()?.permissions();
             std::io::Seek::seek(&mut src, std::io::SeekFrom::Start(committed_bytes))?;
-            let mut bak_file = OpenOptions::new()
-                .create(true)
-                .write(true)
-                .truncate(true)
-                .open(&bak_path)?;
+
+            let (bak_path, mut bak_file) = loop {
+                let seq = AOF_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+                let bak_name = format!("{base_name}.truncated.{}.{seq}.bak", std::process::id());
+                let candidate = path_ref.with_file_name(bak_name);
+                let mut opts = OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    use std::os::unix::fs::PermissionsExt;
+                    opts.mode(src_perms.mode() & 0o777);
+                }
+                match opts.open(&candidate) {
+                    Ok(f) => break (candidate, f),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(AofError::Io(e)),
+                }
+            };
+            std::fs::set_permissions(&bak_path, src_perms)?;
             std::io::copy(&mut src, &mut bak_file)?;
             bak_file.sync_all()?;
             drop(bak_file);
@@ -993,6 +1007,12 @@ mod tests {
             encode_aof_command(&[b"SET", k.as_bytes(), b"v"], &mut missing_raw);
         }
         std::fs::write(&missing_exec_path, &missing_raw).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&missing_exec_path, std::fs::Permissions::from_mode(0o600))
+                .unwrap();
+        }
         let mut kept = Vec::new();
         let mstats = replay_aof(&missing_exec_path, true, |args| {
             kept.push(args[1].to_vec());
@@ -1001,6 +1021,13 @@ mod tests {
         .unwrap();
         assert_eq!(kept, vec![b"pre".to_vec()]);
         assert_eq!(mstats.bytes_consumed, pre_only_len as u64);
+
+        // Run a second recovery on the same path (simulating container PID 1
+        // restart with a pre-existing backup): must create a second distinct
+        // `.bak` file via `create_new` and never overwrite the first.
+        std::fs::write(&missing_exec_path, &missing_raw).unwrap();
+        let _mstats2 = replay_aof(&missing_exec_path, true, |_| Ok(())).unwrap();
+
         let bak_files: Vec<_> = std::fs::read_dir(&bak_dir)
             .unwrap()
             .filter_map(Result::ok)
@@ -1009,14 +1036,25 @@ mod tests {
             .collect();
         assert_eq!(
             bak_files.len(),
-            1,
-            "unterminated MULTI with complete commands must write a sidecar .bak file"
+            2,
+            "two consecutive recoveries must produce 2 distinct .bak files without overwriting"
         );
-        assert_eq!(
-            std::fs::read(&bak_files[0]).unwrap(),
-            missing_raw[pre_only_len..],
-            "sidecar .bak must contain the exact discarded tail bytes"
-        );
+        for bak in &bak_files {
+            assert_eq!(
+                std::fs::read(bak).unwrap(),
+                missing_raw[pre_only_len..],
+                "sidecar .bak must contain the exact discarded tail bytes"
+            );
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let mode = std::fs::metadata(bak).unwrap().permissions().mode() & 0o777;
+                assert_eq!(
+                    mode, 0o600,
+                    "sidecar .bak must inherit the AOF file permissions (0600), got {mode:o}"
+                );
+            }
+        }
 
         // 5. Reject nested MULTI, stray EXEC, and unexpected DISCARD.
         let bad_cases: &[(&str, &[&[&[u8]]])] = &[
