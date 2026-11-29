@@ -1962,15 +1962,29 @@ impl ServerState {
                         pairs.push((args[i], args[i + 1]));
                         i += 2;
                     }
-                    if in_tx && self.aof.is_some() {
-                        // Already under `tx_gate.write()` (EXEC or eviction slow path):
-                        // evict before any pair that crosses maxmemory and log DELs
-                        // immediately ahead of the MSET command.
-                        if let AofLogMode::InTx(ref mut sink) = mode {
-                            let mut err_out = None;
-                            for &(k, v) in &pairs {
-                                self.evict_before_tx_cmd(&[b"SET", k], sink);
-                                if let Err(e) = self.engine.set(k, v, SetOptions::default()) {
+                    if log_aof && self.aof.is_some() {
+                        // Both plain `MSET` and `MULTI`/`EXEC` already hold
+                        // `tx_gate.write()`. Run the per-pair loop in place
+                        // without ever releasing `tx_gate.write()` (preventing
+                        // torn `MGET` reads) and record any eviction `DEL`s
+                        // interleaved with per-pair `SET`s in exact apply order.
+                        let mut mset_sink: (Vec<u8>, u64) = (Vec::new(), 0);
+                        let mut evicted_any = false;
+                        let mut err_out: Option<EngineError> = None;
+                        for &(k, v) in &pairs {
+                            let before_cmds = mset_sink.1;
+                            self.evict_before_tx_cmd(&[b"SET", k], &mut mset_sink);
+                            if mset_sink.1 > before_cmds {
+                                evicted_any = true;
+                                self.aof_eviction_slow_path_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            match self.engine.set(k, v, SetOptions::default()) {
+                                Ok(_) => {
+                                    encode_aof_command(&[b"SET", k, v], &mut mset_sink.0);
+                                    mset_sink.1 += 1;
+                                }
+                                Err(e) => {
                                     err_out = Some(if e == EngineError::EvictionNeeded {
                                         EngineError::Oom
                                     } else {
@@ -1979,23 +1993,52 @@ impl ServerState {
                                     break;
                                 }
                             }
-                            if let Some(e) = err_out {
-                                self.err_engine(e, out);
-                            } else {
-                                mutated = true;
-                                encode_simple_string(b"OK", out);
+                        }
+                        if let Some(e) = err_out {
+                            self.err_engine(e, out);
+                        } else {
+                            encode_simple_string(b"OK", out);
+                        }
+                        if let AofLogMode::InTx(ref mut sink) = mode {
+                            if !evicted_any && err_out.is_none() {
+                                // Fast path: no evictions and all pairs succeeded;
+                                // emit the single compact MSET frame.
+                                encode_aof_command(args, &mut sink.0);
+                                sink.1 += 1;
+                            } else if mset_sink.1 > 0 {
+                                // Exact interleaved DEL/SET apply order inside
+                                // the enclosing MULTI ... EXEC frame, including
+                                // any pairs already applied before a mid-MSET OOM.
+                                sink.0.extend_from_slice(&mset_sink.0);
+                                sink.1 += mset_sink.1;
                             }
+                        } else if !evicted_any && err_out.is_none() {
+                            // Plain MSET with no evictions and no error: let the
+                            // standard tail commit the compact MSET frame.
+                            mutated = true;
+                        } else if mset_sink.1 > 0 {
+                            // Plain MSET with evictions and/or partial apply:
+                            // wrap the interleaved DEL/SET sequence in MULTI...EXEC
+                            // so a crash never replays half of it, and drop
+                            // `tx_gate.write()` before committing/fsyncing.
+                            conn.aof_encode_buf.clear();
+                            encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
+                            conn.aof_encode_buf.extend_from_slice(&mset_sink.0);
+                            encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
+                            drop(_tx_guard);
+                            if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, mset_sink.1)
+                            {
+                                out.truncate(reply_start);
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(e.as_bytes(), out);
+                            }
+                            return false;
                         }
                     } else {
                         match self.engine.mset(&pairs) {
                             Ok(()) => {
                                 mutated = true;
                                 encode_simple_string(b"OK", out);
-                            }
-                            Err(EngineError::EvictionNeeded)
-                                if !in_tx && log_aof && self.aof.is_some() =>
-                            {
-                                return true;
                             }
                             Err(e) => self.err_engine(
                                 if e == EngineError::EvictionNeeded {
@@ -6213,6 +6256,315 @@ mod tests {
         assert!(
             slow_hits > 0 && slow_hits < 60,
             "expected headroom amortization (0 < slow_hits < 60 over 100 steady 1 KiB SETs), got {slow_hits}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_mset_larger_than_maxmemory_replays_identically_plain_and_in_multi() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-mset-large-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for in_multi in [false, true] {
+            let aof_path = dir.join(format!("mset-large-multi-{in_multi}.aof"));
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                engine: EngineConfig {
+                    max_memory: 60 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+
+            // Fill cache to maxmemory first.
+            let fill_val = vec![b'f'; 1500];
+            for i in 0..50u32 {
+                let k = format!("fill:{i:03}").into_bytes();
+                assert_eq!(
+                    exec_cmd(&state, &mut conn, &[b"SET", &k, &fill_val]),
+                    b"+OK\r\n"
+                );
+            }
+
+            // Build a single 100-pair MSET (150 KB > 60 KB limit) so later pairs
+            // in the same MSET evict earlier pairs from the same MSET.
+            let mut owned_args: Vec<Vec<u8>> = Vec::with_capacity(1 + 200);
+            owned_args.push(b"MSET".to_vec());
+            let mset_val = vec![b'm'; 1500];
+            for i in 0..100u32 {
+                owned_args.push(format!("mk:{i:03}").into_bytes());
+                owned_args.push(mset_val.clone());
+            }
+            let arg_refs: Vec<&[u8]> = owned_args.iter().map(Vec::as_slice).collect();
+
+            if in_multi {
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+                assert_eq!(exec_cmd(&state, &mut conn, &arg_refs), b"+QUEUED\r\n");
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"EXEC"]), b"*1\r\n+OK\r\n");
+            } else {
+                assert_eq!(exec_cmd(&state, &mut conn, &arg_refs), b"+OK\r\n");
+            }
+
+            let live_snap = snapshot_full_keyspace(&state.engine);
+            assert!(
+                live_snap.len() < 100,
+                "expected 100-pair 150 KB MSET under 60 KB limit to evict earlier pairs (got {})",
+                live_snap.len()
+            );
+            drop(state);
+
+            // Replay with unlimited memory: must match live_snap identically.
+            let replay_cfg = ServerConfig {
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            let replayed_snap = snapshot_full_keyspace(&replayed.engine);
+            assert_eq!(
+                replayed_snap.len(),
+                live_snap.len(),
+                "in_multi={in_multi}: replay key count diverged ({} != {})",
+                replayed_snap.len(),
+                live_snap.len()
+            );
+            assert_eq!(
+                replayed_snap, live_snap,
+                "in_multi={in_multi}: MSET replay diverged from live state"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_mset_concurrent_mget_has_zero_torn_reads_under_eviction() {
+        use expanse_kv_core::resp::{ParseStatus, RespFrame, parse_frame};
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-mset-torn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("mset-torn.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 48 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let state = Arc::new(ServerState::from_config(&cfg).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        // 2 MSET writers atomically flipping 4 keys to the same generation tag.
+        for w in 0..2u32 {
+            let st = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                for step in 0..250u32 {
+                    let tag = format!("w{w}:g{step:04}").into_bytes();
+                    let r = exec_cmd(
+                        &st,
+                        &mut conn,
+                        &[
+                            b"MSET", b"grp:0", &tag, b"grp:1", &tag, b"grp:2", &tag, b"grp:3", &tag,
+                        ],
+                    );
+                    assert_eq!(r, b"+OK\r\n");
+                }
+            }));
+        }
+
+        // 2 filler writers constantly triggering eviction.
+        for f in 0..2u32 {
+            let st = Arc::clone(&state);
+            let s = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                let val = vec![b'z'; 1024];
+                let mut i = 0u32;
+                while !s.load(Ordering::Acquire) {
+                    let k = format!("pad:{f}:{i:05}").into_bytes();
+                    let _ = exec_cmd(&st, &mut conn, &[b"SET", &k, &val]);
+                    i = i.wrapping_add(1);
+                }
+            }));
+        }
+
+        // Reader verifying zero torn MGET reads across grp:0..grp:3.
+        let r_state = Arc::clone(&state);
+        let r_stop = Arc::clone(&stop);
+        let reader_handle = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            let mut reads = 0usize;
+            while !r_stop.load(Ordering::Acquire) {
+                let raw = exec_cmd(
+                    &r_state,
+                    &mut conn,
+                    &[b"MGET", b"grp:0", b"grp:1", b"grp:2", b"grp:3"],
+                );
+                let ParseStatus::Complete {
+                    frame: RespFrame::Array(items),
+                    ..
+                } = parse_frame(&raw).unwrap()
+                else {
+                    panic!("unexpected MGET reply: {raw:?}");
+                };
+                let present: Vec<&[u8]> = items
+                    .iter()
+                    .filter_map(|it| match it {
+                        RespFrame::BulkString(b) => Some(*b),
+                        _ => None,
+                    })
+                    .collect();
+                if present.len() >= 2 {
+                    for w in present.windows(2) {
+                        assert_eq!(
+                            w[0],
+                            w[1],
+                            "torn MSET observed via MGET: {:?}",
+                            present
+                                .iter()
+                                .map(|b| String::from_utf8_lossy(b))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+                reads += 1;
+            }
+            reads
+        });
+
+        for h in handles.drain(..2) {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reads = reader_handle.join().unwrap();
+        assert!(reads > 0, "expected concurrent MGET reads");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_mset_partial_oom_under_volatile_ttl_logs_applied_pairs() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-mset-part-oom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("part-oom.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 20 * 1024,
+                eviction_policy: EvictionPolicy::VolatileTtl,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+
+        // Fill most of the 20 KB budget with non-volatile keys (cannot be evicted
+        // under volatile-ttl), leaving room for only a few pairs of an MSET.
+        let val = vec![b'p'; 1500];
+        let mut filled = 0u32;
+        for i in 0..20u32 {
+            let k = format!("nv:{i:02}").into_bytes();
+            let r = exec_cmd(&state, &mut conn, &[b"SET", &k, &val]);
+            if r != b"+OK\r\n" {
+                break;
+            }
+            filled += 1;
+        }
+        // Delete 2 keys so the upcoming 10-pair MSET applies >=2 pairs and then hits OOM.
+        assert!(filled >= 2);
+        for i in 0..2u32 {
+            let k = format!("nv:{i:02}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"DEL", &k]), b":1\r\n");
+        }
+
+        let mut owned_args: Vec<Vec<u8>> = vec![b"MSET".to_vec()];
+        for i in 0..10u32 {
+            owned_args.push(format!("pm:{i:02}").into_bytes());
+            owned_args.push(val.clone());
+        }
+        let arg_refs: Vec<&[u8]> = owned_args.iter().map(Vec::as_slice).collect();
+        let resp = exec_cmd(&state, &mut conn, &arg_refs);
+        assert!(
+            resp.starts_with(b"-OOM"),
+            "expected partial MSET to hit -OOM, got {resp:?}"
+        );
+
+        let live_snap = snapshot_full_keyspace(&state.engine);
+        assert!(
+            live_snap.iter().any(|(k, _, _)| k == b"pm:00"),
+            "expected early pair pm:00 to have been applied before OOM"
+        );
+        drop(state);
+
+        // Replay with unlimited memory: MUST match live_snap (early pairs logged!).
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(
+            snapshot_full_keyspace(&replayed.engine),
+            live_snap,
+            "partial-OOM MSET replay diverged from live state"
         );
 
         let _ = std::fs::remove_dir_all(&dir);
