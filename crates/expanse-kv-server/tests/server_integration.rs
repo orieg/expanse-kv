@@ -1845,29 +1845,33 @@ async fn read_n_frames_generic<S>(stream: &mut S, n: usize) -> Vec<Vec<u8>>
 where
     S: tokio::io::AsyncRead + Unpin,
 {
-    let mut frames = Vec::with_capacity(n);
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 8192];
-    while frames.len() < n {
-        let r = stream.read(&mut chunk).await.unwrap();
-        assert!(
-            r > 0,
-            "unexpected EOF waiting for frame {}/{n}",
-            frames.len()
-        );
-        buf.extend_from_slice(&chunk[..r]);
-        let mut off = 0;
-        while off < buf.len() && frames.len() < n {
-            if let Ok(ParseStatus::Complete { consumed, .. }) = parse_frame(&buf[off..]) {
-                frames.push(buf[off..off + consumed].to_vec());
-                off += consumed;
-            } else {
-                break;
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut frames = Vec::with_capacity(n);
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while frames.len() < n {
+            let r = stream.read(&mut chunk).await.unwrap();
+            assert!(
+                r > 0,
+                "unexpected EOF waiting for frame {}/{n}",
+                frames.len()
+            );
+            buf.extend_from_slice(&chunk[..r]);
+            let mut off = 0;
+            while off < buf.len() && frames.len() < n {
+                if let Ok(ParseStatus::Complete { consumed, .. }) = parse_frame(&buf[off..]) {
+                    frames.push(buf[off..off + consumed].to_vec());
+                    off += consumed;
+                } else {
+                    break;
+                }
             }
+            buf.drain(..off);
         }
-        buf.drain(..off);
-    }
-    frames
+        frames
+    })
+    .await
+    .expect("timed out waiting for RESP frames (possible socket/TLS stall)")
 }
 
 #[test]

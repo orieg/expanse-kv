@@ -256,7 +256,9 @@ impl AofWriter {
                 self.dirty = false;
             }
             FsyncPolicy::EverySec => {
-                if self.last_sync.elapsed() >= Duration::from_secs(1) {
+                if (self.commands_appended & 4095) == 0
+                    && self.last_sync.elapsed() >= Duration::from_secs(1)
+                {
                     self.writer.get_ref().sync_data()?;
                     self.last_sync = Instant::now();
                     self.dirty = false;
