@@ -276,7 +276,7 @@ impl Drop for AofSeqTicket<'_> {
 pub struct ServerState {
     /// Core in-memory `expanse-trie` storage engine.
     pub engine: Engine,
-    /// Lock-free Prometheus metrics counters.
+    /// Atomic Prometheus metrics counters.
     pub metrics: ServerMetrics,
     /// Optional password required before executing commands.
     pub requirepass: Option<Vec<u8>>,
@@ -789,8 +789,9 @@ impl ServerState {
     ///
     /// On I/O failure, the caller truncates the client reply and returns an
     /// error; the already-applied in-memory mutation is not rolled back
-    /// (append-after-apply semantics; a subsequent rewrite or restart
-    /// reconciles state). Passive/active TTL expiry deletes and `maxmemory`
+    /// (append-after-apply semantics; only a successful `BGREWRITEAOF` before
+    /// restart repairs the missing AOF command, while a restart without a prior
+    /// rewrite drops the unlogged in-memory change permanently). Passive/active TTL expiry deletes and `maxmemory`
     /// eviction deletes are not logged to the AOF (TTL expiry is persisted via
     /// absolute `PXAT`/`PEXPIREAT` timestamps; eviction remains in-memory only).
     fn commit_aof_ordered(

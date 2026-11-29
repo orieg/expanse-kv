@@ -543,7 +543,7 @@ lines += [
     "",
     "| Comparison | Ratio | BCa 95% CI (`n=20`) | 4-Block `t` 95% CI |",
     "| :--- | :---: | :---: | :---: |",
-    f"| `expanse_routed / valkey_routed` (apples-to-apples routed client) | `{ratios['expanse_routed_vs_valkey_routed']['ratio']:.2f}x` | `[{ratios['expanse_routed_vs_valkey_routed']['bca95'][0]:.2f}, {ratios['expanse_routed_vs_valkey_routed']['bca95'][1]:.2f}]` | `[{ratios['expanse_routed_vs_valkey_routed']['block_t95'][0]:.2f}, {ratios['expanse_routed_vs_valkey_routed']['block_t95'][1]:.2f}]` |",
+    f"| `expanse_routed / valkey_routed` (same-client routed ratio) | `{ratios['expanse_routed_vs_valkey_routed']['ratio']:.2f}x` | `[{ratios['expanse_routed_vs_valkey_routed']['bca95'][0]:.2f}, {ratios['expanse_routed_vs_valkey_routed']['bca95'][1]:.2f}]` | `[{ratios['expanse_routed_vs_valkey_routed']['block_t95'][0]:.2f}, {ratios['expanse_routed_vs_valkey_routed']['block_t95'][1]:.2f}]` |",
     f"| `expanse_routed / expanse_direct` (routed client overhead factor) | `{ratios['expanse_routed_vs_expanse_direct']['ratio']:.2f}x` | `[{ratios['expanse_routed_vs_expanse_direct']['bca95'][0]:.2f}, {ratios['expanse_routed_vs_expanse_direct']['bca95'][1]:.2f}]` | `[{ratios['expanse_routed_vs_expanse_direct']['block_t95'][0]:.2f}, {ratios['expanse_routed_vs_expanse_direct']['block_t95'][1]:.2f}]` |",
     f"| `expanse_direct / valkey_routed` (unrouted vs routed) | `{ratios['expanse_direct_vs_valkey_routed']['ratio']:.2f}x` | `[{ratios['expanse_direct_vs_valkey_routed']['bca95'][0]:.2f}, {ratios['expanse_direct_vs_valkey_routed']['bca95'][1]:.2f}]` | `[{ratios['expanse_direct_vs_valkey_routed']['block_t95'][0]:.2f}, {ratios['expanse_direct_vs_valkey_routed']['block_t95'][1]:.2f}]` |",
 ]
