@@ -16,6 +16,7 @@
 use std::env;
 use std::io::{Read, Write};
 use std::net::TcpStream;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier, mpsc};
 use std::thread;
 use std::time::Instant;
@@ -118,17 +119,68 @@ fn write_fixed_dec(mut v: u64, dst: &mut [u8]) {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum KeyShape {
+    Prefix37,
+    Seq8,
+    Seq16,
+    Seq24,
+}
+
+impl KeyShape {
+    fn parse(s: &str) -> Self {
+        match s {
+            "prefix37" => Self::Prefix37,
+            "seq8" => Self::Seq8,
+            "seq16" => Self::Seq16,
+            "seq24" => Self::Seq24,
+            other => panic!("unknown key-shape `{other}`"),
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Prefix37 => "prefix37",
+            Self::Seq8 => "seq8",
+            Self::Seq16 => "seq16",
+            Self::Seq24 => "seq24",
+        }
+    }
+}
+
 #[inline]
-fn format_key(id: u64, out: &mut Vec<u8>) {
-    // Exact 37-byte key: "org:0000:user:000000:session:00000000"
+fn format_key_shape(shape: KeyShape, id: u64, out: &mut Vec<u8>) {
     out.clear();
-    let mut buf = *b"org:0000:user:000000:session:00000000";
-    let org = id % 64;
-    let user = (id / 64) % 4096;
-    write_fixed_dec(org, &mut buf[4..8]);
-    write_fixed_dec(user, &mut buf[14..20]);
-    write_fixed_dec(id, &mut buf[29..37]);
-    out.extend_from_slice(&buf);
+    match shape {
+        KeyShape::Prefix37 => {
+            // Exact 37-byte key: "org:0000:user:000000:session:00000000"
+            let mut buf = *b"org:0000:user:000000:session:00000000";
+            let org = id % 64;
+            let user = (id / 64) % 4096;
+            write_fixed_dec(org, &mut buf[4..8]);
+            write_fixed_dec(user, &mut buf[14..20]);
+            write_fixed_dec(id, &mut buf[29..37]);
+            out.extend_from_slice(&buf);
+        }
+        KeyShape::Seq8 => {
+            // Exact 8-byte sequential decimal key: "00000000"
+            let mut buf = *b"00000000";
+            write_fixed_dec(id, &mut buf);
+            out.extend_from_slice(&buf);
+        }
+        KeyShape::Seq16 => {
+            // Exact 16-byte sequential key: "key:000000000000"
+            let mut buf = *b"key:000000000000";
+            write_fixed_dec(id, &mut buf[4..16]);
+            out.extend_from_slice(&buf);
+        }
+        KeyShape::Seq24 => {
+            // Exact 24-byte sequential key: "key:seq:0000000000000000"
+            let mut buf = *b"key:seq:0000000000000000";
+            write_fixed_dec(id, &mut buf[8..24]);
+            out.extend_from_slice(&buf);
+        }
+    }
 }
 
 #[inline]
@@ -159,6 +211,36 @@ fn append_set(key: &[u8], val: &[u8], out: &mut Vec<u8>) {
     out.extend_from_slice(b"\r\n");
 }
 
+fn validate_max_key_id(shape: KeyShape, max_id: u64) -> Result<(), String> {
+    match shape {
+        KeyShape::Prefix37 | KeyShape::Seq8 if max_id >= 100_000_000 => Err(format!(
+            "key shape `{}` supports at most 8 decimal digits (< 100_000_000), got max_id={max_id}",
+            shape.name()
+        )),
+        _ => Ok(()),
+    }
+}
+
+/// Aggregated reply accounting for one pipelined batch.
+#[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
+struct ReplyBatchStats {
+    checksum: u64,
+    oom_errors: u64,
+    other_errors: u64,
+}
+
+impl ReplyBatchStats {
+    fn total_errors(self) -> u64 {
+        self.oom_errors + self.other_errors
+    }
+
+    fn merge(&mut self, other: Self) {
+        self.checksum = self.checksum.wrapping_add(other.checksum);
+        self.oom_errors += other.oom_errors;
+        self.other_errors += other.other_errors;
+    }
+}
+
 /// Zero-allocation pipelined RESP2 reply reader (`AGENTS.md` §8.6).
 struct ReplyReader {
     buf: Vec<u8>,
@@ -175,16 +257,25 @@ impl ReplyReader {
         }
     }
 
-    fn read_n_replies(&mut self, stream: &mut TcpStream, count: usize) -> u64 {
-        let mut checksum = 0u64;
+    fn read_n_replies(&mut self, stream: &mut TcpStream, count: usize) -> ReplyBatchStats {
+        self.read_n_replies_from(stream, count)
+    }
+
+    fn read_n_replies_from<R: Read>(&mut self, stream: &mut R, count: usize) -> ReplyBatchStats {
+        let mut stats = ReplyBatchStats::default();
         let mut remaining = count;
         while remaining > 0 {
             while remaining > 0 && self.pos < self.filled {
                 let slice = &self.buf[self.pos..self.filled];
                 match parse_one_reply(slice) {
                     Some((consumed, val_bytes)) => {
+                        if slice.starts_with(b"-OOM") {
+                            stats.oom_errors += 1;
+                        } else if slice.starts_with(b"-") {
+                            stats.other_errors += 1;
+                        }
                         self.pos += consumed;
-                        checksum = checksum.wrapping_add(val_bytes);
+                        stats.checksum = stats.checksum.wrapping_add(val_bytes);
                         remaining -= 1;
                     }
                     None => break,
@@ -197,9 +288,9 @@ impl ReplyReader {
                 }
                 break;
             }
-            self.refill(stream);
+            self.refill_from(stream);
         }
-        checksum
+        stats
     }
 
     /// Reads one `SCAN` reply (`*2\r\n$<clen>\r\n<cursor>\r\n*<k>\r\n...`),
@@ -220,6 +311,10 @@ impl ReplyReader {
     }
 
     fn refill(&mut self, stream: &mut TcpStream) {
+        self.refill_from(stream);
+    }
+
+    fn refill_from<R: Read>(&mut self, stream: &mut R) {
         if self.pos > 0 {
             let rem = self.filled - self.pos;
             self.buf.copy_within(self.pos..self.filled, 0);
@@ -263,11 +358,7 @@ fn parse_usize_ascii(bytes: &[u8]) -> usize {
 fn parse_one_reply(slice: &[u8]) -> Option<(usize, u64)> {
     let crlf = find_crlf(slice, 1)?;
     match slice[0] {
-        b'+' | b':' => Some((crlf + 2, (crlf + 2) as u64)),
-        b'-' => panic!(
-            "server returned RESP error during benchmark: {}",
-            String::from_utf8_lossy(&slice[..crlf])
-        ),
+        b'+' | b':' | b'-' => Some((crlf + 2, (crlf + 2) as u64)),
         b'$' => {
             if crlf == 3 && slice[1] == b'-' && slice[2] == b'1' {
                 return Some((5, 0));
@@ -345,7 +436,14 @@ fn read_loadavg_1m() -> Option<f64> {
     None
 }
 
-fn populate(host: &str, ports: &[u16], n_keys: u64, conns: usize, val_len: usize) -> f64 {
+fn populate(
+    host: &str,
+    ports: &[u16],
+    n_keys: u64,
+    conns: usize,
+    val_len: usize,
+    key_shape: KeyShape,
+) -> f64 {
     let val = vec![b'x'; val_len];
     let n_shards = ports.len() as u64;
     let workers = if n_shards > 1 {
@@ -382,14 +480,22 @@ fn populate(host: &str, ports: &[u16], n_keys: u64, conns: usize, val_len: usize
                 batch.clear();
                 let mut count = 0usize;
                 while cur < limit && count < pipe {
-                    format_key(cur, &mut key);
+                    format_key_shape(key_shape, cur, &mut key);
                     append_set(&key, &val_owned, &mut batch);
                     cur += step;
                     count += 1;
                 }
                 stream.write_all(&batch).expect("write populate batch");
-                let pop_bytes = reader.read_n_replies(&mut stream, count);
-                std::hint::black_box(pop_bytes);
+                let pop_stats = reader.read_n_replies(&mut stream, count);
+                assert_eq!(
+                    pop_stats.total_errors(),
+                    0,
+                    "populate received {} error replies (oom={}, other={})",
+                    pop_stats.total_errors(),
+                    pop_stats.oom_errors,
+                    pop_stats.other_errors
+                );
+                std::hint::black_box(pop_stats.checksum);
             }
         }));
     }
@@ -399,12 +505,13 @@ fn populate(host: &str, ports: &[u16], n_keys: u64, conns: usize, val_len: usize
     t0.elapsed().as_secs_f64()
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Workload {
     Read100,
     Rw95,
     Rw95Zipf,
     Rw50,
+    EvictSteady,
     PrefixScan,
 }
 
@@ -415,6 +522,7 @@ impl Workload {
             "rw95" => Self::Rw95,
             "rw95_zipf" => Self::Rw95Zipf,
             "rw50" => Self::Rw50,
+            "evict_steady" => Self::EvictSteady,
             "prefix_scan" => Self::PrefixScan,
             other => panic!("unknown workload `{other}`"),
         }
@@ -426,6 +534,7 @@ impl Workload {
             Self::Rw95 => "rw95",
             Self::Rw95Zipf => "rw95_zipf",
             Self::Rw50 => "rw50",
+            Self::EvictSteady => "evict_steady",
             Self::PrefixScan => "prefix_scan",
         }
     }
@@ -435,6 +544,14 @@ struct ReplicateResult {
     qps: f64,
     batch_p50_us: f64,
     batch_p99_us: f64,
+    reader_qps: f64,
+    reader_p99_us: f64,
+    writer_qps: f64,
+    writer_p99_us: f64,
+    overlap_ratio: f64,
+    sets_executed: u64,
+    oom_errors: u64,
+    other_errors: u64,
     checksum: u64,
     hot_shard_share: f64,
 }
@@ -444,19 +561,23 @@ struct BenchParams<'a> {
     ports: &'a [u16],
     n_keys: u64,
     conns: usize,
+    reader_conns: usize,
     pipeline: usize,
     total_ops: usize,
     val_len: usize,
+    key_shape: KeyShape,
 }
 
 fn run_point_replicate(
     params: &BenchParams<'_>,
     write_pct: u64,
     zipf: Option<Zipfian>,
+    evict_base_id: Option<u64>,
     rep_seed: u64,
 ) -> ReplicateResult {
     let val = vec![b'v'; params.val_len];
     let n_shards = params.ports.len() as u64;
+    let key_shape = params.key_shape;
 
     // Equal-socket (params.conns) and equal-pipeline (params.pipeline) routed
     // Zipfian driver for multi-shard arms: `groups = conns / n_shards` client
@@ -486,7 +607,7 @@ fn run_point_replicate(
                     stream.set_nodelay(true).expect("set_nodelay");
                     let mut reader = ReplyReader::new();
                     let mut lats: Vec<u64> = Vec::with_capacity(4096);
-                    let mut checksum = 0u64;
+                    let mut reply_stats = ReplyBatchStats::default();
                     let mut ops_done = 0u64;
 
                     bar.wait();
@@ -495,12 +616,18 @@ fn run_point_replicate(
                         stream
                             .write_all(&batch)
                             .expect("write routed shard pipeline");
-                        checksum = checksum.wrapping_add(reader.read_n_replies(&mut stream, count));
+                        reply_stats.merge(reader.read_n_replies(&mut stream, count));
                         // Include channel wait + socket RTT so routed latency is end-to-end.
                         lats.push(enqueued_at.elapsed().as_nanos() as u64);
                         ops_done += count as u64;
                     }
-                    (sidx, t0.elapsed().as_secs_f64(), lats, checksum, ops_done)
+                    (
+                        sidx,
+                        t0.elapsed().as_secs_f64(),
+                        lats,
+                        reply_stats,
+                        ops_done,
+                    )
                 }));
             }
 
@@ -522,7 +649,7 @@ fn run_point_replicate(
                     let rank = z.sample(&mut rng);
                     let id = splitmix64(rank) % n_keys;
                     let sidx = (id % n_shards) as usize;
-                    format_key(id, &mut key);
+                    format_key_shape(key_shape, id, &mut key);
                     if write_pct > 0 && ((r >> 32) % 100) < write_pct {
                         append_set(&key, &val_owned, &mut bufs[sidx]);
                     } else {
@@ -554,16 +681,16 @@ fn run_point_replicate(
         }
         let mut max_elapsed = 0.0f64;
         let mut all_lats_ns: Vec<u64> = Vec::new();
-        let mut total_checksum = 0u64;
+        let mut total_stats = ReplyBatchStats::default();
         let mut shard_ops = vec![0u64; k];
         let mut total_ops_done = 0u64;
         for h in sock_handles {
-            let (sidx, elapsed, lats, cs, ops) = h.join().expect("zipf socket panicked");
+            let (sidx, elapsed, lats, st, ops) = h.join().expect("zipf socket panicked");
             if elapsed > max_elapsed {
                 max_elapsed = elapsed;
             }
             all_lats_ns.extend_from_slice(&lats);
-            total_checksum = total_checksum.wrapping_add(cs);
+            total_stats.merge(st);
             shard_ops[sidx] += ops;
             total_ops_done += ops;
         }
@@ -578,12 +705,22 @@ fn run_point_replicate(
             qps: (total_ops_done as f64) / max_elapsed,
             batch_p50_us: percentile_sorted(&all_lats_ns, 50.0) as f64 / 1000.0,
             batch_p99_us: percentile_sorted(&all_lats_ns, 99.0) as f64 / 1000.0,
-            checksum: total_checksum,
+            reader_qps: 0.0,
+            reader_p99_us: 0.0,
+            writer_qps: 0.0,
+            writer_p99_us: 0.0,
+            overlap_ratio: 1.0,
+            sets_executed: 0,
+            oom_errors: total_stats.oom_errors,
+            other_errors: total_stats.other_errors,
+            checksum: total_stats.checksum,
             hot_shard_share,
         };
     }
 
     let barrier = Arc::new(Barrier::new(params.conns));
+    let stop_on_first_finish = params.reader_conns > 0;
+    let stop_flag = Arc::new(AtomicBool::new(false));
     let ops_per_conn = (params.total_ops / params.conns).max(params.pipeline);
     let batches_per_conn = ops_per_conn / params.pipeline;
     let mut handles = Vec::with_capacity(params.conns);
@@ -592,79 +729,173 @@ fn run_point_replicate(
         let ports_owned: Vec<u16> = params.ports.to_vec();
         let host_owned = params.host.to_string();
         let bar = Arc::clone(&barrier);
+        let stop = Arc::clone(&stop_flag);
         let val_owned = val.clone();
         let n_keys = params.n_keys;
         let pipeline = params.pipeline;
+        let is_reader_only = tid < params.reader_conns;
         let shard_idx = (tid as u64) % n_shards;
         let shard_keys = if n_shards > 1 {
             (n_keys - shard_idx).div_ceil(n_shards).max(1)
         } else {
             n_keys
         };
+        let thread_evict_base =
+            evict_base_id.map(|base| base + (tid as u64) * ((batches_per_conn * pipeline) as u64));
         handles.push(thread::spawn(move || {
             let mut rng =
                 XorShift64(rep_seed ^ ((tid as u64 + 1).wrapping_mul(0x9e37_79b9_7f4a_7c15)));
             let mut key = Vec::with_capacity(64);
             let mut latencies_ns: Vec<u64> = Vec::with_capacity(batches_per_conn);
-            let mut checksum = 0u64;
+            let mut reply_stats = ReplyBatchStats::default();
+            let mut sets_done = 0u64;
+            let mut ops_done = 0u64;
+            let mut op_seq = 0u64;
 
             let port = ports_owned[tid % ports_owned.len()];
             let mut stream =
                 TcpStream::connect(format!("{host_owned}:{port}")).expect("connect worker");
             stream.set_nodelay(true).expect("set_nodelay");
             let mut reader = ReplyReader::new();
-            let mut batch = Vec::with_capacity(pipeline * 128);
+            let mut batch = Vec::with_capacity(pipeline * (val_owned.len() + 64));
 
             bar.wait();
             let t0 = Instant::now();
             for _ in 0..batches_per_conn {
+                if stop_on_first_finish && stop.load(Ordering::Relaxed) {
+                    break;
+                }
                 batch.clear();
                 for _ in 0..pipeline {
                     let r = rng.next();
-                    let id = if let Some(z) = zipf {
-                        let rank = z.sample(&mut rng);
-                        splitmix64(rank) % n_keys
-                    } else if n_shards > 1 {
-                        (r % shard_keys) * n_shards + shard_idx
-                    } else {
-                        r % n_keys
-                    };
-                    format_key(id, &mut key);
-                    if write_pct > 0 && ((r >> 32) % 100) < write_pct {
+                    if let Some(ev_base) = thread_evict_base
+                        && !is_reader_only
+                    {
+                        let id = ev_base + op_seq;
+                        op_seq += 1;
+                        format_key_shape(key_shape, id, &mut key);
                         append_set(&key, &val_owned, &mut batch);
+                        sets_done += 1;
                     } else {
-                        append_get(&key, &mut batch);
+                        let id = if let Some(z) = zipf {
+                            let rank = z.sample(&mut rng);
+                            splitmix64(rank) % n_keys
+                        } else if n_shards > 1 {
+                            (r % shard_keys) * n_shards + shard_idx
+                        } else {
+                            r % n_keys
+                        };
+                        format_key_shape(key_shape, id, &mut key);
+                        if !is_reader_only && write_pct > 0 && ((r >> 32) % 100) < write_pct {
+                            append_set(&key, &val_owned, &mut batch);
+                            sets_done += 1;
+                        } else {
+                            append_get(&key, &mut batch);
+                        }
                     }
                 }
                 let bt = Instant::now();
                 stream.write_all(&batch).expect("write pipeline");
-                checksum = checksum.wrapping_add(reader.read_n_replies(&mut stream, pipeline));
+                reply_stats.merge(reader.read_n_replies(&mut stream, pipeline));
                 latencies_ns.push(bt.elapsed().as_nanos() as u64);
+                ops_done += pipeline as u64;
+            }
+            if stop_on_first_finish {
+                stop.store(true, Ordering::Relaxed);
             }
             let elapsed = t0.elapsed().as_secs_f64();
-            (elapsed, latencies_ns, checksum)
+            (
+                is_reader_only,
+                elapsed,
+                latencies_ns,
+                reply_stats,
+                sets_done,
+                ops_done,
+            )
         }));
     }
 
+    let mut min_elapsed = f64::MAX;
     let mut max_elapsed = 0.0f64;
+    let mut reader_max_elapsed = 0.0f64;
+    let mut writer_max_elapsed = 0.0f64;
+    let mut reader_ops_done = 0u64;
+    let mut writer_ops_done = 0u64;
+    let mut total_ops_done = 0u64;
     let mut all_lats_ns: Vec<u64> = Vec::with_capacity(params.conns * batches_per_conn);
-    let mut total_checksum = 0u64;
+    let mut reader_lats_ns: Vec<u64> = Vec::new();
+    let mut writer_lats_ns: Vec<u64> = Vec::new();
+    let mut total_stats = ReplyBatchStats::default();
+    let mut total_sets = 0u64;
     for h in handles {
-        let (elapsed, lats, cs) = h.join().expect("worker panicked");
+        let (is_reader_only, elapsed, lats, st, sets_done, ops_done) =
+            h.join().expect("worker panicked");
+        if elapsed < min_elapsed {
+            min_elapsed = elapsed;
+        }
         if elapsed > max_elapsed {
             max_elapsed = elapsed;
         }
+        if is_reader_only {
+            if elapsed > reader_max_elapsed {
+                reader_max_elapsed = elapsed;
+            }
+            reader_ops_done += ops_done;
+            reader_lats_ns.extend_from_slice(&lats);
+        } else {
+            if elapsed > writer_max_elapsed {
+                writer_max_elapsed = elapsed;
+            }
+            writer_ops_done += ops_done;
+            writer_lats_ns.extend_from_slice(&lats);
+        }
+        total_ops_done += ops_done;
         all_lats_ns.extend_from_slice(&lats);
-        total_checksum = total_checksum.wrapping_add(cs);
+        total_stats.merge(st);
+        total_sets += sets_done;
     }
 
     all_lats_ns.sort_unstable();
-    let total_ops = (params.conns * batches_per_conn * params.pipeline) as f64;
+    reader_lats_ns.sort_unstable();
+    writer_lats_ns.sort_unstable();
+    let overlap_ratio = if max_elapsed > 0.0 && min_elapsed.is_finite() {
+        (min_elapsed / max_elapsed).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let reader_qps = if params.reader_conns > 0 && reader_max_elapsed > 0.0 {
+        (reader_ops_done as f64) / reader_max_elapsed
+    } else {
+        0.0
+    };
+    let writer_qps = if writer_max_elapsed > 0.0 {
+        (writer_ops_done as f64) / writer_max_elapsed
+    } else {
+        0.0
+    };
+    let reader_p99_us = if reader_lats_ns.is_empty() {
+        0.0
+    } else {
+        percentile_sorted(&reader_lats_ns, 99.0) as f64 / 1000.0
+    };
+    let writer_p99_us = if writer_lats_ns.is_empty() {
+        0.0
+    } else {
+        percentile_sorted(&writer_lats_ns, 99.0) as f64 / 1000.0
+    };
     ReplicateResult {
-        qps: total_ops / max_elapsed,
+        qps: (total_ops_done as f64) / max_elapsed,
         batch_p50_us: percentile_sorted(&all_lats_ns, 50.0) as f64 / 1000.0,
         batch_p99_us: percentile_sorted(&all_lats_ns, 99.0) as f64 / 1000.0,
-        checksum: total_checksum,
+        reader_qps,
+        reader_p99_us,
+        writer_qps,
+        writer_p99_us,
+        overlap_ratio,
+        sets_executed: total_sets,
+        oom_errors: total_stats.oom_errors,
+        other_errors: total_stats.other_errors,
+        checksum: total_stats.checksum,
         hot_shard_share: 0.0,
     }
 }
@@ -730,6 +961,7 @@ fn main() {
     let mut ports: Vec<u16> = vec![6379];
     let mut n_keys: u64 = 1_000_000;
     let mut conns: usize = 32;
+    let mut reader_conns: usize = 0;
     let mut pipeline: usize = 16;
     let mut total_ops: usize = 3_200_000;
     let mut replicates: usize = 5;
@@ -737,7 +969,9 @@ fn main() {
     let mut val_len: usize = 64;
     let mut populate_only = false;
     let mut skip_populate = false;
+    let mut allow_errors = false;
     let mut workload = Workload::Read100;
+    let mut key_shape = KeyShape::Prefix37;
 
     let mut i = 1;
     while i < args.len() {
@@ -766,6 +1000,14 @@ fn main() {
                 i += 1;
                 conns = args[i].parse().expect("conns");
             }
+            "--reader-conns" => {
+                i += 1;
+                reader_conns = args[i].parse().expect("reader-conns");
+            }
+            "--key-shape" => {
+                i += 1;
+                key_shape = KeyShape::parse(&args[i]);
+            }
             "--pipeline" => {
                 i += 1;
                 pipeline = args[i].parse().expect("pipeline");
@@ -788,6 +1030,7 @@ fn main() {
             }
             "--populate-only" => populate_only = true,
             "--skip-populate" => skip_populate = true,
+            "--allow-errors" => allow_errors = true,
             "--workload" => {
                 i += 1;
                 workload = Workload::parse(&args[i]);
@@ -797,19 +1040,24 @@ fn main() {
         i += 1;
     }
 
+    assert!(
+        reader_conns < conns,
+        "--reader-conns ({reader_conns}) must be less than --conns ({conns})"
+    );
     let load_before = read_loadavg_1m().unwrap_or(-1.0);
     if populate_only {
-        let pop_secs = populate(&host, &ports, n_keys, conns, val_len);
+        let pop_secs = populate(&host, &ports, n_keys, conns, val_len, key_shape);
         let load_after = read_loadavg_1m().unwrap_or(-1.0);
         println!(
-            "{{\"n_keys\":{n_keys},\"shards\":{},\"value_bytes\":{val_len},\"populate_secs\":{pop_secs:.3},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2}}}",
+            "{{\"n_keys\":{n_keys},\"key_shape\":\"{}\",\"shards\":{},\"value_bytes\":{val_len},\"populate_secs\":{pop_secs:.3},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2}}}",
+            key_shape.name(),
             ports.len()
         );
         return;
     }
 
     if !skip_populate {
-        let pop_secs = populate(&host, &ports, n_keys, conns, val_len);
+        let pop_secs = populate(&host, &ports, n_keys, conns, val_len, key_shape);
         assert!(
             pop_secs >= 0.0,
             "populate elapsed time must be non-negative"
@@ -821,9 +1069,11 @@ fn main() {
         ports: &ports,
         n_keys,
         conns,
+        reader_conns,
         pipeline,
         total_ops,
         val_len,
+        key_shape,
     };
 
     if workload == Workload::PrefixScan {
@@ -857,49 +1107,107 @@ fn main() {
         return;
     }
 
-    let (write_pct, zipf) = match workload {
-        Workload::Read100 => (0, None),
-        Workload::Rw95 => (5, None),
-        Workload::Rw95Zipf => (5, Some(Zipfian::new(n_keys, 0.99))),
-        Workload::Rw50 => (50, None),
+    let (write_pct, zipf, is_evict_steady) = match workload {
+        Workload::Read100 => (0, None, false),
+        Workload::Rw95 => (5, None, false),
+        Workload::Rw95Zipf => (5, Some(Zipfian::new(n_keys, 0.99)), false),
+        Workload::Rw50 => (50, None, false),
+        Workload::EvictSteady => (100, None, true),
         Workload::PrefixScan => unreachable!(),
     };
 
+    let ops_per_rep_stride =
+        ((total_ops / conns).max(pipeline) / pipeline * pipeline * conns) as u64;
+    let evict_id_base = if is_evict_steady { n_keys } else { 0 };
+    let evict_id_stride = if is_evict_steady {
+        ops_per_rep_stride
+    } else {
+        0
+    };
+    let max_key_id = if is_evict_steady {
+        n_keys + ((replicates as u64) + 1) * ops_per_rep_stride
+    } else {
+        n_keys.saturating_sub(1)
+    };
+    validate_max_key_id(key_shape, max_key_id).expect("invalid key ID range for key shape");
+
+    let warmup_evict_base = is_evict_steady.then_some(n_keys);
+
     // 1 warmup replicate (not recorded)
-    let warmup = run_point_replicate(&params, write_pct, zipf, 0x9999_0000);
+    let warmup = run_point_replicate(&params, write_pct, zipf, warmup_evict_base, 0x9999_0000);
     assert!(warmup.qps > 0.0, "warmup replicate recorded zero QPS");
+    let warmup_errors = warmup.oom_errors + warmup.other_errors;
+    if !allow_errors {
+        assert_eq!(
+            warmup_errors, 0,
+            "warmup replicate received {warmup_errors} error replies (oom={}, other={}); pass --allow-errors if expected",
+            warmup.oom_errors, warmup.other_errors
+        );
+    }
 
     let mut qps_samples = Vec::with_capacity(replicates);
     let mut p50_samples = Vec::with_capacity(replicates);
     let mut p99_samples = Vec::with_capacity(replicates);
+    let mut reader_qps_samples = Vec::with_capacity(replicates);
+    let mut reader_p99_samples = Vec::with_capacity(replicates);
+    let mut writer_qps_samples = Vec::with_capacity(replicates);
+    let mut writer_p99_samples = Vec::with_capacity(replicates);
+    let mut overlap_samples = Vec::with_capacity(replicates);
     let mut hot_share_sum = 0.0f64;
+    let mut timed_sets_executed = 0u64;
+    let mut timed_oom_errors = 0u64;
+    let mut timed_other_errors = 0u64;
     let mut checksum = 0u64;
     for r in 0..replicates {
+        let rep_evict_base =
+            is_evict_steady.then_some(n_keys + ((r as u64) + 1) * ops_per_rep_stride);
         let res = run_point_replicate(
             &params,
             write_pct,
             zipf,
+            rep_evict_base,
             0xCAFE_BABE_0000_0000u64 ^ ((seed_offset + r as u64 + 1) * 0x517c_c1b7_2722_0a95),
         );
+        if !allow_errors {
+            let rep_errs = res.oom_errors + res.other_errors;
+            assert_eq!(
+                rep_errs, 0,
+                "replicate {r} received {rep_errs} error replies (oom={}, other={}); pass --allow-errors if expected",
+                res.oom_errors, res.other_errors
+            );
+        }
         qps_samples.push(res.qps);
         p50_samples.push(res.batch_p50_us);
         p99_samples.push(res.batch_p99_us);
+        reader_qps_samples.push(res.reader_qps);
+        reader_p99_samples.push(res.reader_p99_us);
+        writer_qps_samples.push(res.writer_qps);
+        writer_p99_samples.push(res.writer_p99_us);
+        overlap_samples.push(res.overlap_ratio);
         hot_share_sum += res.hot_shard_share;
+        timed_sets_executed += res.sets_executed;
+        timed_oom_errors += res.oom_errors;
+        timed_other_errors += res.other_errors;
         checksum = checksum.wrapping_add(res.checksum);
     }
-    let hot_shard_share = if replicates > 0 {
-        hot_share_sum / (replicates as f64)
-    } else {
-        0.0
-    };
+    let rep_f = (replicates.max(1)) as f64;
+    let hot_shard_share = hot_share_sum / rep_f;
+    let reader_qps_mean = reader_qps_samples.iter().sum::<f64>() / rep_f;
+    let reader_p99_us_mean = reader_p99_samples.iter().sum::<f64>() / rep_f;
+    let writer_qps_mean = writer_qps_samples.iter().sum::<f64>() / rep_f;
+    let writer_p99_us_mean = writer_p99_samples.iter().sum::<f64>() / rep_f;
+    let overlap_ratio_mean = overlap_samples.iter().sum::<f64>() / rep_f;
+    let total_sets_executed = warmup.sets_executed + timed_sets_executed;
+    let timed_error_replies = timed_oom_errors + timed_other_errors;
     let load_after = read_loadavg_1m().unwrap_or(-1.0);
     let qps_ci = bca_ci_95(&qps_samples, 2_000, 0x1234_5678);
     let p50_ci = bca_ci_95(&p50_samples, 2_000, 0x2345_6789);
     let p99_ci = bca_ci_95(&p99_samples, 2_000, 0x3456_789A);
 
     println!(
-        "{{\"workload\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"hot_shard_share\":{hot_shard_share:.4},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"replicates_qps\":{qps_samples:?},\"replicates_p50_us\":{p50_samples:?},\"replicates_p99_us\":{p99_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
+        "{{\"workload\":\"{}\",\"key_shape\":\"{}\",\"n_keys\":{n_keys},\"shards\":{},\"conns\":{conns},\"reader_conns\":{reader_conns},\"pipeline\":{pipeline},\"total_ops\":{total_ops},\"replicates\":{replicates},\"value_bytes\":{val_len},\"evict_id_base\":{evict_id_base},\"evict_id_stride\":{evict_id_stride},\"timed_sets_executed\":{timed_sets_executed},\"total_sets_executed\":{total_sets_executed},\"error_replies\":{timed_error_replies},\"oom_errors\":{timed_oom_errors},\"other_errors\":{timed_other_errors},\"overlap_ratio_mean\":{overlap_ratio_mean:.4},\"hot_shard_share\":{hot_shard_share:.4},\"qps_mean\":{:.1},\"qps_ci95_lo\":{:.1},\"qps_ci95_hi\":{:.1},\"batch_p50_us_mean\":{:.2},\"batch_p99_us_mean\":{:.2},\"batch_p99_us_ci95_lo\":{:.2},\"batch_p99_us_ci95_hi\":{:.2},\"reader_qps_mean\":{reader_qps_mean:.1},\"reader_p99_us_mean\":{reader_p99_us_mean:.2},\"writer_qps_mean\":{writer_qps_mean:.1},\"writer_p99_us_mean\":{writer_p99_us_mean:.2},\"replicates_qps\":{qps_samples:?},\"replicates_p50_us\":{p50_samples:?},\"replicates_p99_us\":{p99_samples:?},\"replicates_reader_qps\":{reader_qps_samples:?},\"replicates_reader_p99_us\":{reader_p99_samples:?},\"replicates_writer_qps\":{writer_qps_samples:?},\"replicates_writer_p99_us\":{writer_p99_samples:?},\"replicates_overlap_ratio\":{overlap_samples:?},\"loadavg_before\":{load_before:.2},\"loadavg_after\":{load_after:.2},\"checksum\":{checksum}}}",
         workload.name(),
+        key_shape.name(),
         ports.len(),
         qps_ci.mean,
         qps_ci.ci_low,
@@ -909,4 +1217,130 @@ fn main() {
         p99_ci.ci_low,
         p99_ci.ci_high
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn key_shapes_have_exact_byte_lengths_and_distinct_ids() {
+        let mut a = Vec::new();
+        let mut b = Vec::new();
+        for (shape, expected_len) in [
+            (KeyShape::Prefix37, 37usize),
+            (KeyShape::Seq8, 8usize),
+            (KeyShape::Seq16, 16usize),
+            (KeyShape::Seq24, 24usize),
+        ] {
+            assert_eq!(KeyShape::parse(shape.name()), shape);
+            format_key_shape(shape, 42, &mut a);
+            format_key_shape(shape, 43, &mut b);
+            assert_eq!(a.len(), expected_len, "shape {shape:?} len mismatch");
+            assert_eq!(b.len(), expected_len, "shape {shape:?} len mismatch");
+            assert_ne!(a, b, "shape {shape:?} collided on distinct IDs");
+        }
+        assert_eq!(Workload::parse("evict_steady"), Workload::EvictSteady);
+    }
+
+    #[test]
+    fn validate_max_key_id_rejects_8_digit_wrap() {
+        assert!(validate_max_key_id(KeyShape::Prefix37, 99_999_999).is_ok());
+        assert!(validate_max_key_id(KeyShape::Prefix37, 100_000_000).is_err());
+        assert!(validate_max_key_id(KeyShape::Seq8, 99_999_999).is_ok());
+        assert!(validate_max_key_id(KeyShape::Seq8, 100_000_000).is_err());
+        assert!(validate_max_key_id(KeyShape::Seq16, 100_000_000).is_ok());
+        assert!(validate_max_key_id(KeyShape::Seq24, 100_000_000).is_ok());
+    }
+
+    #[test]
+    fn reply_reader_counts_oom_and_other_error_prefixes() {
+        let wire = b"+OK\r\n$3\r\nfoo\r\n-OOM command not allowed\r\n-ERR syntax error\r\n$-1\r\n";
+        let mut cursor = Cursor::new(&wire[..]);
+        let mut reader = ReplyReader::new();
+        let stats = reader.read_n_replies_from(&mut cursor, 5);
+        assert_eq!(stats.oom_errors, 1);
+        assert_eq!(stats.other_errors, 1);
+        assert_eq!(stats.total_errors(), 2);
+        assert!(stats.checksum > 0);
+    }
+
+    #[test]
+    fn reader_mix_stop_flag_halts_slower_writers_for_high_overlap() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server_done = Arc::new(AtomicBool::new(false));
+        let srv_flag = Arc::clone(&server_done);
+        let srv_handle = thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut conns = Vec::new();
+            while !srv_flag.load(Ordering::Relaxed) {
+                if let Ok((mut s, _)) = listener.accept() {
+                    s.set_nonblocking(false).unwrap();
+                    s.set_nodelay(true).unwrap();
+                    conns.push(thread::spawn(move || {
+                        let mut buf = [0u8; 4096];
+                        while let Ok(n) = s.read(&mut buf) {
+                            if n == 0 {
+                                break;
+                            }
+                            let chunk = &buf[..n];
+                            let mut replies = Vec::new();
+                            let mut pos = 0;
+                            while pos < chunk.len() {
+                                if let Some(rel) = chunk[pos..].windows(3).position(|w| w == b"SET")
+                                {
+                                    std::hint::black_box((0..200u64).sum::<u64>());
+                                    replies.extend_from_slice(b"+OK\r\n");
+                                    pos += rel + 3;
+                                } else if let Some(rel) =
+                                    chunk[pos..].windows(3).position(|w| w == b"GET")
+                                {
+                                    replies.extend_from_slice(b"$2\r\nok\r\n");
+                                    pos += rel + 3;
+                                } else {
+                                    break;
+                                }
+                            }
+                            if !replies.is_empty() && s.write_all(&replies).is_err() {
+                                break;
+                            }
+                        }
+                    }));
+                } else {
+                    thread::yield_now();
+                }
+            }
+            for c in conns {
+                let _ = c.join();
+            }
+        });
+
+        let params = BenchParams {
+            host: "127.0.0.1",
+            ports: &[port],
+            n_keys: 64,
+            conns: 2,
+            reader_conns: 1,
+            pipeline: 1,
+            total_ops: 200,
+            val_len: 8,
+            key_shape: KeyShape::Seq8,
+        };
+        let res = run_point_replicate(&params, 100, None, None, 0x1234);
+        server_done.store(true, Ordering::Relaxed);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        srv_handle.join().unwrap();
+
+        assert!(res.reader_qps > 0.0);
+        assert!(res.writer_qps > 0.0);
+        assert!(
+            res.overlap_ratio > 0.75,
+            "expected high reader/writer overlap when stop_on_first_finish is active, got {:.3}",
+            res.overlap_ratio
+        );
+    }
 }
