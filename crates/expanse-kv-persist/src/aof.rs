@@ -137,6 +137,7 @@ pub struct AofWriter {
     scratch: Vec<u8>,
     commands_appended: u64,
     bytes_appended: u64,
+    flushes_total: u64,
     dirty: bool,
 }
 
@@ -159,6 +160,7 @@ impl AofWriter {
             scratch: Vec::with_capacity(256),
             commands_appended: 0,
             bytes_appended: 0,
+            flushes_total: 0,
             dirty: false,
         })
     }
@@ -194,6 +196,46 @@ impl AofWriter {
         Ok(())
     }
 
+    /// Flushes buffered frames from the user-space `BufWriter` to the OS page
+    /// cache (`write(2)`) without calling `sync_data()`.
+    ///
+    /// Used for reader-triggered visibility flushes so pure readers never
+    /// incur inline `fsync` latency.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on flush failure.
+    pub fn flush_to_page_cache(&mut self) -> Result<(), AofError> {
+        self.writer.flush()?;
+        self.flushes_total += 1;
+        if self.policy == FsyncPolicy::No {
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Calls `sync_data()` on the underlying file descriptor **without**
+    /// flushing any un-flushed bytes still sitting in `BufWriter`.
+    ///
+    /// Used during clean shutdown after an AOF fault has latched so earlier
+    /// acknowledged writes already in the OS page cache are synced to disk
+    /// without pushing post-fault buffered bytes.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on sync failure.
+    pub fn sync_data_only(&mut self) -> Result<(), AofError> {
+        self.writer.get_ref().sync_data()?;
+        self.last_sync = Instant::now();
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Returns the total number of explicit `BufWriter::flush` calls completed
+    /// by this writer.
+    #[must_use]
+    pub const fn flushes_total(&self) -> u64 {
+        self.flushes_total
+    }
+
     /// Applies the configured [`FsyncPolicy`] to buffered writes.
     ///
     /// Flushes buffered frames to the OS page cache (`write(2)`) under all
@@ -206,6 +248,7 @@ impl AofWriter {
     /// Returns [`AofError::Io`] on flush or fsync failure.
     pub fn apply_fsync_policy(&mut self) -> Result<(), AofError> {
         self.writer.flush()?;
+        self.flushes_total += 1;
         match self.policy {
             FsyncPolicy::Always => {
                 self.writer.get_ref().sync_data()?;
@@ -213,9 +256,7 @@ impl AofWriter {
                 self.dirty = false;
             }
             FsyncPolicy::EverySec => {
-                if (self.commands_appended & 4095) == 0
-                    && self.last_sync.elapsed() >= Duration::from_secs(1)
-                {
+                if self.last_sync.elapsed() >= Duration::from_secs(1) {
                     self.writer.get_ref().sync_data()?;
                     self.last_sync = Instant::now();
                     self.dirty = false;
@@ -258,6 +299,7 @@ impl AofWriter {
             self.dirty = true;
         }
         self.writer.flush()?;
+        self.flushes_total += 1;
         match self.policy {
             FsyncPolicy::Always => {
                 self.writer.get_ref().sync_data()?;
@@ -286,6 +328,7 @@ impl AofWriter {
     pub fn sync_if_dirty(&mut self) -> Result<(), AofError> {
         if self.dirty {
             self.writer.flush()?;
+            self.flushes_total += 1;
             self.writer.get_ref().sync_data()?;
             self.last_sync = Instant::now();
             self.dirty = false;
@@ -299,6 +342,7 @@ impl AofWriter {
     /// Returns [`AofError::Io`] if flushing or syncing fails.
     pub fn flush_and_sync(&mut self) -> Result<(), AofError> {
         self.writer.flush()?;
+        self.flushes_total += 1;
         self.writer.get_ref().sync_all()?;
         self.last_sync = Instant::now();
         self.dirty = false;
@@ -682,6 +726,7 @@ where
                 scratch: Vec::with_capacity(256),
                 commands_appended: 0,
                 bytes_appended: 0,
+                flushes_total: 0,
                 dirty: false,
             })
         }
