@@ -80,7 +80,7 @@ flowchart LR
 - **Sharding (`P` shards) as a measured Phase 0 decision:** Because writers on a single `Sync*` map serialize, write throughput on one map will not scale with core count. `expanse-kv` partitions the keyspace into $P$ shards, where $P$ is chosen from Phase 0's empirical thread-count scaling curve rather than guessed up front.
   - **Cross-shard `SCAN` ordering cost:** If keys are hash-partitioned across $P$ shards, a globally ordered `SCAN` or prefix scan requires a **$P$-way merge cursor** ($O(P)$ fan-out per batch + $O(\log P)$ min-heap step per yielded key), multiplying cursor state and per-batch work by $P$. Alternatively, range-partitioning keys across $P$ shards preserves zero-merge global ordering at the cost of potential skew on hot prefixes (e.g., `org:user:session:*`). Phase 0 benchmarks both and documents the selected partitioning policy.
 - **Stalled-reader reclamation threat model:** Long-running `SCAN` or `ZRANGE` iterators risk stalling epoch-based reclamation, causing unbounded garbage accumulation under heavy write churn.
-  - **Requirement:** Iterators must NEVER hold a reclamation epoch pin across network I/O or client stalls. Cursors are stateless key-bookmarks (`last_key: Vec<u8>`) that unpin between bounded batch fetches (e.g., 64–256 entries per pin window).
+  - **Requirement:** Iterators must NEVER hold a reclamation epoch pin across network I/O or client stalls. Cursors are key-bookmarks (`last_key: Vec<u8>`) that unpin between bounded batch fetches (e.g., 64–256 entries per pin window), mapped to numeric `u64` (`< 2^63`) wire IDs through a bounded server-wide cursor table (legacy `1:<hex>` bookmarks remain accepted on input).
   - **Relative stalled-reader gate:** Under 1 stalled client mid-`SCAN` + concurrent mutation sweeps from $10^5$ to $10^7$ mutations on a fixed live keyspace, uncollected garbage memory must remain **bounded relative to live data** ($\le 5\%$ of live dataset bytes `(target)`) and **invariant (non-growing) with respect to total mutation count** across $10^5 \to 10^6 \to 10^7$ mutations `(target)`.
 
 ### 3.5 Eviction & Memory Accounting
@@ -197,7 +197,7 @@ All performance and memory claims in this project are governed by the following 
 
 ### Phase 2 — In-Memory Engine (`expanse-kv-engine`), Concurrency & Memory Envelope *(Implemented & Measured)*
 - **Artifacts:** [`results/phase2/differential_gate.md`](../results/phase2/differential_gate.md), [`results/phase2/reclaim_memory_gates.md`](../results/phase2/reclaim_memory_gates.md).
-- **Deliverables:** String, Hash, ZSet, Bitmap, and TTL operations backed by $P$ shards of `SyncExpanseOrderedBytesMap` + `SyncExpanseSet` + in-memory value slab; stateless bookmark `SCAN` cursors; `volatile-ttl` and sampled LRU eviction.
+- **Deliverables:** String, Hash, ZSet, Bitmap, and TTL operations backed by $P$ shards of `SyncExpanseOrderedBytesMap` + `SyncExpanseSet` + in-memory value slab; key-bookmark `SCAN` cursors (numeric `u64 < 2^63` wire IDs via a bounded cursor table, with legacy `1:<hex>` input compatibility); `volatile-ttl` and sampled LRU eviction.
 - **Gate (local sub-metrics only):**
   - Differential model test: $10^6$ randomized mixed operations match a reference `BTreeMap` model with 0 divergences `(target)`.
   - **Relative stalled-reader reclamation gate:** Under 1 stalled `SCAN` cursor + concurrent mutation sweeps across $10^5, 10^6, 10^7$ mutations on a fixed live keyspace, uncollected garbage stays $\le 5\%$ of live dataset bytes and shows zero upward drift across mutation counts `(target)`.
