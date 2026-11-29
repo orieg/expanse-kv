@@ -86,6 +86,7 @@ flowchart LR
 ### 3.5 Eviction & Memory Accounting
 - Track live byte usage via `expanse-trie`'s deterministic `mem_used()` plus in-memory value-slab accounting.
 - Support `noeviction`, `allkeys-lru` (approximated 24-bit LRU clock in value header, sampled eviction), and `volatile-ttl` (direct prefix pop from the ordered TTL trie—O(1) amortized to find the soonest-expiring keys without random sampling).
+  - **`allkeys-lru` sampling bounds:** Each shard maintains a rotating lexicographic key bookmark (scanning 16 keys per eviction step and wrapping at the tail) merged into a bounded 16-entry candidate pool refreshed against live timestamps. String (`GET`), Hash (`HGET`, `HLEN`, `HSCAN`), ZSet (`ZSCORE`, `ZCARD`, `ZRANGE*`), and Bitmap (`GETBIT`, `BITCOUNT`) reads update `lru24` at 1-second resolution when `maxmemory > 0` and `allkeys-lru` is active. Because eviction is approximate per-shard sampling rather than exact global LRU, recently accessed keys can still be evicted during the initial sweep of a contiguous hot key range before the bookmark reaches colder keys; in particular, a long contiguous hot range on a single-shard (`--shards 1`) engine behaves close to random chance until the bookmark clears the hot range.
 
 ---
 

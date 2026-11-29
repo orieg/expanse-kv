@@ -343,6 +343,25 @@ impl InlineTier {
     }
 
     #[inline]
+    fn touch_lru(&self, handle: u64, now_lru24: u32) {
+        let (gen_id, idx) = Self::unpack_handle(handle);
+        let Some(slot) = self.get_slot(idx) else {
+            return;
+        };
+        let meta = slot.meta.load(Ordering::Relaxed);
+        let len = (meta & 0xFF) as usize;
+        let slot_gen = (meta >> 32) as u32;
+        let cur_lru = ((meta >> 8) & 0x00FF_FFFF) as u32;
+        if len > INLINE_MAX_LEN || slot_gen != gen_id || cur_lru == now_lru24 {
+            return;
+        }
+        let updated = InlineSlot::pack_meta(gen_id, now_lru24, len);
+        let _cas = slot
+            .meta
+            .compare_exchange(meta, updated, Ordering::Relaxed, Ordering::Relaxed);
+    }
+
+    #[inline]
     fn update_bytes(&self, handle: u64, value: &[u8]) -> Option<(usize, usize)> {
         if value.len() > INLINE_MAX_LEN {
             return None;
@@ -528,10 +547,53 @@ impl ValueSlab {
         (shard, gen_id, idx)
     }
 
+    /// Advances an overflow slot's 22-bit generation without wrapping. Once a
+    /// slot reaches [`OVERFLOW_GEN_MASK`] it is permanently retired (never
+    /// pushed back to `free_list`), preventing ABA handle aliasing.
     #[inline]
-    fn next_overflow_generation(cur: u32) -> u32 {
-        let next = cur.wrapping_add(1) & OVERFLOW_GEN_MASK;
-        if next == 0 { 1 } else { next }
+    fn next_overflow_generation(cur: u32) -> Option<u32> {
+        let next = cur.saturating_add(1);
+        if next >= OVERFLOW_GEN_MASK {
+            None
+        } else {
+            Some(next)
+        }
+    }
+
+    /// Updates the 24-bit LRU timestamp of `handle` when its stored timestamp
+    /// differs from `now_lru24`.
+    #[inline]
+    pub fn touch_lru(&self, handle: u64, now_lru24: u32) {
+        if Self::is_inline(handle) {
+            self.inline.touch_lru(handle, now_lru24);
+            return;
+        }
+        let (shard_idx, gen_id, idx) = Self::unpack_overflow_handle(handle);
+        let needs_update = {
+            let guard = self.shards[shard_idx]
+                .inner
+                .read()
+                .expect("value slab lock poisoned");
+            guard
+                .slots
+                .get(idx)
+                .filter(|s| s.generation == gen_id)
+                .and_then(|s| s.entry.as_ref())
+                .is_some_and(|e| e.lru24 != now_lru24)
+        };
+        if !needs_update {
+            return;
+        }
+        let mut guard = self.shards[shard_idx]
+            .inner
+            .write()
+            .expect("value slab lock poisoned");
+        if let Some(slot) = guard.slots.get_mut(idx)
+            && slot.generation == gen_id
+            && let Some(ref mut entry) = slot.entry
+        {
+            entry.lru24 = now_lru24;
+        }
     }
 
     /// Inserts a non-expiring `<= 64 B` string directly into the inline SeqLock
@@ -640,7 +702,9 @@ impl ValueSlab {
             .expect("value slab lock poisoned");
         let handle = if let Some(idx) = guard.free_list.pop() {
             let slot = &mut guard.slots[idx as usize];
-            slot.generation = Self::next_overflow_generation(slot.generation);
+            let next_gen = Self::next_overflow_generation(slot.generation)
+                .expect("retired slot must not be in free_list");
+            slot.generation = next_gen;
             slot.entry = Some(entry);
             Self::pack_overflow_handle(shard_idx, slot.generation, idx)
         } else {
@@ -757,8 +821,14 @@ impl ValueSlab {
         }
         let old = slot.entry.take()?;
         let bytes = old.payload.byte_size();
-        slot.generation = Self::next_overflow_generation(slot.generation);
-        guard.free_list.push(idx as u32);
+        if let Some(next_gen) = Self::next_overflow_generation(slot.generation) {
+            slot.generation = next_gen;
+            if next_gen + 1 < OVERFLOW_GEN_MASK {
+                guard.free_list.push(idx as u32);
+            }
+        } else {
+            slot.generation = OVERFLOW_GEN_MASK;
+        }
         drop(guard);
         self.live_bytes.fetch_sub(bytes, Ordering::Relaxed);
         Some(old)
@@ -774,9 +844,15 @@ impl ValueSlab {
             let len = guard.slots.len();
             for idx in 0..len {
                 let slot = &mut guard.slots[idx];
-                slot.generation = Self::next_overflow_generation(slot.generation);
                 slot.entry = None;
-                guard.free_list.push(idx as u32);
+                if let Some(next_gen) = Self::next_overflow_generation(slot.generation) {
+                    slot.generation = next_gen;
+                    if next_gen + 1 < OVERFLOW_GEN_MASK {
+                        guard.free_list.push(idx as u32);
+                    }
+                } else {
+                    slot.generation = OVERFLOW_GEN_MASK;
+                }
             }
         }
         self.live_bytes.store(0, Ordering::Relaxed);
@@ -786,5 +862,46 @@ impl ValueSlab {
     #[must_use]
     pub fn live_bytes(&self) -> usize {
         self.live_bytes.load(Ordering::Relaxed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn overflow_slab_retires_slot_at_max_generation_without_aba_wrap() {
+        let slab = ValueSlab::new();
+        let h1 = slab.insert(SlotEntry {
+            lru24: 1,
+            expiry_ms: None,
+            payload: SlotPayload::Bytes(vec![b'A'; 128]),
+        });
+        let (shard_idx, gen1, idx1) = ValueSlab::unpack_overflow_handle(h1);
+        assert_eq!(gen1, 1);
+
+        // Fast-forward the slot's generation to the penultimate value before
+        // OVERFLOW_GEN_MASK so the next remove retires the slot instead of
+        // wrapping back to generation 1.
+        {
+            let mut guard = slab.shards[shard_idx].inner.write().unwrap();
+            guard.slots[idx1].generation = OVERFLOW_GEN_MASK - 1;
+        }
+        let near_max_handle =
+            ValueSlab::pack_overflow_handle(shard_idx, OVERFLOW_GEN_MASK - 1, idx1 as u32);
+        assert!(slab.remove(near_max_handle).is_some());
+
+        // Slot must be retired (not returned to free_list), so stale `h1`
+        // (gen=1) and `near_max_handle` never alias any future allocation.
+        {
+            let guard = slab.shards[shard_idx].inner.read().unwrap();
+            assert!(
+                !guard.free_list.contains(&(idx1 as u32)),
+                "slot at OVERFLOW_GEN_MASK must be retired, not pushed back to free_list"
+            );
+            assert_eq!(guard.slots[idx1].generation, OVERFLOW_GEN_MASK);
+        }
+        assert!(slab.get(h1).is_none());
+        assert!(slab.get(near_max_handle).is_none());
     }
 }
