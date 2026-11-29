@@ -26,6 +26,7 @@
 
 set -euo pipefail
 export PATH="$HOME/.cargo/bin:$PATH"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 CORES=8
 SERVER_CPUS="0-7"
@@ -415,13 +416,16 @@ CPU_MODEL="$(lscpu | awk -F: '/Model name/{gsub(/^ +/,"",$2); print $2; exit}')"
 RAM_GIB="$(awk '/MemTotal:/ {printf "%.0f", $2/1048576}' /proc/meminfo)"
 KERNEL="$(uname -r)"
 
-python3 - "$WORKDIR" "$OUT_PREFIX" "$CORES" "$SERVER_CPUS" "$CLIENT_CPUS" "$N_KEYS" "$BLOCKS" "$REPS_PER_BLOCK" "$LOAD_PRE" "$LOAD_POST" "$GIT_SHA_FULL" "$GIT_SHA_SHORT" "$TREE_DIRTY" "$SERVER_SHA256" "$BENCH_SHA256" "$VALKEY_IMAGE" "$DRAGONFLY_IMAGE" "$CPU_MODEL" "$RAM_GIB" "$KERNEL" <<'PY'
+python3 - "$WORKDIR" "$OUT_PREFIX" "$CORES" "$SERVER_CPUS" "$CLIENT_CPUS" "$N_KEYS" "$BLOCKS" "$REPS_PER_BLOCK" "$LOAD_PRE" "$LOAD_POST" "$GIT_SHA_FULL" "$GIT_SHA_SHORT" "$TREE_DIRTY" "$SERVER_SHA256" "$BENCH_SHA256" "$VALKEY_IMAGE" "$DRAGONFLY_IMAGE" "$CPU_MODEL" "$RAM_GIB" "$KERNEL" "$SCRIPT_DIR" "$ARMS" <<'PY'
 import json, math, os, random, statistics, sys
 
 (workdir, out_prefix, cores, server_cpus, client_cpus, n_keys, blocks,
  reps_per_block, load_pre, load_post, git_sha_full, git_sha_short, tree_dirty,
  server_sha256, bench_sha256, valkey_image, dragonfly_image,
- cpu_model, ram_gib, kernel) = sys.argv[1:]
+ cpu_model, ram_gib, kernel, script_dir, arms_csv) = sys.argv[1:]
+sys.path.insert(0, script_dir)
+from verify_bench_reply_lengths import verify_raw_dir
+requested_arms = [a.strip() for a in arms_csv.split(",") if a.strip()]
 cores, n_keys, blocks, reps_per_block = int(cores), int(n_keys), int(blocks), int(reps_per_block)
 total_reps = blocks * reps_per_block
 
@@ -514,6 +518,16 @@ cells = [
     ("prefix_scan", "SCAN MATCH org:0000:* COUNT 100 (full sweep)"),
 ]
 
+# Verify raw per-block reply-length sums before aggregation (AGENTS.md §8.1, §8.6).
+# Each block uses its own --seed-offset, so comparisons are strictly per block
+# across arms; Zipf workloads compare only between identical (driver, port_count).
+reply_length_verification = verify_raw_dir(
+    workdir,
+    requested_arms,
+    [cid for cid, _ in cells],
+    blocks,
+)
+
 host_snapshots = []
 snap_path = os.path.join(workdir, "host_snapshots.jsonl")
 if os.path.exists(snap_path):
@@ -523,6 +537,7 @@ if os.path.exists(snap_path):
 report = {
     "gate": "fair_comparative_equal_core_v3",
     "preregistration": "results/phase3/fair_comparative_prereg.md",
+    "reply_length_verification": reply_length_verification,
     "commit_full": git_sha_full,
     "commit": git_sha_short,
     "tree_dirty": bool(int(tree_dirty)),
@@ -613,7 +628,7 @@ for arm in ("expanse", "valkey", "dragonfly"):
                     "replicates_ms": ms_all,
                 }
         else:
-            qps_all, p50_all, p99_all, shares = [], [], [], []
+            qps_all, p50_all, p99_all, shares, reply_length_sums = [], [], [], [], []
             for b in range(blocks):
                 p = os.path.join(adir, f"block_{b}", f"{cid}.json")
                 if os.path.exists(p):
@@ -622,6 +637,8 @@ for arm in ("expanse", "valkey", "dragonfly"):
                     p50_all.extend(d["replicates_p50_us"])
                     p99_all.extend(d["replicates_p99_us"])
                     shares.append(d.get("hot_shard_share", 0.0))
+                    if "checksum" in d:
+                        reply_length_sums.append(d["checksum"])
             if qps_all:
                 qm, qlo, qhi = bca_ci_95(qps_all, 2000, 0x12345678)
                 p50m, _, _ = bca_ci_95(p50_all, 2000, 0x23456789)
@@ -638,6 +655,7 @@ for arm in ("expanse", "valkey", "dragonfly"):
                     "hot_shard_share": round(statistics.mean(shares), 4) if shares else 0.0,
                     "replicates_qps": qps_all,
                     "replicates_p99_us": p99_all,
+                    "reply_length_sums": reply_length_sums,
                 }
     report["arms"][arm] = entry
 
@@ -838,8 +856,35 @@ if report["verdicts"]:
         else:
             lines.append(f"| `{gname}` | lowest RSS at 1M | `{g['expanse_bpk']:.1f}` vs `{g['valkey_bpk']:.1f}` / `{g['dragonfly_bpk']:.1f} B/key` | **`{g['status']}`** |")
 
+lines += [
+    "",
+    "## Reply-Length Sum Verification (`AGENTS.md` §8.1, §8.6)",
+    "",
+    f"- **Status:** **`{reply_length_verification['status']}`**",
+    "- **Metric:** `reply_length_sum` (wrapping sum of parsed RESP reply payload byte lengths; proves reply counts and payload sizes per block at equal `--seed-offset`, not payload contents).",
+]
+if reply_length_verification["not_comparable"]:
+    lines.append("- **Not comparable across drivers:**")
+    for note in reply_length_verification["not_comparable"]:
+        lines.append(f"  - {note}")
+if reply_length_verification["unrun"]:
+    lines.append("- **Missing / unparsable / uncompared (`UNRUN`):**")
+    for u in reply_length_verification["unrun"]:
+        lines.append(f"  - {u}")
+if reply_length_verification["mismatches"]:
+    lines.append("- **Mismatches (`FAIL`):**")
+    for m in reply_length_verification["mismatches"]:
+        lines.append(f"  - {m}")
+
 with open(f"{out_prefix}.md", "w") as f:
     f.write("\n".join(lines) + "\n")
 
 print(f"[bench] Wrote {out_prefix}.json and {out_prefix}.md")
+if reply_length_verification["status"] != "PASS":
+    reasons = reply_length_verification["mismatches"] + reply_length_verification["unrun"]
+    raise SystemExit(
+        f"{reply_length_verification['status']}: benchmark reply_length_sum verification did not pass "
+        f"(report written with status {reply_length_verification['status']}): "
+        + "; ".join(reasons)
+    )
 PY
