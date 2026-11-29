@@ -842,6 +842,8 @@ async fn handle_metrics_conn(mut stream: TcpStream, state: Arc<ServerState>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use expanse_kv_core::resp::{encode_array_header, encode_bulk_string};
+    use expanse_kv_persist::aof::FsyncPolicy;
     use std::collections::VecDeque;
     use std::pin::Pin;
     use std::sync::Mutex;
@@ -1018,5 +1020,76 @@ mod tests {
                 .unwrap();
             assert!(pipe2.lock().unwrap().shutdown_called);
         }));
+    }
+
+    #[test]
+    fn process_accum_batch_caps_pending_aof_replies_at_1024() {
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-m6-cap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("cap1024.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let mut reader = state.engine.reader();
+
+        // Build a single 1,500-SET pipeline buffer (replies are 7.5 KiB << 1 MiB).
+        let mut accum = Vec::new();
+        for i in 0..1500u32 {
+            let k = format!("k:{i:04}");
+            encode_array_header(3, &mut accum);
+            encode_bulk_string(b"SET", &mut accum);
+            encode_bulk_string(k.as_bytes(), &mut accum);
+            encode_bulk_string(b"v", &mut accum);
+        }
+        let mut write_buf = Vec::new();
+        let mut local_cmds = 0u64;
+        let proto_err = process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn,
+            &mut reader,
+            ParseLimits::default(),
+            &mut local_cmds,
+        );
+        assert!(!proto_err);
+        assert_eq!(
+            local_cmds, AOF_BATCH_FLUSH_MAX_PENDING as u64,
+            "first process_accum_batch call must stop at AOF_BATCH_FLUSH_MAX_PENDING (1024)"
+        );
+        assert!(
+            !accum.is_empty(),
+            "remaining 476 SETs must stay in accum for the next batch"
+        );
+        assert!(conn.pending_aof_replies.is_empty());
+
+        // Second call drains the remaining 476 SETs.
+        let mut local_cmds_2 = 0u64;
+        let proto_err_2 = process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn,
+            &mut reader,
+            ParseLimits::default(),
+            &mut local_cmds_2,
+        );
+        assert!(!proto_err_2);
+        assert_eq!(local_cmds_2, 476);
+        assert!(accum.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

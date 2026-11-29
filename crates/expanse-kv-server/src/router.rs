@@ -889,12 +889,13 @@ impl ServerState {
             .unwrap_or(0)
     }
 
-    /// Flushes buffered AOF frames to the OS page cache covering at least
-    /// `target_seq` (1-based).
+    /// Flushes buffered AOF frames to the OS page cache (`write(2)` only)
+    /// covering at least `target_seq` (1-based).
     ///
-    /// When `allow_fsync` is `false` (reader-triggered Option B visibility
-    /// flush), performs `write(2)` only and never runs inline `fsync`.
-    fn flush_aof_up_to(&self, target_seq: u64, allow_fsync: bool) -> Result<(), (String, u64)> {
+    /// Under `FsyncPolicy::EverySec`, leaves `dirty = true` so the 1 s
+    /// background [`Self::sync_aof_if_dirty`] tick performs `sync_data()`
+    /// without blocking worker threads on inline `fsync`.
+    fn flush_aof_up_to(&self, target_seq: u64) -> Result<(), (String, u64)> {
         let Some(aof_mutex) = &self.aof else {
             return Ok(());
         };
@@ -919,18 +920,7 @@ impl ServerState {
 
         #[cfg(test)]
         let injected = if let Some(ref hook) = self.aof_io_fault_hook {
-            let op = if allow_fsync {
-                AofIoOp::Sync
-            } else {
-                AofIoOp::Flush
-            };
-            hook(op, st.writer.path(), &[]).and_then(|()| {
-                if allow_fsync {
-                    hook(AofIoOp::Flush, st.writer.path(), &[])
-                } else {
-                    Ok(())
-                }
-            })
+            hook(AofIoOp::Flush, st.writer.path(), &[])
         } else {
             Ok(())
         };
@@ -940,12 +930,9 @@ impl ServerState {
         let res = injected
             .map_err(|e| format!("ERR AOF append failed: {e}"))
             .and_then(|()| {
-                let io_res = if allow_fsync {
-                    st.writer.apply_fsync_policy()
-                } else {
-                    st.writer.flush_to_page_cache()
-                };
-                io_res.map_err(|e| format!("ERR AOF append failed: {e}"))
+                st.writer
+                    .flush_to_page_cache()
+                    .map_err(|e| format!("ERR AOF append failed: {e}"))
             });
 
         match res {
@@ -970,15 +957,18 @@ impl ServerState {
     /// - Under `FsyncPolicy::Always` (or AOF disabled): no-op (writes already
     ///   flushed and fsynced in `commit_aof_raw_ordered`).
     /// - Under `FsyncPolicy::EverySec` and `FsyncPolicy::No`:
-    ///   - Write or mixed batches flush up to `max(max_seq, buffered_seq)` once
-    ///     per batch; on failure, `aof_faulted` latches and every un-flushed
-    ///     non-error reply in `conn.pending_aof_replies` (`seq_token > flushed`)
-    ///     is conservatively rewritten to `-ERR AOF append failed: ...`, keeping
-    ///     reads, already-errored replies, and reply order intact.
-    ///   - Read-only batches check `aof_flushed_seq < aof_buffered_seq` (Option B)
-    ///     and issue a `write(2)`-only page-cache flush (never inline `fsync`);
-    ///     if that flush fails, `aof_faulted` latches while read replies stay
-    ///     intact.
+    ///   - Write or mixed batches issue a `write(2)`-only page-cache flush up
+    ///     to `max(max_seq, buffered_seq)` once per batch (`EverySec` `fsync`
+    ///     is left to the 1 s background tick); on failure, `aof_faulted`
+    ///     latches and every un-flushed non-error reply in
+    ///     `conn.pending_aof_replies` (`seq_token > flushed`) is conservatively
+    ///     rewritten to `-ERR AOF append failed: ...`, keeping reads,
+    ///     already-errored replies, and reply order intact.
+    ///   - Read-only batches check `!aof_faulted && aof_flushed_seq <
+    ///     aof_buffered_seq` (Option B) and issue a `write(2)`-only flush; if
+    ///     that flush fails, `aof_faulted` latches while read replies stay
+    ///     intact, and subsequent read-only batches skip `aof_mutex` while
+    ///     faulted.
     pub fn finalize_batch_aof(&self, conn: &mut ConnState, write_buf: &mut Vec<u8>) {
         if self.aof.is_none() || self.aof_fsync == FsyncPolicy::Always {
             conn.pending_aof_replies.clear();
@@ -986,9 +976,11 @@ impl ServerState {
         }
 
         if conn.pending_aof_replies.is_empty() {
-            let buffered = self.aof_buffered_seq.load(Ordering::Acquire);
-            if buffered > 0 && self.aof_flushed_seq.load(Ordering::Acquire) < buffered {
-                let _res = self.flush_aof_up_to(buffered, false);
+            if !self.aof_faulted.load(Ordering::Acquire) {
+                let buffered = self.aof_buffered_seq.load(Ordering::Acquire);
+                if buffered > 0 && self.aof_flushed_seq.load(Ordering::Acquire) < buffered {
+                    let _res = self.flush_aof_up_to(buffered);
+                }
             }
             return;
         }
@@ -1002,7 +994,7 @@ impl ServerState {
         let buffered = self.aof_buffered_seq.load(Ordering::Acquire);
         let target = max_seq.max(buffered);
 
-        if let Err((err_msg, flushed_seq)) = self.flush_aof_up_to(target, true) {
+        if let Err((err_msg, flushed_seq)) = self.flush_aof_up_to(target) {
             let mut rebuilt = Vec::with_capacity(write_buf.len() + 64);
             let mut cursor = 0usize;
             for entry in &conn.pending_aof_replies {
@@ -5489,6 +5481,282 @@ mod tests {
                 String::from_utf8_lossy(frame)
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_batch_flush_deferred_exec_with_save_rewrites_on_flush_fault() {
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-batch-m3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m3.aof");
+        let snap_path = dir.join("m3.ekvs");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            snapshot_path: Some(snap_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_flush = Arc::new(AtomicBool::new(true));
+        let fail_flush_hook = Arc::clone(&fail_flush);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Flush && fail_flush_hook.load(Ordering::SeqCst) {
+                return Err("injected deferred-exec flush fault".to_string());
+            }
+            Ok(())
+        }));
+
+        // Deferred EXEC containing SAVE (so BGREWRITEAOF does not run):
+        // flush failure MUST rewrite the entire EXEC array reply to -ERR.
+        let mut conn = ConnState::new(true);
+        let raw = exec_batch(
+            &state,
+            &mut conn,
+            &[&[b"MULTI"], &[b"SET", b"dk", b"dv"], &[b"SAVE"], &[b"EXEC"]],
+        );
+        let frames = parse_all_frames(&raw);
+        assert_eq!(frames.len(), 4);
+        assert_eq!(frames[0], b"+OK\r\n");
+        assert_eq!(frames[1], b"+QUEUED\r\n");
+        assert_eq!(frames[2], b"+QUEUED\r\n");
+        assert!(
+            frames[3].starts_with(b"-ERR AOF append failed"),
+            "deferred EXEC reply must be rewritten to -ERR on flush failure, got {:?}",
+            String::from_utf8_lossy(&frames[3])
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_batch_flush_ordinary_mutating_commands_rewritten_on_fault() {
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-batch-m4-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m4.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_flush = Arc::new(AtomicBool::new(false));
+        let fail_flush_hook = Arc::clone(&fail_flush);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Flush && fail_flush_hook.load(Ordering::SeqCst) {
+                return Err("injected m4 flush fault".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        // Seed keys for DEL and EXPIRE so both actually mutate.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"to_del", b"1"]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"to_exp", b"1"]),
+            b"+OK\r\n"
+        );
+
+        // Inject flush fault for a batch exercising every ordinary dispatch_direct_inner
+        // mutating path: HSET, DEL, INCR, EXPIRE, ZADD, SETBIT, MSET.
+        fail_flush.store(true, Ordering::SeqCst);
+        let raw = exec_batch(
+            &state,
+            &mut conn,
+            &[
+                &[b"HSET", b"hk", b"f", b"v"],
+                &[b"DEL", b"to_del"],
+                &[b"INCR", b"ctr"],
+                &[b"EXPIRE", b"to_exp", b"60"],
+                &[b"ZADD", b"zk", b"1.5", b"m"],
+                &[b"SETBIT", b"bk", b"7", b"1"],
+                &[b"MSET", b"m1", b"v1", b"m2", b"v2"],
+            ],
+        );
+        let frames = parse_all_frames(&raw);
+        assert_eq!(frames.len(), 7, "reply count must match 7 commands");
+        for (idx, frame) in frames.iter().enumerate() {
+            assert!(
+                frame.starts_with(b"-ERR AOF append failed"),
+                "ordinary mutating command #{idx} must be rewritten to -ERR on flush fault, got {:?}",
+                String::from_utf8_lossy(frame)
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_batch_flush_already_errored_tracked_reply_stays_verbatim_and_uncounted() {
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-batch-m5-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m5.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Flush {
+                return Err("injected m5 fault".to_string());
+            }
+            Ok(())
+        }));
+
+        // Simulate a command that appended AOF frames (so its seq_token is tracked
+        // to ensure its frames flush) while replying with an existing error
+        // (e.g. partial MSET -OOM): finalize_batch_aof must preserve the -OOM
+        // text verbatim and must NOT increment metrics.errors_total.
+        let mut conn = ConnState::new(true);
+        let mut reader = state.engine.reader();
+        let mut out = Vec::new();
+        state.handle_command(&[b"SET", b"k_pre", b"v"], &mut conn, &mut reader, &mut out);
+        assert_eq!(conn.pending_aof_replies.len(), 1);
+        let seq_tok = conn.pending_aof_replies[0].seq_token;
+
+        // Replace the reply slice with an existing -OOM error while keeping it tracked.
+        out.clear();
+        let oom_reply = b"-OOM command not allowed when used memory > 'maxmemory'.\r\n";
+        out.extend_from_slice(oom_reply);
+        conn.pending_aof_replies[0] = PendingAofReply {
+            reply_start: 0,
+            reply_end: out.len(),
+            seq_token: seq_tok,
+        };
+
+        let errors_before = state.metrics.errors_total.load(Ordering::Relaxed);
+        state.finalize_batch_aof(&mut conn, &mut out);
+        assert_eq!(
+            out.as_slice(),
+            oom_reply.as_slice(),
+            "already-errored tracked reply must stay verbatim on flush fault"
+        );
+        assert_eq!(
+            state.metrics.errors_total.load(Ordering::Relaxed),
+            errors_before,
+            "already-errored tracked reply must not double-count metrics.errors_total"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_batch_flush_cross_conn_pre_latched_fault_and_everysec_dirty_sync() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicU64;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-batch-m8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m8.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_flush = Arc::new(AtomicBool::new(false));
+        let sync_calls = Arc::new(AtomicU64::new(0));
+        let fail_flush_hook = Arc::clone(&fail_flush);
+        let sync_calls_hook = Arc::clone(&sync_calls);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Sync {
+                sync_calls_hook.fetch_add(1, Ordering::SeqCst);
+            }
+            if op == AofIoOp::Flush && fail_flush_hook.load(Ordering::SeqCst) {
+                return Err("injected m8 fault".to_string());
+            }
+            Ok(())
+        }));
+
+        // 1. Verify EverySec `sync_aof_if_dirty()` still runs after `flush_to_page_cache`
+        //    left `dirty = true`.
+        let mut conn_ok = ConnState::new(true);
+        assert_eq!(
+            exec_cmd(&state, &mut conn_ok, &[b"SET", b"dirty_k", b"1"]),
+            b"+OK\r\n"
+        );
+        let flushes_before_tick = state.aof_flushes_total();
+        state.sync_aof_if_dirty();
+        assert_eq!(
+            sync_calls.load(Ordering::SeqCst),
+            1,
+            "EverySec sync_aof_if_dirty must run after write(2)-only batch flush"
+        );
+        assert_eq!(
+            state.aof_flushes_total() - flushes_before_tick,
+            1,
+            "sync_if_dirty must observe dirty == true after flush_to_page_cache"
+        );
+
+        // 2. Mutant M8: Conn A appends SET a 1 (buffered, not finalized).
+        //    Conn B appends SET b 2 and finalizes with Flush fault -> latches aof_faulted.
+        //    Clear fault hook; Conn A then finalizes -> MUST get -ERR (never Ok!).
+        let mut conn_a = ConnState::new(true);
+        let mut reader_a = state.engine.reader();
+        let mut out_a = Vec::new();
+        state.handle_command(
+            &[b"SET", b"a", b"1"],
+            &mut conn_a,
+            &mut reader_a,
+            &mut out_a,
+        );
+        assert_eq!(out_a, b"+OK\r\n");
+
+        fail_flush.store(true, Ordering::SeqCst);
+        let mut conn_b = ConnState::new(true);
+        let b_resp = exec_cmd(&state, &mut conn_b, &[b"SET", b"b", b"2"]);
+        assert!(b_resp.starts_with(b"-ERR AOF append failed"));
+        assert!(state.aof_faulted.load(Ordering::Acquire));
+
+        fail_flush.store(false, Ordering::SeqCst);
+        state.finalize_batch_aof(&mut conn_a, &mut out_a);
+        assert!(
+            out_a.starts_with(b"-ERR AOF append failed"),
+            "Conn A finalizing after Conn B latched fault must receive -ERR, got {:?}",
+            String::from_utf8_lossy(&out_a)
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
