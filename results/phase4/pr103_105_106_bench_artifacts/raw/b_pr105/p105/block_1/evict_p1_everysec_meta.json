@@ -1,0 +1,1 @@
+{"aof_bytes": 523631612, "fsync": "everysec", "maxmemory": 4194304, "n_keys": 50000, "ops": 500000, "replicates": 5, "reader_conns": 0}

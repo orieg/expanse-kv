@@ -1,0 +1,6 @@
+{"arm": "base", "tag": "p16", "actual_aof_sets": 150500, "populate_keys": 1000, "populate_share": 0.006644518272425249, "aof_bytes": 19264000, "write_calls": 75, "writes_per_set": 0.0004983388704318936}
+{"arm": "base", "tag": "p1", "actual_aof_sets": 75908, "populate_keys": 1000, "populate_share": 0.013173842019286505, "aof_bytes": 9716224, "write_calls": 39, "writes_per_set": 0.0005137798387521736}
+{"arm": "p94", "tag": "p16", "actual_aof_sets": 150500, "populate_keys": 1000, "populate_share": 0.006644518272425249, "aof_bytes": 19264000, "write_calls": 57393, "writes_per_set": 0.38134883720930235}
+{"arm": "p94", "tag": "p1", "actual_aof_sets": 75908, "populate_keys": 1000, "populate_share": 0.013173842019286505, "aof_bytes": 9716224, "write_calls": 39673, "writes_per_set": 0.5226458344311535}
+{"arm": "p106", "tag": "p16", "actual_aof_sets": 150500, "populate_keys": 1000, "populate_share": 0.006644518272425249, "aof_bytes": 19264000, "write_calls": 13477, "writes_per_set": 0.08954817275747508}
+{"arm": "p106", "tag": "p1", "actual_aof_sets": 75908, "populate_keys": 1000, "populate_share": 0.013173842019286505, "aof_bytes": 9716224, "write_calls": 41962, "writes_per_set": 0.5528007588133003}
