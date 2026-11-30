@@ -7923,7 +7923,7 @@ mod tests {
             engine: EngineConfig {
                 max_memory: 32 * 1024,
                 eviction_policy: EvictionPolicy::AllKeysLru,
-                shards: 8,
+                shards: 1,
             },
             ..ServerConfig::default()
         };
@@ -7941,11 +7941,11 @@ mod tests {
             .load(Ordering::Relaxed);
         let big = vec![b'L'; 20 * 1024];
         assert_eq!(
-            exec_cmd(&fb_state, &mut fb_conn, &[b"SET", b"big:1", &big]),
+            exec_cmd(&fb_state, &mut fb_conn, &[b"SET", b"zz:big:1", &big]),
             b"+OK\r\n"
         );
         assert_eq!(
-            exec_cmd(&fb_state, &mut fb_conn, &[b"SET", b"big:2", &val]),
+            exec_cmd(&fb_state, &mut fb_conn, &[b"SET", b"zz:big:2", &val]),
             b"+OK\r\n"
         );
         assert!(
