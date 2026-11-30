@@ -1,7 +1,7 @@
 //! RESP2/RESP3 command router, per-connection state (`MULTI`/`EXEC`, `AUTH`,
 //! `HELLO`), and AOF persistence integration (`docs/PRD.md` §4.2, §7 Phase 3).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
@@ -11,7 +11,7 @@ use expanse_kv_core::resp::{
     encode_simple_error, encode_simple_string,
 };
 use expanse_kv_engine::{
-    Engine, EngineError, EngineReader, KeyType, LexBound, ScoreBound, SetOptions,
+    Engine, EngineError, EngineReader, EvictionPolicy, KeyType, LexBound, ScoreBound, SetOptions,
 };
 use expanse_kv_persist::aof::{
     AofError, AofWriter, FsyncPolicy, encode_aof_command, is_aof_mutating_command, replay_aof,
@@ -225,7 +225,146 @@ enum AofIoOp {
 type AofIoFaultHook =
     std::sync::Arc<dyn Fn(AofIoOp, &std::path::Path, &[u8]) -> Result<(), String> + Send + Sync>;
 
+#[cfg(test)]
+type AofEvictAfterPeekHook = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
+
 const AOF_FAULTED_ERR: &[u8] = b"ERR AOF is in error state; run BGREWRITEAOF to recover";
+
+/// Maximum keys per chunked `DEL` AOF frame emitted for eviction deletes so a
+/// single RESP array never exceeds parser argument or frame size limits.
+const EVICTION_DEL_CHUNK_MAX_KEYS: usize = 128;
+const EVICTION_DEL_CHUNK_MAX_BYTES: usize = 64 * 1024;
+
+/// Maximum victims evicted per concurrent eviction attempt under `tx_gate.read()`
+/// before retrying the causing command.
+const CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT: usize = 4;
+
+/// Maximum concurrent eviction attempts before falling back to exclusive
+/// `dispatch_with_eviction_slow_path` (e.g. for large values or OOM).
+const CONCURRENT_EVICT_MAX_ATTEMPTS: usize = 4;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SetOutcome {
+    Mutated,
+    NoOp,
+    EvictionNeeded,
+}
+
+#[inline]
+fn is_evicting_command(cmd: &[u8]) -> bool {
+    matches!(
+        cmd,
+        b"SET"
+            | b"MSET"
+            | b"INCR"
+            | b"DECR"
+            | b"INCRBY"
+            | b"DECRBY"
+            | b"HSET"
+            | b"ZADD"
+            | b"SETBIT"
+    )
+}
+
+/// Encodes `keys` into one or more plain RESP `DEL k1 ... kN` commands bounded
+/// by [`EVICTION_DEL_CHUNK_MAX_KEYS`] and [`EVICTION_DEL_CHUNK_MAX_BYTES`],
+/// returning the number of `DEL` commands appended to `out`.
+fn encode_eviction_dels(keys: &[Vec<u8>], out: &mut Vec<u8>) -> u64 {
+    if keys.is_empty() {
+        return 0;
+    }
+    let mut cmds = 0u64;
+    let mut chunk: Vec<&[u8]> = Vec::with_capacity(EVICTION_DEL_CHUNK_MAX_KEYS + 1);
+    chunk.push(b"DEL");
+    let mut chunk_bytes = 0usize;
+
+    for k in keys {
+        if chunk.len() > 1
+            && (chunk.len() > EVICTION_DEL_CHUNK_MAX_KEYS
+                || chunk_bytes.saturating_add(k.len()) > EVICTION_DEL_CHUNK_MAX_BYTES)
+        {
+            encode_aof_command(&chunk, out);
+            cmds += 1;
+            chunk.truncate(1);
+            chunk_bytes = 0;
+        }
+        chunk.push(k.as_slice());
+        chunk_bytes = chunk_bytes.saturating_add(k.len());
+    }
+    if chunk.len() > 1 {
+        encode_aof_command(&chunk, out);
+        cmds += 1;
+    }
+    cmds
+}
+
+/// Encodes a single live key's current in-memory state (`SET`, `HSET`, `ZADD`,
+/// `SETBIT`, plus optional `PEXPIREAT`) into `out` as plain RESP commands.
+fn encode_key_state_for_aof(
+    engine: &Engine,
+    key: &[u8],
+    now_ms: u64,
+    out: &mut Vec<u8>,
+) -> Result<u64, String> {
+    let Some(ktype) = engine.key_type(key) else {
+        return Ok(0);
+    };
+    let mut cmds = 0u64;
+    let pttl = engine.pttl(key);
+    match ktype {
+        KeyType::String => {
+            if let Some(val) = engine
+                .get(key)
+                .map_err(|e| format!("engine read error encoding key state: {e}"))?
+            {
+                encode_aof_command(&[b"SET", key, &val], out);
+                cmds += 1;
+            }
+        }
+        KeyType::Hash => {
+            let mut hcur: Option<Vec<u8>> = None;
+            loop {
+                let hp = engine
+                    .hscan(key, hcur.as_deref(), 256)
+                    .map_err(|e| format!("engine hscan error encoding key state: {e}"))?;
+                for (f, v) in hp.items {
+                    encode_aof_command(&[b"HSET", key, &f, &v], out);
+                    cmds += 1;
+                }
+                hcur = hp.next_cursor;
+                if hcur.is_none() {
+                    break;
+                }
+            }
+        }
+        KeyType::ZSet => {
+            let items = engine
+                .zrange_by_rank(key, 0, -1, false)
+                .map_err(|e| format!("engine zrange error encoding key state: {e}"))?;
+            for (m, s) in items {
+                let s_str = format_score(s);
+                encode_aof_command(&[b"ZADD", key, s_str.as_bytes(), &m], out);
+                cmds += 1;
+            }
+        }
+        KeyType::Bitmap => {
+            let bits = engine
+                .bitmap_set_offsets(key)
+                .map_err(|e| format!("engine bitmap error encoding key state: {e}"))?;
+            for off in bits {
+                let off_s = off.to_string();
+                encode_aof_command(&[b"SETBIT", key, off_s.as_bytes(), b"1"], out);
+                cmds += 1;
+            }
+        }
+    }
+    if pttl > 0 && cmds > 0 {
+        let exp_s = now_ms.saturating_add(pttl as u64).to_string();
+        encode_aof_command(&[b"PEXPIREAT", key, exp_s.as_bytes()], out);
+        cmds += 1;
+    }
+    Ok(cmds)
+}
 
 enum AofLogMode<'a> {
     None,
@@ -241,13 +380,17 @@ enum AofLogMode<'a> {
 pub struct AofCommitState {
     writer: AofWriter,
     next_emit_seq: u64,
-    pending: BTreeMap<u64, Option<(Vec<u8>, u64)>>,
+    pending: BTreeMap<u64, Option<(Vec<u8>, u64, bool)>>,
     waiter_results: BTreeMap<u64, Result<(), String>>,
     /// Latched error state set on the first AOF append, short-write, or fsync
     /// failure so no subsequent command appends past a gap or partial frame.
     /// Cleared only after a successful `BGREWRITEAOF` atomically rewrites and
     /// reopens a clean AOF file.
     faulted: Option<String>,
+    /// Number of threads currently blocked in `aof_cond.wait(...)` inside
+    /// `commit_aof_raw_ordered` or `rewrite_aof_inner`. Guarded by `aof_mutex`
+    /// so `notify_all()` is skipped when zero threads are waiting.
+    waiters: usize,
 }
 
 impl AofCommitState {
@@ -258,6 +401,7 @@ impl AofCommitState {
             pending: BTreeMap::new(),
             waiter_results: BTreeMap::new(),
             faulted: None,
+            waiters: 0,
         }
     }
 }
@@ -297,14 +441,29 @@ impl<'a> AofSeqTicket<'a> {
             return Ok(());
         };
         self.state
-            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)))
+            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), true)
+    }
+
+    /// Appends `pre_encoded` in strict global sequence order without forcing an
+    /// immediate `fdatasync` under [`FsyncPolicy::Always`].
+    ///
+    /// Used by concurrent eviction (`evict_concurrent_step`) so a victim `DEL`
+    /// rides in the AOF `BufWriter` ahead of the causing write and shares the
+    /// causing write's single `fdatasync` under `Always`. If an append error
+    /// occurs, `st.faulted` is latched and `Err` is returned immediately.
+    fn commit_raw_buffered(mut self, pre_encoded: &[u8], cmd_count: u64) -> Result<(), String> {
+        let Some(seq) = self.seq.take() else {
+            return Ok(());
+        };
+        self.state
+            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), false)
     }
 }
 
 impl Drop for AofSeqTicket<'_> {
     fn drop(&mut self) {
         if let Some(seq) = self.seq.take() {
-            let _skip = self.state.commit_aof_raw_ordered(seq, None);
+            let _skip = self.state.commit_aof_raw_ordered(seq, None, false);
         }
     }
 }
@@ -344,6 +503,12 @@ pub struct ServerState {
     /// acquired while holding `aof` or `aof_key_gate`, and never held across
     /// engine calls.
     pub cursors: Mutex<CursorTable>,
+    /// Number of times a live command evicted victims on the concurrent
+    /// `tx_gate.read()` path (Option D lock-striped eviction).
+    pub aof_eviction_concurrent_total: AtomicU64,
+    /// Number of times a live command entered the exclusive eviction-logging
+    /// slow path (fallback for large values, `MSET`, or OOM).
+    pub aof_eviction_slow_path_total: AtomicU64,
     /// Test-only deterministic hook invoked immediately after
     /// `AofSeqTicket::acquire` and before engine mutation to test per-key
     /// `AofKeyGate` serialization against sequence-inversion races.
@@ -353,10 +518,25 @@ pub struct ServerState {
     /// to test apply-order vs AOF-append-order races.
     #[cfg(test)]
     aof_pre_append_hook: Option<AofPreAppendHook>,
+    /// Test-only deterministic hook invoked in `evict_concurrent_step`
+    /// between `peek_eviction_candidate` and `delete_victim_if_unchanged` to
+    /// inject stale-pick and stripe-ordering races (`GET`, `SET`, `PERSIST`).
+    #[cfg(test)]
+    aof_evict_after_peek_hook: Option<AofEvictAfterPeekHook>,
+    /// Test-only deterministic hook invoked in `evict_concurrent_step`
+    /// immediately after `delete_victim_if_unchanged` returns `true` and
+    /// before `commit_raw_buffered` to verify `tx_gate.read()` isolation
+    /// against `BGREWRITEAOF`, `MULTI`/`EXEC`, and `MSET`.
+    #[cfg(test)]
+    aof_evict_after_delete_hook: Option<AofEvictAfterPeekHook>,
     /// Test-only fault injector invoked around AOF append and fsync operations
     /// to deterministically test AOF error latching and `BGREWRITEAOF` recovery.
     #[cfg(test)]
     aof_io_fault_hook: Option<AofIoFaultHook>,
+    /// Test-only counter of `aof_cond.notify_all()` calls fired from
+    /// `commit_aof_raw_ordered` (asserted zero on uncontended commits).
+    #[cfg(test)]
+    aof_notify_all_count: AtomicU64,
 }
 
 impl ServerState {
@@ -380,12 +560,20 @@ impl ServerState {
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
             cursors: Mutex::new(CursorTable::new()),
+            aof_eviction_concurrent_total: AtomicU64::new(0),
+            aof_eviction_slow_path_total: AtomicU64::new(0),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
             aof_pre_append_hook: None,
             #[cfg(test)]
+            aof_evict_after_peek_hook: None,
+            #[cfg(test)]
+            aof_evict_after_delete_hook: None,
+            #[cfg(test)]
             aof_io_fault_hook: None,
+            #[cfg(test)]
+            aof_notify_all_count: AtomicU64::new(0),
         };
 
         let has_existing_aof = config.aof_path.as_ref().is_some_and(|p| p.exists());
@@ -463,7 +651,13 @@ impl ServerState {
 
         let aof = match &config.aof_path {
             Some(path) => {
+                let mut replay_evicted: Vec<Vec<u8>> = Vec::new();
                 if path.exists() {
+                    let track_evictions = config.engine.max_memory > 0
+                        && config.engine.eviction_policy != EvictionPolicy::NoEviction;
+                    if track_evictions {
+                        temp.engine.enable_eviction_tracking();
+                    }
                     let mut replay_state = ConnState::new(true);
                     let mut sink = Vec::new();
                     let mut reader = temp.engine.reader();
@@ -507,6 +701,9 @@ impl ServerState {
                         Ok(())
                     })
                     .map_err(|e| format!("failed to replay AOF `{}`: {e}", path.display()))?;
+                    if track_evictions {
+                        replay_evicted = temp.engine.take_tracked_evictions();
+                    }
                     if state_errors > 0
                         && let Some((first_idx, first_msg)) = first_state_err
                     {
@@ -516,8 +713,61 @@ impl ServerState {
                         );
                     }
                 }
-                let writer = AofWriter::open(path, config.fsync_policy)
+                let mut writer = AofWriter::open(path, config.fsync_policy)
                     .map_err(|e| format!("failed to open AOF `{}`: {e}", path.display()))?;
+
+                // Close the two-restart replay gap: if replaying an older log
+                // triggered in-memory evictions, reconcile the AOF on disk
+                // (and fsync) before accepting any client connections.
+                if !replay_evicted.is_empty() {
+                    let mut seen = HashSet::with_capacity(replay_evicted.len());
+                    let mut absent = Vec::new();
+                    let mut rebuilt = Vec::new();
+                    for k in replay_evicted {
+                        if seen.insert(k.clone()) {
+                            if temp.engine.key_type(&k).is_none() {
+                                absent.push(k);
+                            } else {
+                                rebuilt.push(k);
+                            }
+                        }
+                    }
+                    let mut reconcile_buf = Vec::new();
+                    let _reconcile_del_cmds = encode_eviction_dels(&absent, &mut reconcile_buf);
+                    let now_ms = temp.engine.now_ms();
+                    for k in &rebuilt {
+                        // A key evicted mid-replay and partially rebuilt by
+                        // later records still has its pre-eviction fields in
+                        // the log; emit an atomic MULTI { DEL k; <live state> }
+                        // EXEC so a subsequent restart reproduces exact live
+                        // state without reviving stale fields.
+                        let mut key_state = Vec::new();
+                        let state_cmds =
+                            encode_key_state_for_aof(&temp.engine, k, now_ms, &mut key_state)?;
+                        encode_aof_command(&[b"MULTI"], &mut reconcile_buf);
+                        encode_aof_command(&[b"DEL", k.as_slice()], &mut reconcile_buf);
+                        if state_cmds > 0 {
+                            reconcile_buf.extend_from_slice(&key_state);
+                        }
+                        encode_aof_command(&[b"EXEC"], &mut reconcile_buf);
+                    }
+                    if !reconcile_buf.is_empty() {
+                        writer
+                            .append_raw_buffered(&reconcile_buf)
+                            .and_then(|()| writer.flush_and_sync())
+                            .map_err(|e| {
+                                format!(
+                                    "failed to persist replay eviction reconciliation to AOF `{}`: {e}",
+                                    path.display()
+                                )
+                            })?;
+                    }
+                }
+
+                // Enable deferred eviction logging for live serving when AOF
+                // is active (leaving AOF-off servers on the unchanged inline
+                // eviction path with zero extra overhead).
+                temp.engine.set_defer_eviction(true);
                 Some(Mutex::new(AofCommitState::new(writer)))
             }
             None => None,
@@ -536,12 +786,20 @@ impl ServerState {
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
             cursors: Mutex::new(CursorTable::new()),
+            aof_eviction_concurrent_total: AtomicU64::new(0),
+            aof_eviction_slow_path_total: AtomicU64::new(0),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
             aof_pre_append_hook: None,
             #[cfg(test)]
+            aof_evict_after_peek_hook: None,
+            #[cfg(test)]
+            aof_evict_after_delete_hook: None,
+            #[cfg(test)]
             aof_io_fault_hook: None,
+            #[cfg(test)]
+            aof_notify_all_count: AtomicU64::new(0),
         })
     }
 
@@ -682,6 +940,20 @@ impl ServerState {
         let mut guard = aof_mutex
             .lock()
             .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+        // Drain any in-flight AOF sequence tickets that already released
+        // `tx_gate` before committing (e.g. the eviction slow path) so they
+        // finish appending to the old AOF before we scan and swap writers.
+        while guard.next_emit_seq < self.aof_next_seq.load(Ordering::Acquire) {
+            guard.waiters += 1;
+            let wait_res = self.aof_cond.wait(guard);
+            match wait_res {
+                Ok(mut g) => {
+                    g.waiters = g.waiters.saturating_sub(1);
+                    guard = g;
+                }
+                Err(_) => return Err("ERR AOF mutex poisoned".to_string()),
+            }
+        }
         let target_path = guard.writer.path().to_path_buf();
         let now_ms = self.engine.now_ms();
         let (_written, new_writer) =
@@ -862,43 +1134,35 @@ impl ServerState {
                     return;
                 }
                 b"SET" => {
-                    let _rg = self.tx_gate.read(conn.worker_stripe);
-                    if self.aof_faulted.load(Ordering::Acquire) {
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        encode_simple_error(AOF_FAULTED_ERR, out);
-                        return;
-                    }
                     let reply_start = out.len();
-                    // Hold this key's AOF stripe and assign a pre-visibility
-                    // global sequence ticket BEFORE engine mutation so both
-                    // same-key apply order and cross-key causal order are
-                    // preserved without serializing distinct-key mutations.
-                    let _key_guard = if self.aof.is_some() && args.len() >= 2 {
-                        self.aof_key_gate.lock_single(args[1])
-                    } else {
-                        AofKeyGuard::None
-                    };
-                    let seq_ticket = if self.aof.is_some() {
-                        AofSeqTicket::acquire(self)
-                    } else {
-                        AofSeqTicket::none(self)
-                    };
-                    #[cfg(test)]
-                    if self.aof.is_some()
-                        && let Some(ref hook) = self.aof_pre_apply_hook
-                    {
-                        hook(args);
-                    }
-                    let mutated = self.handle_set(args, conn.resp3, reader, out, true);
-                    if mutated {
-                        #[cfg(test)]
-                        if let Some(ref hook) = self.aof_pre_append_hook {
-                            hook(args);
-                        }
-                        if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
+                    let mut outcome = self.dispatch_set_once(args, conn, reader, out);
+                    if outcome == SetOutcome::EvictionNeeded {
+                        let base_shard =
+                            args.get(1).map_or(0, |k| self.engine.shard_idx_for_key(k));
+                        for attempt in 0..CONCURRENT_EVICT_MAX_ATTEMPTS {
                             out.truncate(reply_start);
-                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            encode_simple_error(e.as_bytes(), out);
+                            match self.evict_concurrent_round(
+                                base_shard.wrapping_add(attempt),
+                                conn.worker_stripe,
+                                &mut conn.aof_encode_buf,
+                            ) {
+                                Ok(true) => {
+                                    outcome = self.dispatch_set_once(args, conn, reader, out);
+                                    if outcome != SetOutcome::EvictionNeeded {
+                                        break;
+                                    }
+                                }
+                                Ok(false) => break,
+                                Err(e) => {
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(e.as_bytes(), out);
+                                    return;
+                                }
+                            }
+                        }
+                        if outcome == SetOutcome::EvictionNeeded {
+                            out.truncate(reply_start);
+                            self.dispatch_with_eviction_slow_path(args, conn, reader, out);
                         }
                     }
                     return;
@@ -997,14 +1261,19 @@ impl ServerState {
                     encode_array_header(queued.len(), out);
                     for qcmd in &queued {
                         let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
+                        self.evict_before_tx_cmd(&refs, &mut tx_aof_sink);
                         // Buffer mutated commands into `tx_aof_sink` so they commit
                         // atomically inside a single `MULTI ... EXEC` AOF frame.
-                        self.dispatch_direct_inner(
+                        let needs_evict = self.dispatch_direct_inner(
                             &refs,
                             conn,
                             reader,
                             out,
                             AofLogMode::InTx(&mut tx_aof_sink),
+                        );
+                        debug_assert!(
+                            !needs_evict,
+                            "pre-eviction under tx_gate.write() must not return EvictionNeeded"
                         );
                     }
                     if tx_aof_sink.1 > 0 {
@@ -1036,12 +1305,17 @@ impl ServerState {
                             continue;
                         }
                         let refs: Vec<&[u8]> = qcmd.iter().map(Vec::as_slice).collect();
-                        self.dispatch_direct_inner(
+                        self.evict_before_tx_cmd(&refs, &mut tx_aof_sink);
+                        let needs_evict = self.dispatch_direct_inner(
                             &refs,
                             conn,
                             reader,
                             &mut replies[idx],
                             AofLogMode::InTx(&mut tx_aof_sink),
+                        );
+                        debug_assert!(
+                            !needs_evict,
+                            "pre-eviction under tx_gate.write() must not return EvictionNeeded"
                         );
                     }
                     if tx_aof_sink.1 > 0 {
@@ -1147,10 +1421,11 @@ impl ServerState {
     /// successful `BGREWRITEAOF` atomically rewrites the full live state into a
     /// clean AOF file and clears the fault state; a restart without a prior
     /// rewrite drops the unlogged in-memory change (and truncates any trailing
-    /// partial frame cleanly at EOF). Passive/active TTL expiry deletes and
-    /// `maxmemory` eviction deletes are not logged to the AOF (TTL expiry is
-    /// persisted via absolute `PXAT`/`PEXPIREAT` timestamps; eviction remains
-    /// in-memory only).
+    /// partial frame cleanly at EOF). `maxmemory` eviction deletes are logged
+    /// to the AOF as plain RESP `DEL` commands in apply order before the
+    /// causing mutation; passive/active TTL expiry deletes remain unlogged
+    /// because TTL expiry is persisted via absolute `PXAT`/`PEXPIREAT`
+    /// timestamps.
     fn commit_aof_ordered(
         &self,
         seq: u64,
@@ -1172,13 +1447,14 @@ impl ServerState {
         } else {
             None
         };
-        self.commit_aof_raw_ordered(seq, encoded_opt)
+        self.commit_aof_raw_ordered(seq, encoded_opt, true)
     }
 
     fn commit_aof_raw_ordered(
         &self,
         seq: u64,
         encoded_opt: Option<(&[u8], u64)>,
+        sync_if_always: bool,
     ) -> Result<(), String> {
         let Some(aof_mutex) = &self.aof else {
             return Ok(());
@@ -1189,13 +1465,20 @@ impl ServerState {
             .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
 
         if seq != st.next_emit_seq {
-            st.pending
-                .insert(seq, encoded_opt.map(|(b, c)| (b.to_vec(), c)));
+            st.pending.insert(
+                seq,
+                encoded_opt.map(|(b, c)| (b.to_vec(), c, sync_if_always)),
+            );
             while st.next_emit_seq <= seq {
-                st = self
-                    .aof_cond
-                    .wait(st)
-                    .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+                st.waiters += 1;
+                let wait_res = self.aof_cond.wait(st);
+                match wait_res {
+                    Ok(mut g) => {
+                        g.waiters = g.waiters.saturating_sub(1);
+                        st = g;
+                    }
+                    Err(_) => return Err("ERR AOF mutex poisoned".to_string()),
+                }
             }
             return st.waiter_results.remove(&seq).unwrap_or(Ok(()));
         }
@@ -1206,11 +1489,14 @@ impl ServerState {
         // gap or partial frame, while still advancing `next_emit_seq` so
         // waiting threads wake cleanly.
         let mut wrote_any = false;
+        let mut needs_sync = false;
         let mut appended_count = 0u64;
         let append_entry = |st: &mut AofCommitState,
                             bytes: &[u8],
                             cmd_count: u64,
+                            entry_sync: bool,
                             wrote_any: &mut bool,
+                            needs_sync: &mut bool,
                             appended_count: &mut u64|
          -> Result<(), String> {
             if let Some(ref fault) = st.faulted {
@@ -1228,6 +1514,9 @@ impl ServerState {
             match st.writer.append_raw_buffered(bytes) {
                 Ok(()) => {
                     *wrote_any = true;
+                    if entry_sync {
+                        *needs_sync = true;
+                    }
                     *appended_count += cmd_count;
                     Ok(())
                 }
@@ -1241,7 +1530,15 @@ impl ServerState {
         };
 
         let mut own_result = if let Some((bytes, count)) = encoded_opt {
-            append_entry(&mut st, bytes, count, &mut wrote_any, &mut appended_count)
+            append_entry(
+                &mut st,
+                bytes,
+                count,
+                sync_if_always,
+                &mut wrote_any,
+                &mut needs_sync,
+                &mut appended_count,
+            )
         } else {
             Ok(())
         };
@@ -1253,10 +1550,18 @@ impl ServerState {
             let Some(next_payload) = st.pending.remove(&cur_seq) else {
                 break;
             };
-            let (has_payload, res) = if let Some((bytes, count)) = next_payload {
+            let (has_payload, res) = if let Some((bytes, count, entry_sync)) = next_payload {
                 (
                     true,
-                    append_entry(&mut st, &bytes, count, &mut wrote_any, &mut appended_count),
+                    append_entry(
+                        &mut st,
+                        &bytes,
+                        count,
+                        entry_sync,
+                        &mut wrote_any,
+                        &mut needs_sync,
+                        &mut appended_count,
+                    ),
                 )
             } else {
                 (false, Ok(()))
@@ -1265,7 +1570,8 @@ impl ServerState {
             st.next_emit_seq = cur_seq + 1;
         }
 
-        let sync_res = if wrote_any && st.faulted.is_none() {
+        let should_sync = wrote_any && (self.aof_fsync != FsyncPolicy::Always || needs_sync);
+        let sync_res = if should_sync && st.faulted.is_none() {
             #[cfg(test)]
             let injected = if let Some(ref hook) = self.aof_io_fault_hook {
                 hook(AofIoOp::Sync, st.writer.path(), &[])
@@ -1286,7 +1592,7 @@ impl ServerState {
                 self.aof_faulted.store(true, Ordering::Release);
             }
             res
-        } else if wrote_any && self.aof_fsync == FsyncPolicy::Always {
+        } else if wrote_any && self.aof_fsync == FsyncPolicy::Always && needs_sync {
             // A later entry in this coalesced batch faulted before `Always`
             // fsync ran; do not acknowledge un-fsynced earlier entries.
             Err(st
@@ -1320,10 +1626,256 @@ impl ServerState {
                 }
                 st.waiter_results.insert(dseq, dres);
             }
+        }
+        if st.waiters > 0 {
+            #[cfg(test)]
+            self.aof_notify_all_count.fetch_add(1, Ordering::Relaxed);
             self.aof_cond.notify_all();
         }
 
         own_result
+    }
+
+    /// Runs pre-command headroom eviction while `tx_gate.write()` is already
+    /// held (inside `MULTI`/`EXEC` or `dispatch_with_eviction_slow_path`),
+    /// buffering plain RESP `DEL` commands into `tx_aof_sink` immediately
+    /// before the causing command.
+    fn evict_before_tx_cmd(&self, args: &[&[u8]], tx_aof_sink: &mut (Vec<u8>, u64)) {
+        if self.aof.is_none()
+            || args.is_empty()
+            || self.engine.max_memory() == 0
+            || self.engine.eviction_policy() == EvictionPolicy::NoEviction
+            || self.engine.mem_used() <= self.engine.max_memory()
+        {
+            return;
+        }
+        let mut cmd_buf = [0u8; 24];
+        let cmd = uppercase_stack(args[0], &mut cmd_buf);
+        if !is_evicting_command(cmd) {
+            return;
+        }
+        let start_shard = args.get(1).map_or(0, |k| self.engine.shard_idx_for_key(k));
+        let (evicted, _res) = self.engine.evict_to_headroom(start_shard);
+        if !evicted.is_empty() {
+            tx_aof_sink.1 += encode_eviction_dels(&evicted, &mut tx_aof_sink.0);
+        }
+    }
+
+    /// Exclusive eviction-logging slow path entered when a live AOF-enabled
+    /// command hits [`EngineError::EvictionNeeded`] on the concurrent
+    /// `tx_gate.read()` path.
+    ///
+    /// Acquires `tx_gate.write()` (after all read/stripe locks have been
+    /// dropped), evicts down to headroom, applies the causing command in
+    /// memory, reserves a pre-visibility [`AofSeqTicket`] for `[DEL ...] || [cmd]`,
+    /// **drops `tx_gate.write()` BEFORE waiting on `aof_mutex` / `fsync`** so
+    /// group commit under `FsyncPolicy::Always` is preserved, and commits both
+    /// frames in strict sequence order.
+    fn dispatch_with_eviction_slow_path(
+        &self,
+        args: &[&[u8]],
+        conn: &mut ConnState,
+        reader: &mut EngineReader<'_>,
+        out: &mut Vec<u8>,
+    ) {
+        self.aof_eviction_slow_path_total
+            .fetch_add(1, Ordering::Relaxed);
+        let reply_start = out.len();
+        let tx_write = self.tx_gate.write();
+        if self.aof_faulted.load(Ordering::Acquire) {
+            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            encode_simple_error(AOF_FAULTED_ERR, out);
+            return;
+        }
+        let mut tx_sink: (Vec<u8>, u64) = (Vec::new(), 0);
+        self.evict_before_tx_cmd(args, &mut tx_sink);
+
+        // Acquire the sequence ticket WHILE holding `tx_gate.write()` so every
+        // subsequent writer on any evicted key gets a strictly higher sequence
+        // number, then release `tx_gate.write()` before committing / fsyncing.
+        let seq_ticket = if self.aof.is_some() {
+            AofSeqTicket::acquire(self)
+        } else {
+            AofSeqTicket::none(self)
+        };
+        let needs_evict =
+            self.dispatch_direct_inner(args, conn, reader, out, AofLogMode::InTx(&mut tx_sink));
+        debug_assert!(
+            !needs_evict,
+            "pre-eviction under tx_gate.write() must not return EvictionNeeded"
+        );
+        drop(tx_write);
+
+        if tx_sink.1 > 0 {
+            #[cfg(test)]
+            if let Some(ref hook) = self.aof_pre_append_hook {
+                hook(args);
+            }
+            if let Err(e) = seq_ticket.commit_raw(&tx_sink.0, tx_sink.1) {
+                out.truncate(reply_start);
+                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                encode_simple_error(e.as_bytes(), out);
+            }
+        }
+    }
+
+    /// Executes one `SET` attempt under `tx_gate.read()` + single-key
+    /// `aof_key_gate` + pre-visibility `AofSeqTicket`.
+    fn dispatch_set_once(
+        &self,
+        args: &[&[u8]],
+        conn: &mut ConnState,
+        reader: &mut EngineReader<'_>,
+        out: &mut Vec<u8>,
+    ) -> SetOutcome {
+        let reply_start = out.len();
+        let _rg = self.tx_gate.read(conn.worker_stripe);
+        if self.aof_faulted.load(Ordering::Acquire) {
+            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            encode_simple_error(AOF_FAULTED_ERR, out);
+            return SetOutcome::NoOp;
+        }
+        // Hold this key's AOF stripe and assign a pre-visibility global
+        // sequence ticket BEFORE engine mutation so both same-key apply order
+        // and cross-key causal order are preserved without serializing
+        // distinct-key mutations.
+        let _key_guard = if self.aof.is_some() && args.len() >= 2 {
+            self.aof_key_gate.lock_single(args[1])
+        } else {
+            AofKeyGuard::None
+        };
+        let seq_ticket = if self.aof.is_some() {
+            AofSeqTicket::acquire(self)
+        } else {
+            AofSeqTicket::none(self)
+        };
+        #[cfg(test)]
+        if self.aof.is_some()
+            && let Some(ref hook) = self.aof_pre_apply_hook
+        {
+            hook(args);
+        }
+        let outcome = self.handle_set(args, conn.resp3, reader, out, true);
+        if outcome == SetOutcome::Mutated {
+            #[cfg(test)]
+            if let Some(ref hook) = self.aof_pre_append_hook {
+                hook(args);
+            }
+            if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
+                out.truncate(reply_start);
+                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                encode_simple_error(e.as_bytes(), out);
+            }
+        }
+        outcome
+    }
+
+    /// Evicts one victim concurrently under `tx_gate.read()` and appends its
+    /// `DEL` record to the AOF buffer in strict sequence order without
+    /// triggering an extra `fdatasync` under [`FsyncPolicy::Always`].
+    ///
+    /// Lock hierarchy (matches module doc):
+    /// 1. `tx_gate.read()` -> `shard.mutation_lock` inside
+    ///    `peek_eviction_candidate` (dropped before returning), NO `aof_key_gate` held.
+    /// 2. `tx_gate.read()` -> `aof_key_gate.lock_single(victim)` ->
+    ///    `AofSeqTicket::acquire` -> `shard.mutation_lock` inside
+    ///    `delete_victim_if_unchanged` (dropped before returning).
+    ///    `aof_key_gate` MUST be acquired BEFORE `AofSeqTicket::acquire`: taking
+    ///    the ticket first deadlocks when thread A holds ticket `N` waiting on
+    ///    a stripe held by thread B, which holds ticket `N+1` waiting for
+    ///    `next_emit_seq == N+1` in `commit_aof_raw_ordered`.
+    /// 3. Drop `aof_key_gate` BEFORE `commit_raw_buffered` (`tx_gate.read()` ->
+    ///    `aof_mutex`).
+    ///
+    /// Note on no-op causing writes (e.g. `SET k v NX` when `k` already exists):
+    /// a victim `DEL` buffered here is already in the AOF stream in sequence
+    /// order and will be flushed/synced by the next durable write (or `EverySec`
+    /// tick); if a crash occurs before any subsequent `Always` write, the victim
+    /// remains present on replay (consistent with no acknowledged write).
+    ///
+    /// Returns `Ok(Some(true))` if a victim was deleted and logged,
+    /// `Ok(Some(false))` if the peeked candidate was stale (concurrently touched
+    /// or replaced), `Ok(None)` if no evictable candidate exists, or `Err(msg)`
+    /// if the AOF append faulted (latched; caller MUST NOT apply the causing write).
+    fn evict_concurrent_step(
+        &self,
+        start_shard: usize,
+        worker_stripe: usize,
+        encode_buf: &mut Vec<u8>,
+    ) -> Result<Option<bool>, String> {
+        let _rg = self.tx_gate.read(worker_stripe);
+        if self.aof_faulted.load(Ordering::Acquire) {
+            return Err(String::from_utf8_lossy(AOF_FAULTED_ERR).into_owned());
+        }
+        let Some(candidate) = self.engine.peek_eviction_candidate(start_shard) else {
+            return Ok(None);
+        };
+        #[cfg(test)]
+        if let Some(ref hook) = self.aof_evict_after_peek_hook {
+            hook(candidate.key());
+        }
+        let key_guard = self.aof_key_gate.lock_single(candidate.key());
+        let seq_ticket = AofSeqTicket::acquire(self);
+        let deleted = self.engine.delete_victim_if_unchanged(&candidate);
+        drop(key_guard);
+        if !deleted {
+            // Stale pick: dropping `seq_ticket` skips its sequence slot cleanly.
+            return Ok(Some(false));
+        }
+        #[cfg(test)]
+        if let Some(ref hook) = self.aof_evict_after_delete_hook {
+            hook(candidate.key());
+        }
+        encode_buf.clear();
+        let del_args: [&[u8]; 2] = [b"DEL", candidate.key()];
+        encode_aof_command(&del_args, encode_buf);
+        seq_ticket.commit_raw_buffered(encode_buf, 1)?;
+        self.aof_eviction_concurrent_total
+            .fetch_add(1, Ordering::Relaxed);
+        Ok(Some(true))
+    }
+
+    /// Runs one bounded concurrent eviction round (up to
+    /// [`CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT`] steps), stopping as soon as
+    /// `mem_used() <= max_memory`.
+    ///
+    /// Returns `Ok(true)` if memory dropped to or below `max_memory` or at
+    /// least one step attempted progress (caller should retry the causing
+    /// command), `Ok(false)` if no evictable candidate exists (caller should
+    /// fall back to `dispatch_with_eviction_slow_path` / `-OOM`), or `Err(msg)`
+    /// if AOF append faulted.
+    fn evict_concurrent_round(
+        &self,
+        start_shard: usize,
+        worker_stripe: usize,
+        encode_buf: &mut Vec<u8>,
+    ) -> Result<bool, String> {
+        let limit = self.engine.max_memory();
+        if limit == 0 || self.engine.eviction_policy() == EvictionPolicy::NoEviction {
+            return Ok(false);
+        }
+        let mut made_progress = false;
+        for step in 0..CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT {
+            if self.engine.mem_used() <= limit {
+                return Ok(true);
+            }
+            match self.evict_concurrent_step(
+                start_shard.wrapping_add(step),
+                worker_stripe,
+                encode_buf,
+            )? {
+                Some(true) => {
+                    made_progress = true;
+                }
+                Some(false) => {
+                    // Stale pick; keep scanning within bounded budget.
+                }
+                None => {
+                    return Ok(made_progress || self.engine.mem_used() <= limit);
+                }
+            }
+        }
+        Ok(made_progress || self.engine.mem_used() <= limit)
     }
 
     fn dispatch_direct(
@@ -1334,12 +1886,57 @@ impl ServerState {
         out: &mut Vec<u8>,
         log_aof: bool,
     ) {
+        let reply_start = out.len();
         let mode = if log_aof {
             AofLogMode::Direct
         } else {
             AofLogMode::None
         };
-        self.dispatch_direct_inner(args, conn, reader, out, mode);
+        if self.dispatch_direct_inner(args, conn, reader, out, mode) {
+            // Single-key AOF-enabled commands first attempt bounded concurrent
+            // eviction under `tx_gate.read()`; multi-key `MSET` and anything
+            // still needing headroom (large values, OOM) fall back to the
+            // exclusive `tx_gate.write()` slow path.
+            let mut still_needs_evict = true;
+            if log_aof && self.aof.is_some() && !args.is_empty() {
+                let mut cmd_buf = [0u8; 24];
+                let cmd = uppercase_stack(args[0], &mut cmd_buf);
+                if !matches!(cmd, b"MSET" | b"FLUSHDB" | b"FLUSHALL") {
+                    let base_shard = args.get(1).map_or(0, |k| self.engine.shard_idx_for_key(k));
+                    for attempt in 0..CONCURRENT_EVICT_MAX_ATTEMPTS {
+                        out.truncate(reply_start);
+                        match self.evict_concurrent_round(
+                            base_shard.wrapping_add(attempt),
+                            conn.worker_stripe,
+                            &mut conn.aof_encode_buf,
+                        ) {
+                            Ok(true) => {
+                                still_needs_evict = self.dispatch_direct_inner(
+                                    args,
+                                    conn,
+                                    reader,
+                                    out,
+                                    AofLogMode::Direct,
+                                );
+                                if !still_needs_evict {
+                                    break;
+                                }
+                            }
+                            Ok(false) => break,
+                            Err(e) => {
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(e.as_bytes(), out);
+                                return;
+                            }
+                        }
+                    }
+                }
+            }
+            if still_needs_evict {
+                out.truncate(reply_start);
+                self.dispatch_with_eviction_slow_path(args, conn, reader, out);
+            }
+        }
     }
 
     fn dispatch_direct_inner(
@@ -1348,12 +1945,12 @@ impl ServerState {
         conn: &mut ConnState,
         reader: &mut EngineReader<'_>,
         out: &mut Vec<u8>,
-        mode: AofLogMode<'_>,
-    ) {
+        mut mode: AofLogMode<'_>,
+    ) -> bool {
         let log_aof = !matches!(mode, AofLogMode::None);
         let in_tx = matches!(mode, AofLogMode::InTx(_));
         if args.is_empty() {
-            return;
+            return false;
         }
         let reply_start = out.len();
         let mut cmd_buf = [0u8; 24];
@@ -1365,11 +1962,11 @@ impl ServerState {
             CommandArityCheck::WrongArity => {
                 let lower = String::from_utf8_lossy(cmd).to_ascii_lowercase();
                 self.err_arity(&lower, out);
-                return;
+                return false;
             }
             CommandArityCheck::Unknown => {
                 self.err_unknown_command(args[0], out);
-                return;
+                return false;
             }
         }
         let mut mutated = false;
@@ -1401,7 +1998,7 @@ impl ServerState {
         {
             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
             encode_simple_error(AOF_FAULTED_ERR, out);
-            return;
+            return false;
         }
 
         // Hold per-key AOF stripe lock(s) across both engine mutation and
@@ -1617,7 +2214,16 @@ impl ServerState {
                 // client commands (`log_aof == true`) while keeping legacy
                 // permissive parsing on AOF replay (`log_aof == false`) so logs
                 // written by earlier binaries still load cleanly.
-                mutated = self.handle_set(args, conn.resp3, reader, out, log_aof);
+                match self.handle_set(args, conn.resp3, reader, out, log_aof) {
+                    SetOutcome::Mutated => mutated = true,
+                    SetOutcome::NoOp => {}
+                    SetOutcome::EvictionNeeded => {
+                        if !in_tx && log_aof && self.aof.is_some() {
+                            return true;
+                        }
+                        self.err_engine(EngineError::Oom, out);
+                    }
+                }
             }
             b"MGET" => {
                 if args.len() < 2 {
@@ -1644,12 +2250,93 @@ impl ServerState {
                         pairs.push((args[i], args[i + 1]));
                         i += 2;
                     }
-                    match self.engine.mset(&pairs) {
-                        Ok(()) => {
-                            mutated = true;
+                    if log_aof && self.aof.is_some() {
+                        // Both plain `MSET` and `MULTI`/`EXEC` already hold
+                        // `tx_gate.write()`. Run the per-pair loop in place
+                        // without ever releasing `tx_gate.write()` (preventing
+                        // torn `MGET` reads) and record any eviction `DEL`s
+                        // interleaved with per-pair `SET`s in exact apply order.
+                        let mut mset_sink: (Vec<u8>, u64) = (Vec::new(), 0);
+                        let mut evicted_any = false;
+                        let mut err_out: Option<EngineError> = None;
+                        for &(k, v) in &pairs {
+                            let before_cmds = mset_sink.1;
+                            self.evict_before_tx_cmd(&[b"SET", k], &mut mset_sink);
+                            if mset_sink.1 > before_cmds {
+                                evicted_any = true;
+                                self.aof_eviction_slow_path_total
+                                    .fetch_add(1, Ordering::Relaxed);
+                            }
+                            match self.engine.set(k, v, SetOptions::default()) {
+                                Ok(_) => {
+                                    encode_aof_command(&[b"SET", k, v], &mut mset_sink.0);
+                                    mset_sink.1 += 1;
+                                }
+                                Err(e) => {
+                                    err_out = Some(if e == EngineError::EvictionNeeded {
+                                        EngineError::Oom
+                                    } else {
+                                        e
+                                    });
+                                    break;
+                                }
+                            }
+                        }
+                        if let Some(e) = err_out {
+                            self.err_engine(e, out);
+                        } else {
                             encode_simple_string(b"OK", out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        if let AofLogMode::InTx(ref mut sink) = mode {
+                            if !evicted_any && err_out.is_none() {
+                                // Fast path: no evictions and all pairs succeeded;
+                                // emit the single compact MSET frame.
+                                encode_aof_command(args, &mut sink.0);
+                                sink.1 += 1;
+                            } else if mset_sink.1 > 0 {
+                                // Exact interleaved DEL/SET apply order inside
+                                // the enclosing MULTI ... EXEC frame, including
+                                // any pairs already applied before a mid-MSET OOM.
+                                sink.0.extend_from_slice(&mset_sink.0);
+                                sink.1 += mset_sink.1;
+                            }
+                        } else if !evicted_any && err_out.is_none() {
+                            // Plain MSET with no evictions and no error: let the
+                            // standard tail commit the compact MSET frame.
+                            mutated = true;
+                        } else if mset_sink.1 > 0 {
+                            // Plain MSET with evictions and/or partial apply:
+                            // wrap the interleaved DEL/SET sequence in MULTI...EXEC
+                            // so a crash never replays half of it, and drop
+                            // `tx_gate.write()` before committing/fsyncing.
+                            conn.aof_encode_buf.clear();
+                            encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
+                            conn.aof_encode_buf.extend_from_slice(&mset_sink.0);
+                            encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
+                            drop(_tx_guard);
+                            if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, mset_sink.1)
+                            {
+                                out.truncate(reply_start);
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(e.as_bytes(), out);
+                            }
+                            return false;
+                        }
+                    } else {
+                        match self.engine.mset(&pairs) {
+                            Ok(()) => {
+                                mutated = true;
+                                encode_simple_string(b"OK", out);
+                            }
+                            Err(e) => self.err_engine(
+                                if e == EngineError::EvictionNeeded {
+                                    EngineError::Oom
+                                } else {
+                                    e
+                                },
+                                out,
+                            ),
+                        }
                     }
                 }
             }
@@ -1662,7 +2349,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(v, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -1675,7 +2374,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(v, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -1688,7 +2399,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(v, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 } else {
                     self.err_engine(EngineError::NotAnInteger, out);
@@ -1704,7 +2427,19 @@ impl ServerState {
                                 mutated = true;
                                 encode_integer(v, out);
                             }
-                            Err(e) => self.err_engine(e, out),
+                            Err(EngineError::EvictionNeeded)
+                                if !in_tx && log_aof && self.aof.is_some() =>
+                            {
+                                return true;
+                            }
+                            Err(e) => self.err_engine(
+                                if e == EngineError::EvictionNeeded {
+                                    EngineError::Oom
+                                } else {
+                                    e
+                                },
+                                out,
+                            ),
                         },
                         None => self.err_engine(EngineError::Overflow, out),
                     }
@@ -1894,7 +2629,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(added as i64, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -1919,7 +2666,7 @@ impl ServerState {
                             Ok(v) => vals.push(v),
                             Err(e) => {
                                 self.err_engine(e, out);
-                                return;
+                                return false;
                             }
                         }
                     }
@@ -1985,7 +2732,7 @@ impl ServerState {
                             }
                             Err(e) => {
                                 self.err_engine(e, out);
-                                return;
+                                return false;
                             }
                         }
                     }
@@ -2016,7 +2763,7 @@ impl ServerState {
                             Some(score) => pairs.push((score, args[i + 1])),
                             None => {
                                 self.err_engine(EngineError::InvalidScore, out);
-                                return;
+                                return false;
                             }
                         }
                         i += 2;
@@ -2026,7 +2773,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(added as i64, out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -2088,11 +2847,11 @@ impl ServerState {
                 } else {
                     let Some(min) = parse_score_bound(args[2]) else {
                         self.err_engine(EngineError::InvalidScore, out);
-                        return;
+                        return false;
                     };
                     let Some(max) = parse_score_bound(args[3]) else {
                         self.err_engine(EngineError::InvalidScore, out);
-                        return;
+                        return false;
                     };
                     match self.engine.zremrangebyscore(args[1], &min, &max) {
                         Ok(removed) => {
@@ -2113,7 +2872,7 @@ impl ServerState {
                 } else {
                     let Some(offset) = parse_u64(args[2]) else {
                         self.err_engine(EngineError::BitOffsetOutOfRange, out);
-                        return;
+                        return false;
                     };
                     let bit = match args[3] {
                         b"0" => false,
@@ -2121,7 +2880,7 @@ impl ServerState {
                         _ => {
                             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                             encode_simple_error(b"ERR bit is not an integer or out of range", out);
-                            return;
+                            return false;
                         }
                     };
                     match self.engine.setbit(args[1], offset, bit) {
@@ -2129,7 +2888,19 @@ impl ServerState {
                             mutated = true;
                             encode_integer(i64::from(prev), out);
                         }
-                        Err(e) => self.err_engine(e, out),
+                        Err(EngineError::EvictionNeeded)
+                            if !in_tx && log_aof && self.aof.is_some() =>
+                        {
+                            return true;
+                        }
+                        Err(e) => self.err_engine(
+                            if e == EngineError::EvictionNeeded {
+                                EngineError::Oom
+                            } else {
+                                e
+                            },
+                            out,
+                        ),
                     }
                 }
             }
@@ -2203,6 +2974,7 @@ impl ServerState {
                 }
             }
         }
+        false
     }
 
     fn handle_hello(&self, args: &[&[u8]], conn: &mut ConnState, out: &mut Vec<u8>) {
@@ -2278,10 +3050,10 @@ impl ServerState {
         reader: &mut EngineReader<'_>,
         out: &mut Vec<u8>,
         strict_validation: bool,
-    ) -> bool {
+    ) -> SetOutcome {
         if args.len() < 3 {
             self.err_arity("set", out);
-            return false;
+            return SetOutcome::NoOp;
         }
         let mut opts = SetOptions::default();
         let mut ttl_specified = false;
@@ -2294,7 +3066,7 @@ impl ServerState {
                 b"KEEPTTL" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     opts.keep_ttl = true;
@@ -2303,18 +3075,18 @@ impl ServerState {
                 b"EX" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     i += 1;
                     let Some(secs) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     };
                     if secs <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     opts.expiry_ms = Some(
                         self.engine
@@ -2325,36 +3097,36 @@ impl ServerState {
                 b"PX" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     i += 1;
                     let Some(ms) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     };
                     if ms <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     opts.expiry_ms = Some(self.engine.now_ms().saturating_add(ms as u64));
                 }
                 b"EXAT" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     i += 1;
                     let Some(ts) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     };
                     if strict_validation && ts <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     opts.expiry_ms = Some(if ts <= 0 {
                         0
@@ -2365,31 +3137,31 @@ impl ServerState {
                 b"PXAT" => {
                     if strict_validation && ttl_specified {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     ttl_specified = true;
                     i += 1;
                     let Some(ts) = args.get(i).and_then(|s| parse_i64(s)) else {
                         self.err_syntax(out);
-                        return false;
+                        return SetOutcome::NoOp;
                     };
                     if strict_validation && ts <= 0 {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return false;
+                        return SetOutcome::NoOp;
                     }
                     opts.expiry_ms = Some(if ts <= 0 { 0 } else { ts as u64 });
                 }
                 _ => {
                     self.err_syntax(out);
-                    return false;
+                    return SetOutcome::NoOp;
                 }
             }
             i += 1;
         }
         if strict_validation && opts.nx && opts.xx {
             self.err_syntax(out);
-            return false;
+            return SetOutcome::NoOp;
         }
 
         match self.engine.set_with_reader(reader, args[1], args[2], opts) {
@@ -2404,11 +3176,16 @@ impl ServerState {
                 } else {
                     encode_nil(resp3, out);
                 }
-                written
+                if written {
+                    SetOutcome::Mutated
+                } else {
+                    SetOutcome::NoOp
+                }
             }
+            Err(EngineError::EvictionNeeded) => SetOutcome::EvictionNeeded,
             Err(e) => {
                 self.err_engine(e, out);
-                false
+                SetOutcome::NoOp
             }
         }
     }
@@ -5093,6 +5870,2854 @@ mod tests {
         }
         for h in handles {
             h.join().expect("thread panicked or deadlocked");
+        }
+    }
+
+    fn snapshot_full_keyspace(
+        engine: &expanse_kv_engine::Engine,
+    ) -> Vec<(Vec<u8>, String, Vec<u8>)> {
+        use expanse_kv_engine::KeyType;
+
+        let mut cursor: Option<Vec<u8>> = None;
+        let mut keys: Vec<Vec<u8>> = Vec::new();
+        loop {
+            let page = engine.scan(cursor.as_deref(), b"", 256);
+            keys.extend(page.items);
+            if page.next_cursor.is_none() {
+                break;
+            }
+            cursor = page.next_cursor;
+        }
+        keys.sort();
+        let mut out = Vec::with_capacity(keys.len());
+        for k in keys {
+            let Some(ty) = engine.key_type(&k) else {
+                continue;
+            };
+            let ty_str = ty.as_str().to_string();
+            let repr = match ty {
+                KeyType::String => engine.get(&k).unwrap().unwrap_or_default(),
+                KeyType::Hash => {
+                    let mut hcursor: Option<Vec<u8>> = None;
+                    let mut fields: Vec<(Vec<u8>, Vec<u8>)> = Vec::new();
+                    loop {
+                        let page = engine.hscan(&k, hcursor.as_deref(), 256).unwrap();
+                        fields.extend(page.items);
+                        if page.next_cursor.is_none() {
+                            break;
+                        }
+                        hcursor = page.next_cursor;
+                    }
+                    fields.sort();
+                    let mut b = Vec::new();
+                    for (f, v) in fields {
+                        b.extend_from_slice(&f);
+                        b.push(b'=');
+                        b.extend_from_slice(&v);
+                        b.push(b';');
+                    }
+                    b
+                }
+                KeyType::ZSet => {
+                    let members = engine.zrange_by_rank(&k, 0, -1, false).unwrap();
+                    let mut b = Vec::new();
+                    for (m, s) in members {
+                        b.extend_from_slice(&m);
+                        b.push(b':');
+                        b.extend_from_slice(s.to_bits().to_le_bytes().as_slice());
+                        b.push(b';');
+                    }
+                    b
+                }
+                KeyType::Bitmap => {
+                    let count = engine.bitcount(&k).unwrap();
+                    count.to_le_bytes().to_vec()
+                }
+            };
+            out.push((k, ty_str, repr));
+        }
+        out
+    }
+
+    #[test]
+    fn aof_logs_evictions_and_replays_identical_state() {
+        use expanse_kv_core::resp::{ParseStatus, RespFrame, parse_frame};
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-aof-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for policy in [EvictionPolicy::AllKeysLru, EvictionPolicy::VolatileTtl] {
+            let aof_path = dir.join(format!("evict-{policy:?}.aof"));
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                engine: EngineConfig {
+                    max_memory: 24 * 1024,
+                    eviction_policy: policy,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+
+            let val = vec![b'x'; 1024];
+            let mut inserted: Vec<Vec<u8>> = Vec::new();
+            for i in 0..60u32 {
+                let key = format!("k:{i:03}").into_bytes();
+                let resp = if policy == EvictionPolicy::VolatileTtl {
+                    let ttl = format!("{}", 60_000 + i * 1000).into_bytes();
+                    exec_cmd(&state, &mut conn, &[b"SET", &key, &val, b"PX", &ttl])
+                } else {
+                    exec_cmd(&state, &mut conn, &[b"SET", &key, &val])
+                };
+                assert_eq!(
+                    resp, b"+OK\r\n",
+                    "SET failed for {policy:?} i={i}: {resp:?}"
+                );
+                inserted.push(key);
+            }
+
+            // Confirm at least one key was actually evicted.
+            let evicted_keys: Vec<Vec<u8>> = inserted
+                .iter()
+                .filter(|k| state.engine.get(k).unwrap().is_none())
+                .cloned()
+                .collect();
+            assert!(
+                !evicted_keys.is_empty(),
+                "expected evictions under {policy:?} maxmemory"
+            );
+
+            // Reuse an evicted string key as a Hash, and another as a ZSet,
+            // plus exercise INCRBY/SETBIT under eviction pressure.
+            let reuse_hash = &evicted_keys[0];
+            let hresp = exec_cmd(&state, &mut conn, &[b"HSET", reuse_hash, b"f1", b"v1"]);
+            assert_eq!(hresp, b":1\r\n", "HSET reuse failed: {hresp:?}");
+
+            if evicted_keys.len() > 1 {
+                let reuse_zset = &evicted_keys[1];
+                let zresp = exec_cmd(&state, &mut conn, &[b"ZADD", reuse_zset, b"1.5", b"m1"]);
+                assert_eq!(zresp, b":1\r\n", "ZADD reuse failed: {zresp:?}");
+            }
+            if evicted_keys.len() > 2 {
+                let reuse_ctr = &evicted_keys[2];
+                let iresp = exec_cmd(&state, &mut conn, &[b"INCRBY", reuse_ctr, b"7"]);
+                assert_eq!(iresp, b":7\r\n", "INCRBY reuse failed: {iresp:?}");
+            }
+            if evicted_keys.len() > 3 {
+                let reuse_bmp = &evicted_keys[3];
+                let bresp = exec_cmd(&state, &mut conn, &[b"SETBIT", reuse_bmp, b"12", b"1"]);
+                assert_eq!(bresp, b":0\r\n", "SETBIT reuse failed: {bresp:?}");
+            }
+
+            let live_snap = snapshot_full_keyspace(&state.engine);
+            drop(state);
+
+            // Verify AOF contains explicit DEL commands.
+            let raw_aof = std::fs::read(&aof_path).unwrap();
+            assert!(
+                raw_aof.windows(7).any(|w| w == b"$3\r\nDEL"),
+                "expected DEL frames in AOF for {policy:?}"
+            );
+
+            // Replay with max_memory = 0 (noeviction): exact parity with live state.
+            let replay_cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            let replayed_snap = snapshot_full_keyspace(&replayed.engine);
+            assert_eq!(
+                replayed_snap, live_snap,
+                "AOF replay diverged from live state for {policy:?}"
+            );
+
+            // Mutant / discrimination check: remove all DEL commands from a copy of
+            // the AOF and verify replay diverges (ghost keys reappear and/or HSET
+            // reuse hits WrongType).
+            let mut stripped = Vec::new();
+            let mut pos = 0;
+            while pos < raw_aof.len() {
+                let ParseStatus::Complete { frame, consumed } =
+                    parse_frame(&raw_aof[pos..]).unwrap()
+                else {
+                    break;
+                };
+                let is_del = matches!(
+                    &frame,
+                    RespFrame::Array(args)
+                        if matches!(args.first(), Some(RespFrame::BulkString(c)) if c.eq_ignore_ascii_case(b"DEL"))
+                );
+                if !is_del {
+                    stripped.extend_from_slice(&raw_aof[pos..pos + consumed]);
+                }
+                pos += consumed;
+            }
+            let stripped_path = dir.join(format!("stripped-{policy:?}.aof"));
+            std::fs::write(&stripped_path, &stripped).unwrap();
+            let stripped_cfg = ServerConfig {
+                aof_path: Some(stripped_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let stripped_state = ServerState::from_config(&stripped_cfg).unwrap();
+            let stripped_snap = snapshot_full_keyspace(&stripped_state.engine);
+            assert_ne!(
+                stripped_snap, live_snap,
+                "stripped AOF without eviction DELs must diverge from live state"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_inside_multi_exec_is_logged_and_replayed_atomically() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-multi-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("multi.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 20 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+
+        let val = vec![b'm'; 1024];
+        for i in 0..16u32 {
+            let key = format!("pre:{i:02}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+
+        // Now run a MULTI/EXEC that pushes past maxmemory and triggers eviction inside EXEC.
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+        for i in 0..20u32 {
+            let key = format!("tx:{i:02}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+QUEUED\r\n"
+            );
+        }
+        let exec_resp = exec_cmd(&state, &mut conn, &[b"EXEC"]);
+        assert!(
+            exec_resp.starts_with(b"*20\r\n"),
+            "unexpected EXEC: {exec_resp:?}"
+        );
+
+        let live_snap = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        // Verify replay matches live state exactly.
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live_snap);
+
+        // Append an incomplete trailing MULTI with a DEL + SET and verify rollback.
+        {
+            use std::io::Write;
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&aof_path)
+                .unwrap();
+            f.write_all(b"*1\r\n$5\r\nMULTI\r\n*2\r\n$3\r\nDEL\r\n$5\r\ntx:19\r\n")
+                .unwrap();
+        }
+        let replayed_trunc = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed_trunc.engine), live_snap);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_fault_latch_before_and_after_apply() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-fault-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("fault.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 16 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_append = Arc::new(AtomicBool::new(false));
+        let fail_append_hook = Arc::clone(&fail_append);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Append && fail_append_hook.load(Ordering::SeqCst) {
+                return Err("injected disk full".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        let val = vec![b'f'; 1024];
+        for i in 0..14u32 {
+            let key = format!("k:{i:02}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+
+        // Inject an AOF I/O fault on the next flush (during an eviction-triggering SET).
+        fail_append.store(true, Ordering::SeqCst);
+
+        let mut faulted = false;
+        for i in 14..40u32 {
+            let key = format!("k:{i:02}").into_bytes();
+            let resp = exec_cmd(&state, &mut conn, &[b"SET", &key, &val]);
+            if resp.starts_with(b"-ERR AOF append failed") {
+                faulted = true;
+                break;
+            }
+        }
+        assert!(faulted, "expected AOF append fault during eviction write");
+
+        // Subsequent write MUST be rejected before mutating memory or evicting.
+        let snap_after_fault = snapshot_full_keyspace(&state.engine);
+        let rejected = exec_cmd(&state, &mut conn, &[b"SET", b"after_fault", &val]);
+        assert!(
+            rejected.starts_with(b"-ERR AOF is in error state"),
+            "expected fault latch rejection, got: {rejected:?}"
+        );
+        assert_eq!(snapshot_full_keyspace(&state.engine), snap_after_fault);
+
+        // Clear fault hook and recover via BGREWRITEAOF.
+        fail_append.store(false, Ordering::SeqCst);
+        let rw = exec_cmd(&state, &mut conn, &[b"BGREWRITEAOF"]);
+        assert!(
+            rw.starts_with(b"+Background"),
+            "BGREWRITEAOF failed: {rw:?}"
+        );
+
+        // Writes succeed again and replay matches live state.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"post_recovery", b"ok"]),
+            b"+OK\r\n"
+        );
+        let live_snap = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live_snap);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_concurrent_writers_and_bgrewriteaof_replay_parity() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-conc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for policy in [FsyncPolicy::EverySec, FsyncPolicy::Always] {
+            let aof_path = dir.join(format!("conc-{policy:?}.aof"));
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: policy,
+                engine: EngineConfig {
+                    max_memory: 32 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 4,
+                },
+                ..ServerConfig::default()
+            };
+            let state = Arc::new(ServerState::from_config(&cfg).unwrap());
+            let stop = Arc::new(AtomicBool::new(false));
+
+            let mut handles = Vec::new();
+            let iters = if policy == FsyncPolicy::Always {
+                35
+            } else {
+                120
+            };
+            for t in 0..4usize {
+                let st = Arc::clone(&state);
+                handles.push(std::thread::spawn(move || {
+                    let mut conn = ConnState::new(true);
+                    let val = vec![b'a' + (t as u8); 1024];
+                    for i in 0..iters {
+                        let key = format!("w{t}:{i:03}").into_bytes();
+                        let r = exec_cmd(&st, &mut conn, &[b"SET", &key, &val]);
+                        assert_eq!(r, b"+OK\r\n", "concurrent SET failed: {r:?}");
+                    }
+                }));
+            }
+
+            let rw_state = Arc::clone(&state);
+            let rw_stop = Arc::clone(&stop);
+            let rw_handle = std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                while !rw_stop.load(Ordering::Acquire) {
+                    let r = exec_cmd(&rw_state, &mut conn, &[b"BGREWRITEAOF"]);
+                    assert!(r.starts_with(b"+Background"), "rewrite failed: {r:?}");
+                    std::thread::yield_now();
+                }
+            });
+
+            for h in handles {
+                h.join().unwrap();
+            }
+            stop.store(true, Ordering::Release);
+            rw_handle.join().unwrap();
+
+            assert!(
+                state.aof_eviction_concurrent_total.load(Ordering::Relaxed) > 0,
+                "expected concurrent Option D eviction invocations under {policy:?}"
+            );
+            state.flush_aof().unwrap();
+            let live_snap = snapshot_full_keyspace(&state.engine);
+            drop(state);
+
+            let replay_cfg = ServerConfig {
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 4,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            assert_eq!(
+                snapshot_full_keyspace(&replayed.engine),
+                live_snap,
+                "concurrent eviction + rewrite replay diverged for {policy:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_replay_eviction_reconciliation_handles_absent_and_rebuilt_keys() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-replay-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("replay_reconcile.aof");
+
+        // First, write a large AOF with no maxmemory limit.
+        {
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+            let val = vec![b'r'; 1024];
+            for i in 0..50u32 {
+                let key = format!("rk:{i:02}").into_bytes();
+                assert_eq!(
+                    exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                    b"+OK\r\n"
+                );
+            }
+            // Rewrite early keys as a Hash at the end so if they were evicted mid-replay
+            // and then rebuilt, reconciliation must emit MULTI { DEL k; HSET ... } EXEC.
+            for i in 0..5u32 {
+                let key = format!("rk:{i:02}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"DEL", &key]), b":1\r\n");
+                assert_eq!(
+                    exec_cmd(&state, &mut conn, &[b"HSET", &key, b"hf", b"hv"]),
+                    b":1\r\n"
+                );
+            }
+        }
+
+        // Now start a server with a smaller max_memory so replay itself evicts keys
+        // and reconciles them into the AOF before serving.
+        let tight_cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 20 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let tight_state = ServerState::from_config(&tight_cfg).unwrap();
+        let tight_snap = snapshot_full_keyspace(&tight_state.engine);
+        assert!(
+            tight_snap.len() < 50,
+            "expected replay under tight maxmemory to evict some keys (got {})",
+            tight_snap.len()
+        );
+        drop(tight_state);
+
+        // Second replay with max_memory = 0 (noeviction): MUST match tight_snap exactly!
+        let unlimited_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&unlimited_cfg).unwrap();
+        assert_eq!(
+            snapshot_full_keyspace(&replayed.engine),
+            tight_snap,
+            "second replay with unlimited memory must match post-reconciliation state"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_disabled_when_aof_is_none_and_amortized_when_enabled() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        // 1. Without AOF: defer_eviction is false and slow-path counter stays 0.
+        let no_aof_cfg = ServerConfig {
+            aof_path: None,
+            engine: EngineConfig {
+                max_memory: 24 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let no_aof = ServerState::from_config(&no_aof_cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let val = vec![b'n'; 1024];
+        for i in 0..50u32 {
+            let key = format!("na:{i:02}").into_bytes();
+            assert_eq!(
+                exec_cmd(&no_aof, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+        assert_eq!(
+            no_aof.aof_eviction_concurrent_total.load(Ordering::Relaxed),
+            0
+        );
+        assert_eq!(
+            no_aof.aof_eviction_slow_path_total.load(Ordering::Relaxed),
+            0
+        );
+
+        // 2. With AOF + 256 KiB maxmemory: steady-state 1 KiB SETs must be
+        //    handled on the concurrent `tx_gate.read()` path with ZERO
+        //    exclusive `tx_gate.write()` slow-path fallbacks, while a large
+        //    value exceeding the bounded concurrent budget falls back cleanly.
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-amort-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("amort.aof");
+        let aof_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 256 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&aof_cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        // Fill past 256 KiB, then run 100 steady-state SETs.
+        for i in 0..260u32 {
+            let key = format!("fill:{i:03}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+        let slow_before = state.aof_eviction_slow_path_total.load(Ordering::Relaxed);
+        let conc_before = state.aof_eviction_concurrent_total.load(Ordering::Relaxed);
+        for i in 0..100u32 {
+            let key = format!("steady:{i:03}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &key, &val]),
+                b"+OK\r\n"
+            );
+        }
+        let slow_hits = state.aof_eviction_slow_path_total.load(Ordering::Relaxed) - slow_before;
+        let conc_hits = state.aof_eviction_concurrent_total.load(Ordering::Relaxed) - conc_before;
+        assert_eq!(
+            slow_hits, 0,
+            "steady-state 1 KiB SETs should evict concurrently without tx_gate.write() slow path"
+        );
+        assert!(
+            conc_hits > 0,
+            "expected concurrent Option D evictions over 100 steady 1 KiB SETs"
+        );
+
+        // Large-value fallback (> 16 * 1 KiB victims) enters exclusive slow path.
+        let big_val = vec![b'B'; 40 * 1024];
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"big:key", &big_val]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"big:trigger", b"1"]),
+            b"+OK\r\n"
+        );
+        assert!(
+            state.aof_eviction_slow_path_total.load(Ordering::Relaxed) > slow_before,
+            "oversized insertion exceeding bounded concurrent victim budget must fall back to slow path"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_mset_larger_than_maxmemory_replays_identically_plain_and_in_multi() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-mset-large-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        for in_multi in [false, true] {
+            let aof_path = dir.join(format!("mset-large-multi-{in_multi}.aof"));
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                engine: EngineConfig {
+                    max_memory: 60 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+
+            // Fill cache to maxmemory first.
+            let fill_val = vec![b'f'; 1500];
+            for i in 0..50u32 {
+                let k = format!("fill:{i:03}").into_bytes();
+                assert_eq!(
+                    exec_cmd(&state, &mut conn, &[b"SET", &k, &fill_val]),
+                    b"+OK\r\n"
+                );
+            }
+
+            // Build a single 100-pair MSET (150 KB > 60 KB limit) so later pairs
+            // in the same MSET evict earlier pairs from the same MSET.
+            let mut owned_args: Vec<Vec<u8>> = Vec::with_capacity(1 + 200);
+            owned_args.push(b"MSET".to_vec());
+            let mset_val = vec![b'm'; 1500];
+            for i in 0..100u32 {
+                owned_args.push(format!("mk:{i:03}").into_bytes());
+                owned_args.push(mset_val.clone());
+            }
+            let arg_refs: Vec<&[u8]> = owned_args.iter().map(Vec::as_slice).collect();
+
+            if in_multi {
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+                assert_eq!(exec_cmd(&state, &mut conn, &arg_refs), b"+QUEUED\r\n");
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"EXEC"]), b"*1\r\n+OK\r\n");
+            } else {
+                assert_eq!(exec_cmd(&state, &mut conn, &arg_refs), b"+OK\r\n");
+            }
+
+            let live_snap = snapshot_full_keyspace(&state.engine);
+            assert!(
+                live_snap.len() < 100,
+                "expected 100-pair 150 KB MSET under 60 KB limit to evict earlier pairs (got {})",
+                live_snap.len()
+            );
+            drop(state);
+
+            // Replay with unlimited memory: must match live_snap identically.
+            let replay_cfg = ServerConfig {
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            let replayed_snap = snapshot_full_keyspace(&replayed.engine);
+            assert_eq!(
+                replayed_snap.len(),
+                live_snap.len(),
+                "in_multi={in_multi}: replay key count diverged ({} != {})",
+                replayed_snap.len(),
+                live_snap.len()
+            );
+            assert_eq!(
+                replayed_snap, live_snap,
+                "in_multi={in_multi}: MSET replay diverged from live state"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_mset_concurrent_mget_has_zero_torn_reads_under_eviction() {
+        use expanse_kv_core::resp::{ParseStatus, RespFrame, parse_frame};
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicBool;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-mset-torn-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("mset-torn.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 48 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let state = Arc::new(ServerState::from_config(&cfg).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+
+        let mut handles = Vec::new();
+        // 2 MSET writers atomically flipping 4 keys to the same generation tag.
+        for w in 0..2u32 {
+            let st = Arc::clone(&state);
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                for step in 0..250u32 {
+                    let tag = format!("w{w}:g{step:04}").into_bytes();
+                    let r = exec_cmd(
+                        &st,
+                        &mut conn,
+                        &[
+                            b"MSET", b"grp:0", &tag, b"grp:1", &tag, b"grp:2", &tag, b"grp:3", &tag,
+                        ],
+                    );
+                    assert_eq!(r, b"+OK\r\n");
+                }
+            }));
+        }
+
+        // 2 filler writers constantly triggering eviction.
+        for f in 0..2u32 {
+            let st = Arc::clone(&state);
+            let s = Arc::clone(&stop);
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                let val = vec![b'z'; 1024];
+                let mut i = 0u32;
+                while !s.load(Ordering::Acquire) {
+                    let k = format!("pad:{f}:{i:05}").into_bytes();
+                    let _ = exec_cmd(&st, &mut conn, &[b"SET", &k, &val]);
+                    i = i.wrapping_add(1);
+                }
+            }));
+        }
+
+        // Reader verifying zero torn MGET reads across grp:0..grp:3.
+        let r_state = Arc::clone(&state);
+        let r_stop = Arc::clone(&stop);
+        let reader_handle = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            let mut reads = 0usize;
+            while !r_stop.load(Ordering::Acquire) {
+                let raw = exec_cmd(
+                    &r_state,
+                    &mut conn,
+                    &[b"MGET", b"grp:0", b"grp:1", b"grp:2", b"grp:3"],
+                );
+                let ParseStatus::Complete {
+                    frame: RespFrame::Array(items),
+                    ..
+                } = parse_frame(&raw).unwrap()
+                else {
+                    panic!("unexpected MGET reply: {raw:?}");
+                };
+                let present: Vec<&[u8]> = items
+                    .iter()
+                    .filter_map(|it| match it {
+                        RespFrame::BulkString(b) => Some(*b),
+                        _ => None,
+                    })
+                    .collect();
+                if present.len() >= 2 {
+                    for w in present.windows(2) {
+                        assert_eq!(
+                            w[0],
+                            w[1],
+                            "torn MSET observed via MGET: {:?}",
+                            present
+                                .iter()
+                                .map(|b| String::from_utf8_lossy(b))
+                                .collect::<Vec<_>>()
+                        );
+                    }
+                }
+                reads += 1;
+            }
+            reads
+        });
+
+        for h in handles.drain(..2) {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        for h in handles {
+            h.join().unwrap();
+        }
+        let reads = reader_handle.join().unwrap();
+        assert!(reads > 0, "expected concurrent MGET reads");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_mset_partial_oom_under_volatile_ttl_logs_applied_pairs() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-mset-part-oom-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("part-oom.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 20 * 1024,
+                eviction_policy: EvictionPolicy::VolatileTtl,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+
+        // Fill most of the 20 KB budget with non-volatile keys (cannot be evicted
+        // under volatile-ttl), leaving room for only a few pairs of an MSET.
+        let val = vec![b'p'; 1500];
+        let mut filled = 0u32;
+        for i in 0..20u32 {
+            let k = format!("nv:{i:02}").into_bytes();
+            let r = exec_cmd(&state, &mut conn, &[b"SET", &k, &val]);
+            if r != b"+OK\r\n" {
+                break;
+            }
+            filled += 1;
+        }
+        // Delete 2 keys so the upcoming 10-pair MSET applies >=2 pairs and then hits OOM.
+        assert!(filled >= 2);
+        for i in 0..2u32 {
+            let k = format!("nv:{i:02}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"DEL", &k]), b":1\r\n");
+        }
+
+        let mut owned_args: Vec<Vec<u8>> = vec![b"MSET".to_vec()];
+        for i in 0..10u32 {
+            owned_args.push(format!("pm:{i:02}").into_bytes());
+            owned_args.push(val.clone());
+        }
+        let arg_refs: Vec<&[u8]> = owned_args.iter().map(Vec::as_slice).collect();
+        let resp = exec_cmd(&state, &mut conn, &arg_refs);
+        assert!(
+            resp.starts_with(b"-OOM"),
+            "expected partial MSET to hit -OOM, got {resp:?}"
+        );
+
+        let live_snap = snapshot_full_keyspace(&state.engine);
+        assert!(
+            live_snap.iter().any(|(k, _, _)| k == b"pm:00"),
+            "expected early pair pm:00 to have been applied before OOM"
+        );
+        drop(state);
+
+        // Replay with unlimited memory: MUST match live_snap (early pairs logged!).
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(
+            snapshot_full_keyspace(&replayed.engine),
+            live_snap,
+            "partial-OOM MSET replay diverged from live state"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_eviction_slow_path_drain_prevents_bgrewriteaof_duplication() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::atomic::AtomicBool;
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-m2-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m2.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 20 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state_raw = ServerState::from_config(&cfg).unwrap();
+
+        // Synchronise hook entry and release via Condvar (no hard-coded sleeps).
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        state_raw.aof_pre_append_hook = Some(Arc::new(move |args: &[&[u8]]| {
+            if args.len() == 2 && args[0] == b"INCR" && args[1] == b"m2:ctr" {
+                let (lock, cvar) = &*gate_hook;
+                let mut g = lock.lock().unwrap();
+                g.0 = true;
+                cvar.notify_all();
+                while !g.1 {
+                    g = cvar.wait(g).unwrap();
+                }
+            }
+        }));
+        let state = Arc::new(state_raw);
+
+        // Fill cache past max_memory so the next INCR hits the eviction slow path.
+        {
+            let mut conn = ConnState::new(true);
+            let val = vec![b'x'; 1024];
+            for i in 0..24u32 {
+                let k = format!("pad:{i:02}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            }
+            let mut idx = 24u32;
+            while state.engine.mem_used() <= state.engine.max_memory() {
+                let k = format!("pad:{idx:02}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+                idx += 1;
+            }
+        }
+
+        // Thread 1: run `INCR m2:ctr` via `dispatch_with_eviction_slow_path`,
+        // which applies INCR -> 1 in memory, drops `tx_gate.write()`, and pauses in
+        // `aof_pre_append_hook` BEFORE `commit_raw`.
+        let st1 = Arc::clone(&state);
+        let slow_before = state.aof_eviction_slow_path_total.load(Ordering::Relaxed);
+        let t_incr = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            let mut reader = st1.engine.reader();
+            let mut out = Vec::new();
+            st1.dispatch_with_eviction_slow_path(
+                &[b"INCR", b"m2:ctr"],
+                &mut conn,
+                &mut reader,
+                &mut out,
+            );
+            assert_eq!(out, b":1\r\n");
+        });
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut g = lock.lock().unwrap();
+            while !g.0 {
+                g = cvar.wait(g).unwrap();
+            }
+        }
+        assert!(
+            state.aof_eviction_slow_path_total.load(Ordering::Relaxed) > slow_before,
+            "INCR must have entered the eviction slow path"
+        );
+
+        // Thread 2: run `BGREWRITEAOF` while Thread 1 is paused between
+        // `drop(tx_write)` and `commit_raw`. With the `next_emit_seq` drain,
+        // `BGREWRITEAOF` MUST block until Thread 1 commits; without the drain
+        // (mutant M2), `BGREWRITEAOF` swaps the AOF writer while paused and
+        // Thread 1's resumed `commit_raw` duplicates `INCR m2:ctr` onto the new AOF.
+        let st2 = Arc::clone(&state);
+        let rw_done = Arc::new(AtomicBool::new(false));
+        let rw_done_clone = Arc::clone(&rw_done);
+        let t_rw = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            let r = exec_cmd(&st2, &mut conn, &[b"BGREWRITEAOF"]);
+            assert!(r.starts_with(b"+Background"), "BGREWRITEAOF failed: {r:?}");
+            rw_done_clone.store(true, Ordering::Release);
+        });
+
+        for _ in 0..100_000 {
+            if rw_done.load(Ordering::Acquire) {
+                break;
+            }
+            std::thread::yield_now();
+        }
+        assert!(
+            !rw_done.load(Ordering::Acquire),
+            "BGREWRITEAOF completed before in-flight slow-path commit drained"
+        );
+
+        {
+            let (lock, cvar) = &*gate;
+            let mut g = lock.lock().unwrap();
+            g.1 = true;
+            cvar.notify_all();
+        }
+        t_incr.join().unwrap();
+        t_rw.join().unwrap();
+
+        state.flush_aof().unwrap();
+        let live_ctr = state.engine.get(b"m2:ctr").unwrap().unwrap();
+        assert_eq!(live_ctr, b"1");
+        drop(state);
+
+        // Restart at unlimited memory: `m2:ctr` MUST be 1 (neither lost nor duplicated to 2).
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(
+            replayed.engine.get(b"m2:ctr").unwrap().as_deref(),
+            Some(b"1".as_slice()),
+            "AOF replay lost or duplicated m2:ctr across BGREWRITEAOF"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_replay_reconciles_evicted_then_partially_rebuilt_hash() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-m3-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m3.aof");
+
+        // 1. Build an AOF at unlimited memory:
+        //    - HSET h:target old_f old_v
+        //    - Pad with 60 x 1 KiB strings (enough to evict h:target under a 16 KiB limit)
+        //    - HSET h:target new_f new_v (NO DEL in between)
+        {
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::Always,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+            assert_eq!(
+                exec_cmd(
+                    &state,
+                    &mut conn,
+                    &[b"HSET", b"h:target", b"old_f", b"old_v"]
+                ),
+                b":1\r\n"
+            );
+            let pad = vec![b'p'; 1024];
+            for i in 0..60u32 {
+                let k = format!("pad:{i:02}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &pad]), b"+OK\r\n");
+            }
+            assert_eq!(
+                exec_cmd(
+                    &state,
+                    &mut conn,
+                    &[b"HSET", b"h:target", b"new_f", b"new_v"]
+                ),
+                b":1\r\n"
+            );
+        }
+
+        // 2. First restart under tight 16 KiB maxmemory: `h:target` is evicted
+        //    mid-replay by the 60 KiB of padding, then rebuilt with ONLY `new_f`.
+        let tight_cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 16 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let tight_state = ServerState::from_config(&tight_cfg).unwrap();
+        assert_eq!(
+            tight_state.engine.hget(b"h:target", b"old_f").unwrap(),
+            None,
+            "h:target old_f must have been evicted mid-replay"
+        );
+        assert_eq!(
+            tight_state
+                .engine
+                .hget(b"h:target", b"new_f")
+                .unwrap()
+                .as_deref(),
+            Some(b"new_v".as_slice()),
+            "h:target new_f must be present after mid-replay rebuild"
+        );
+        let tight_snap = snapshot_full_keyspace(&tight_state.engine);
+        drop(tight_state);
+
+        // 3. Second restart at unlimited memory: `old_f` MUST NOT return!
+        let unlimited_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&unlimited_cfg).unwrap();
+        assert_eq!(
+            replayed.engine.hget(b"h:target", b"old_f").unwrap(),
+            None,
+            "pre-eviction field old_f returned after second restart (rebuilt-key reconciliation missing)"
+        );
+        assert_eq!(
+            replayed
+                .engine
+                .hget(b"h:target", b"new_f")
+                .unwrap()
+                .as_deref(),
+            Some(b"new_v".as_slice())
+        );
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), tight_snap);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_evicting_plain_mset_truncation_is_all_or_nothing() {
+        use expanse_kv_core::resp::{ParseStatus, parse_frame};
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-evict-m8-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("m8.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 24 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+
+        // Fill cache so the upcoming plain MSET triggers evictions.
+        let val = vec![b'f'; 1500];
+        for i in 0..20u32 {
+            let k = format!("pre:{i:02}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+        }
+        let before_snap = snapshot_full_keyspace(&state.engine);
+        let before_len = std::fs::metadata(&aof_path).unwrap().len() as usize;
+
+        // Run a plain 10-pair evicting MSET.
+        let mut owned_args: Vec<Vec<u8>> = vec![b"MSET".to_vec()];
+        let mval = vec![b'm'; 1500];
+        for i in 0..10u32 {
+            owned_args.push(format!("mk:{i:02}").into_bytes());
+            owned_args.push(mval.clone());
+        }
+        let arg_refs: Vec<&[u8]> = owned_args.iter().map(Vec::as_slice).collect();
+        assert_eq!(exec_cmd(&state, &mut conn, &arg_refs), b"+OK\r\n");
+        let after_snap = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let full_aof = std::fs::read(&aof_path).unwrap();
+        assert!(full_aof.len() > before_len);
+
+        // Collect every complete RESP frame boundary strictly inside the MSET tail.
+        let mut boundaries = Vec::new();
+        let mut pos = before_len;
+        while pos < full_aof.len() {
+            let ParseStatus::Complete { consumed, .. } = parse_frame(&full_aof[pos..]).unwrap()
+            else {
+                panic!("incomplete RESP frame at offset {pos}");
+            };
+            pos += consumed;
+            if pos < full_aof.len() {
+                boundaries.push(pos);
+            }
+        }
+        assert!(
+            boundaries.len() >= 3,
+            "expected multi-frame evicting MSET sequence, got {} boundaries",
+            boundaries.len()
+        );
+
+        // Truncating at ANY intermediate frame boundary MUST replay as exact
+        // `before_snap` (or `after_snap`), never a half-applied MSET.
+        for (idx, &cut) in boundaries.iter().enumerate() {
+            let trunc_path = dir.join(format!("m8-trunc-{idx}.aof"));
+            std::fs::write(&trunc_path, &full_aof[..cut]).unwrap();
+            let replay_cfg = ServerConfig {
+                aof_path: Some(trunc_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            let snap = snapshot_full_keyspace(&replayed.engine);
+            assert!(
+                snap == before_snap || snap == after_snap,
+                "truncation at frame boundary {idx} (offset {cut}/{}) produced half-applied MSET ({} keys vs before={} after={})",
+                full_aof.len(),
+                snap.len(),
+                before_snap.len(),
+                after_snap.len(),
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_notify_all_zero_on_uncontended_commits_and_wakes_rewrite_drain() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-notify-gate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("notify_gate.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let state = Arc::new(ServerState::from_config(&cfg).unwrap());
+        let mut conn = ConnState::new(true);
+
+        // 1. Uncontended path: 100 sequential SETs must fire zero notify_all() calls.
+        for i in 0..100u32 {
+            let k = format!("uncontended:{i:04}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &k, b"val"]),
+                b"+OK\r\n"
+            );
+        }
+        assert_eq!(
+            state.aof_notify_all_count.load(Ordering::Relaxed),
+            0,
+            "uncontended AOF commits must not call aof_cond.notify_all()"
+        );
+
+        // 2. Contended M2 rewrite-drain path: hold an in-flight sequence ticket
+        //    while rewrite_aof() waits on aof_cond, then commit and verify
+        //    rewrite_aof() wakes promptly with waiters returning to 0.
+        let ticket = AofSeqTicket::acquire(&state);
+        let st_bg = Arc::clone(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = st_bg.rewrite_aof();
+            let _ = tx.send(res);
+        });
+
+        // Wait until rewrite_aof_inner is actually blocked inside aof_cond.wait().
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let waiters = state.aof.as_ref().unwrap().lock().unwrap().waiters;
+            if waiters > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rewrite_aof_inner did not enter aof_cond.wait()"
+            );
+            std::thread::yield_now();
+        }
+
+        // Committing the held ticket must wake rewrite_aof_inner.
+        let mut buf = Vec::new();
+        encode_aof_command(&[b"SET", b"waker", b"1"], &mut buf);
+        ticket.commit_raw(&buf, 1).unwrap();
+
+        let rewrite_res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rewrite_aof_inner missed wakeup after ticket commit");
+        assert!(rewrite_res.is_ok(), "rewrite_aof failed: {rewrite_res:?}");
+        handle.join().unwrap();
+
+        assert!(
+            state.aof_notify_all_count.load(Ordering::Relaxed) >= 1,
+            "expected at least one notify_all() when rewrite_aof_inner was waiting"
+        );
+        assert_eq!(
+            state.aof.as_ref().unwrap().lock().unwrap().waiters,
+            0,
+            "waiters count leaked after rewrite_aof_inner woke"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_always_single_fdatasync_per_evicting_set() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicU64, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-sync-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("optd_always.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 16 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state_raw = ServerState::from_config(&cfg).unwrap();
+        let sync_calls = Arc::new(AtomicU64::new(0));
+        let sync_calls_hook = Arc::clone(&sync_calls);
+        state_raw.aof_io_fault_hook = Some(Arc::new(move |op, _, _| {
+            if op == AofIoOp::Sync {
+                sync_calls_hook.fetch_add(1, Ordering::Relaxed);
+            }
+            Ok(())
+        }));
+        let state = Arc::new(state_raw);
+
+        // Pre-fill past max_memory.
+        let val = vec![b'v'; 512];
+        {
+            let mut conn = ConnState::new(true);
+            for i in 0..40u32 {
+                let k = format!("pre:{i:03}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            }
+        }
+
+        // P=1: 20 evicting SETs MUST trigger EXACTLY 20 fdatasync calls (1 per SET,
+        // NOT 2 — victim DEL rides buffered via commit_raw_buffered).
+        let syncs_before_p1 = sync_calls.load(Ordering::Relaxed);
+        let conc_before_p1 = state.aof_eviction_concurrent_total.load(Ordering::Relaxed);
+        {
+            let mut conn = ConnState::new(true);
+            for i in 0..20u32 {
+                let k = format!("p1:{i:03}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            }
+        }
+        let p1_syncs = sync_calls.load(Ordering::Relaxed) - syncs_before_p1;
+        let p1_conc = state.aof_eviction_concurrent_total.load(Ordering::Relaxed) - conc_before_p1;
+        assert!(
+            p1_conc >= 10,
+            "expected concurrent evictions at P=1, got {p1_conc}"
+        );
+        assert_eq!(
+            p1_syncs, 20,
+            "P=1 evicting SETs under Always must issue exactly 1 Sync per SET (got {p1_syncs})"
+        );
+
+        // P=32: 32 threads x 5 evicting SETs = 160 SETs -> <= 160 Sync calls.
+        let syncs_before_p32 = sync_calls.load(Ordering::Relaxed);
+        let mut handles = Vec::new();
+        for t in 0..32u32 {
+            let st = Arc::clone(&state);
+            let v = val.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                for i in 0..5u32 {
+                    let k = format!("p32:{t:02}:{i:02}").into_bytes();
+                    assert_eq!(exec_cmd(&st, &mut conn, &[b"SET", &k, &v]), b"+OK\r\n");
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        let p32_syncs = sync_calls.load(Ordering::Relaxed) - syncs_before_p32;
+        assert!(
+            p32_syncs <= 160,
+            "P=32 evicting SETs under Always must issue <= 1 Sync per SET (got {p32_syncs})"
+        );
+
+        state.flush_aof().unwrap();
+        let live = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_victim_del_vs_concurrent_set_and_hset_replay_parity() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-type-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("optd_type.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 16 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let state = Arc::new(ServerState::from_config(&cfg).unwrap());
+        let val = vec![b't'; 512];
+
+        // 4 threads mixing SET (strings) and HSET (hashes) on overlapping keys
+        // under tight maxmemory so evicted keys are frequently overwritten with
+        // a different type.
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let st = Arc::clone(&state);
+            let v = val.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                for i in 0..120u32 {
+                    let k = format!("hot:{:02}", (t * 17 + i) % 48).into_bytes();
+                    if (i + t) % 3 == 0 {
+                        let _ = exec_cmd(&st, &mut conn, &[b"HSET", &k, b"f1", &v]);
+                    } else {
+                        let _ = exec_cmd(&st, &mut conn, &[b"SET", &k, &v]);
+                    }
+                }
+            }));
+        }
+        for h in handles {
+            h.join().unwrap();
+        }
+        assert!(
+            state.aof_eviction_concurrent_total.load(Ordering::Relaxed) > 0,
+            "expected concurrent evictions during SET/HSET race"
+        );
+        state.flush_aof().unwrap();
+        let live = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_stale_pick_skips_eviction_on_get_set_and_persist() {
+        use expanse_kv_engine::{EngineConfig, EvictionCandidate, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Part A: Direct engine stale-pick checks (LRU lru24 advance, inline
+        // in-place SET version bump, overflow SET handle change).
+        {
+            let engine = Engine::new(EngineConfig {
+                max_memory: 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            });
+            // Inline string (<= 64 B): in-place SET bumps inline SeqLock seq.
+            engine
+                .set(b"inline_k", b"v1", SetOptions::default())
+                .unwrap();
+            let cand_inline = engine.peek_eviction_candidate(0).unwrap();
+            assert_eq!(cand_inline.key(), b"inline_k");
+            // Simulate a GET advancing lru24 by constructing a candidate with
+            // stale lru24 (verifying lru24 mismatch rejects delete).
+            if let EvictionCandidate::Lru {
+                ref key,
+                handle,
+                lru24,
+                version,
+            } = cand_inline
+            {
+                let stale_lru = EvictionCandidate::Lru {
+                    key: key.clone(),
+                    handle,
+                    lru24: lru24.wrapping_sub(1),
+                    version,
+                };
+                assert!(
+                    !engine.delete_victim_if_unchanged(&stale_lru),
+                    "delete_victim_if_unchanged must reject stale lru24 (concurrent GET)"
+                );
+            }
+            // In-place inline overwrite keeps handle + lru24 same, bumps version.
+            engine
+                .set(b"inline_k", b"v2", SetOptions::default())
+                .unwrap();
+            assert!(
+                !engine.delete_victim_if_unchanged(&cand_inline),
+                "delete_victim_if_unchanged must reject in-place inline SET"
+            );
+            assert_eq!(
+                engine.get(b"inline_k").unwrap().as_deref(),
+                Some(b"v2".as_slice())
+            );
+
+            // Overflow string (> 64 B): SET allocates new handle.
+            let big1 = vec![b'a'; 128];
+            let big2 = vec![b'b'; 128];
+            engine.del(&[b"inline_k"]);
+            engine.set(b"over_k", &big1, SetOptions::default()).unwrap();
+            let cand_over = engine.peek_eviction_candidate(0).unwrap();
+            engine.set(b"over_k", &big2, SetOptions::default()).unwrap();
+            assert!(
+                !engine.delete_victim_if_unchanged(&cand_over),
+                "delete_victim_if_unchanged must reject overflow SET handle change"
+            );
+            assert_eq!(
+                engine.get(b"over_k").unwrap().as_deref(),
+                Some(big2.as_slice())
+            );
+        }
+
+        // Part B: Router-level hook test under VolatileTtl: PERSIST on the peeked
+        // victim between peek_eviction_candidate and delete_victim_if_unchanged
+        // must skip eviction and emit NO spurious DEL to the AOF.
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-stale-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("stale_persist.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 2048,
+                eviction_policy: EvictionPolicy::VolatileTtl,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state_raw = ServerState::from_config(&cfg).unwrap();
+        let persisted_key: Arc<std::sync::Mutex<Option<Vec<u8>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let fired = Arc::new(AtomicBool::new(false));
+        let state_slot: Arc<std::sync::Mutex<Option<std::sync::Weak<ServerState>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let persisted_hook = Arc::clone(&persisted_key);
+        let fired_hook = Arc::clone(&fired);
+        let state_slot_hook = Arc::clone(&state_slot);
+        state_raw.aof_evict_after_peek_hook = Some(Arc::new(move |vkey: &[u8]| {
+            if !fired_hook.swap(true, Ordering::AcqRel)
+                && let Some(weak) = state_slot_hook.lock().unwrap().as_ref()
+                && let Some(st) = weak.upgrade()
+            {
+                let mut c = ConnState::new(true);
+                let _ = exec_cmd(&st, &mut c, &[b"PERSIST", vkey]);
+                *persisted_hook.lock().unwrap() = Some(vkey.to_vec());
+            }
+        }));
+        let state = Arc::new(state_raw);
+        *state_slot.lock().unwrap() = Some(Arc::downgrade(&state));
+
+        let mut conn = ConnState::new(true);
+        let val = vec![b'x'; 512];
+        for i in 0..5u32 {
+            let k = format!("ttl:{i}").into_bytes();
+            let px = format!("{}", 60_000 + i * 1_000).into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &k, &val, b"PX", &px]),
+                b"+OK\r\n"
+            );
+        }
+        // Trigger eviction: hook PERSISTs the first peeked victim (`ttl:0`).
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", b"trigger", &val]),
+            b"+OK\r\n"
+        );
+        let pkey = persisted_key
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("after-peek hook must have fired");
+        // Persisted victim MUST still exist in memory and MUST NOT have a DEL in AOF.
+        assert!(
+            state.engine.get(&pkey).unwrap().is_some(),
+            "persisted victim {:?} was erroneously evicted",
+            String::from_utf8_lossy(&pkey)
+        );
+        state.flush_aof().unwrap();
+        let aof_bytes = std::fs::read(&aof_path).unwrap();
+        let mut expected_del = Vec::new();
+        encode_aof_command(&[b"DEL", &pkey], &mut expected_del);
+        assert!(
+            !aof_bytes
+                .windows(expected_del.len())
+                .any(|w| w == expected_del.as_slice()),
+            "spurious DEL emitted for stale-picked persisted victim"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_noop_set_nx_after_eviction_and_later_write_durable_in_order() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-nx-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("optd_nx.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 2048,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let val = vec![b'n'; 512];
+        let mut keys = Vec::new();
+        for i in 0..5u32 {
+            let k = format!("nx:{i}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            keys.push(k);
+        }
+        // Pick a key that is currently live so `SET <live> <val> NX` is a no-op
+        // after concurrent eviction frees headroom.
+        let existing = keys
+            .iter()
+            .rev()
+            .find(|k| state.engine.get(k).unwrap().is_some())
+            .unwrap()
+            .clone();
+        // Force mem_used > max_memory by inserting one more key if needed.
+        if state.engine.mem_used() <= state.engine.max_memory() {
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", b"nx:push", &val]),
+                b"+OK\r\n"
+            );
+        }
+        let before_live: Vec<Vec<u8>> = keys
+            .iter()
+            .filter(|k| state.engine.get(k).unwrap().is_some())
+            .cloned()
+            .collect();
+        // `SET existing val NX` returns nil (no-op) after evicting a victim.
+        let r = exec_cmd(&state, &mut conn, &[b"SET", &existing, &val, b"NX"]);
+        assert_eq!(r, b"$-1\r\n");
+
+        // Find any evicted victim and write a new durable value to it.
+        let victim = before_live
+            .into_iter()
+            .find(|k| state.engine.get(k).unwrap().is_none())
+            .unwrap_or_else(|| b"nx:0".to_vec());
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", &victim, b"reborn"]),
+            b"+OK\r\n"
+        );
+        let live = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        // Replay must see `victim == "reborn"` and exact full-keyspace parity.
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(
+            replayed.engine.get(&victim).unwrap().as_deref(),
+            Some(b"reborn".as_slice())
+        );
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_fault_during_victim_del_latches_and_blocks_causing_write() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-fault-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("optd_fault.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            engine: EngineConfig {
+                max_memory: 2048,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_del = Arc::new(AtomicBool::new(false));
+        let fail_del_hook = Arc::clone(&fail_del);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _, bytes| {
+            if op == AofIoOp::Append
+                && fail_del_hook.load(Ordering::Acquire)
+                && bytes
+                    .windows(5)
+                    .any(|w| w == b"$3\r\nDEL\r\n" || w == b"DEL\r\n")
+            {
+                return Err("injected victim DEL append failure".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        let val = vec![b'f'; 512];
+        for i in 0..5u32 {
+            let k = format!("flt:{i}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+        }
+        assert!(state.engine.mem_used() > state.engine.max_memory());
+
+        // Arm the fault on victim DEL and issue a causing SET.
+        fail_del.store(true, Ordering::Release);
+        let resp = exec_cmd(&state, &mut conn, &[b"SET", b"must_not_apply", &val]);
+        assert!(
+            resp.starts_with(b"-ERR AOF append failed"),
+            "expected AOF append error on victim DEL fault, got {resp:?}"
+        );
+        assert!(
+            state.aof_faulted.load(Ordering::Acquire),
+            "victim DEL fault must latch aof_faulted"
+        );
+        assert!(
+            state.engine.get(b"must_not_apply").unwrap().is_none(),
+            "causing SET must NOT be applied when victim DEL append fails"
+        );
+        // Subsequent writes remain blocked until BGREWRITEAOF.
+        let blocked = exec_cmd(&state, &mut conn, &[b"SET", b"later", b"1"]);
+        assert!(blocked.starts_with(b"-ERR AOF is in error state"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_cross_shard_eviction_and_large_value_fallback() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-xshard-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("optd_xshard.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 8 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 8,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let val = vec![b'x'; 512];
+
+        // Fill only shards != 0 so shard 0 stays empty.
+        let mut shard0_key = Vec::new();
+        for i in 0..200u32 {
+            let k = format!("xs:{i:03}").into_bytes();
+            if state.engine.shard_idx_for_key(&k) == 0 {
+                if shard0_key.is_empty() {
+                    shard0_key = k;
+                }
+                continue;
+            }
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            if state.engine.mem_used() > state.engine.max_memory() {
+                break;
+            }
+        }
+        assert!(!shard0_key.is_empty());
+        let slow_before = state.aof_eviction_slow_path_total.load(Ordering::Relaxed);
+        let conc_before = state.aof_eviction_concurrent_total.load(Ordering::Relaxed);
+        // SET on empty shard 0 must evict cross-shard concurrently.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"SET", &shard0_key, &val]),
+            b"+OK\r\n"
+        );
+        assert!(
+            state.aof_eviction_concurrent_total.load(Ordering::Relaxed) > conc_before,
+            "expected cross-shard concurrent eviction"
+        );
+        assert_eq!(
+            state.aof_eviction_slow_path_total.load(Ordering::Relaxed),
+            slow_before,
+            "cross-shard eviction should not require tx_gate.write() slow path"
+        );
+
+        // Now test large-value fallback on a 32 KiB cache filled with ~64 x 512 B
+        // keys: inserting a 20 KiB value pushes mem_used ~20 KiB over max_memory
+        // (> 16 x 512 B concurrent victim budget), forcing the next SET to fall
+        // back to `dispatch_with_eviction_slow_path`.
+        let aof_path_fb = dir.join("optd_fallback.aof");
+        let fb_cfg = ServerConfig {
+            aof_path: Some(aof_path_fb.clone()),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 32 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let fb_state = ServerState::from_config(&fb_cfg).unwrap();
+        let mut fb_conn = ConnState::new(true);
+        for i in 0..58u32 {
+            let k = format!("fb:{i:03}").into_bytes();
+            assert_eq!(
+                exec_cmd(&fb_state, &mut fb_conn, &[b"SET", &k, &val]),
+                b"+OK\r\n"
+            );
+        }
+        let fb_slow_before = fb_state
+            .aof_eviction_slow_path_total
+            .load(Ordering::Relaxed);
+        let big = vec![b'L'; 20 * 1024];
+        assert_eq!(
+            exec_cmd(&fb_state, &mut fb_conn, &[b"SET", b"zz:big:1", &big]),
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            exec_cmd(&fb_state, &mut fb_conn, &[b"SET", b"zz:big:2", &val]),
+            b"+OK\r\n"
+        );
+        assert!(
+            fb_state
+                .aof_eviction_slow_path_total
+                .load(Ordering::Relaxed)
+                > fb_slow_before,
+            "large-value eviction exceeding bounded concurrent budget must fall back to slow path"
+        );
+        fb_state.flush_aof().unwrap();
+        let fb_live = snapshot_full_keyspace(&fb_state.engine);
+        drop(fb_state);
+        let fb_replay_cfg = ServerConfig {
+            aof_path: Some(aof_path_fb),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 8,
+            },
+            ..ServerConfig::default()
+        };
+        let fb_replayed = ServerState::from_config(&fb_replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&fb_replayed.engine), fb_live);
+
+        state.flush_aof().unwrap();
+        let live = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 8,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_concurrent_stress_with_bgrewriteaof_multi_exec_and_mset() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-stress-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("optd_stress.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::EverySec,
+            engine: EngineConfig {
+                max_memory: 16 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let state = Arc::new(ServerState::from_config(&cfg).unwrap());
+        let stop = Arc::new(AtomicBool::new(false));
+        let val = vec![b's'; 512];
+
+        // 4 concurrent SET writers
+        let mut handles = Vec::new();
+        for t in 0..4u32 {
+            let st = Arc::clone(&state);
+            let v = val.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                for i in 0..100u32 {
+                    let k = format!("st:{t}:{i:03}").into_bytes();
+                    assert_eq!(exec_cmd(&st, &mut conn, &[b"SET", &k, &v]), b"+OK\r\n");
+                }
+            }));
+        }
+        // 1 MULTI/EXEC writer
+        {
+            let st = Arc::clone(&state);
+            let v = val.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                for i in 0..30u32 {
+                    let k1 = format!("tx:a:{i:02}").into_bytes();
+                    let k2 = format!("tx:b:{i:02}").into_bytes();
+                    assert_eq!(exec_cmd(&st, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+                    assert_eq!(exec_cmd(&st, &mut conn, &[b"SET", &k1, &v]), b"+QUEUED\r\n");
+                    assert_eq!(exec_cmd(&st, &mut conn, &[b"SET", &k2, &v]), b"+QUEUED\r\n");
+                    let r = exec_cmd(&st, &mut conn, &[b"EXEC"]);
+                    assert!(r.starts_with(b"*2\r\n"), "EXEC failed: {r:?}");
+                }
+            }));
+        }
+        // 1 MSET writer
+        {
+            let st = Arc::clone(&state);
+            let v = val.clone();
+            handles.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                for i in 0..30u32 {
+                    let k1 = format!("ms:a:{i:02}").into_bytes();
+                    let k2 = format!("ms:b:{i:02}").into_bytes();
+                    assert_eq!(
+                        exec_cmd(&st, &mut conn, &[b"MSET", &k1, &v, &k2, &v]),
+                        b"+OK\r\n"
+                    );
+                }
+            }));
+        }
+        // 1 BGREWRITEAOF loop
+        let st_rw = Arc::clone(&state);
+        let stop_rw = Arc::clone(&stop);
+        let rw_handle = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            while !stop_rw.load(Ordering::Acquire) {
+                let r = exec_cmd(&st_rw, &mut conn, &[b"BGREWRITEAOF"]);
+                assert!(r.starts_with(b"+Background"), "BGREWRITEAOF failed: {r:?}");
+                std::thread::yield_now();
+            }
+        });
+
+        for h in handles {
+            h.join().unwrap();
+        }
+        stop.store(true, Ordering::Release);
+        rw_handle.join().unwrap();
+
+        assert!(
+            state.aof_eviction_concurrent_total.load(Ordering::Relaxed) > 0,
+            "expected concurrent evictions under stress"
+        );
+        state.flush_aof().unwrap();
+        let live = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_crash_truncation_at_every_boundary() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-trunc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("optd_trunc.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            engine: EngineConfig {
+                max_memory: 2048,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let val = vec![b'c'; 512];
+        for i in 0..8u32 {
+            let k = format!("tr:{i}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+        }
+        assert!(state.aof_eviction_concurrent_total.load(Ordering::Relaxed) > 0);
+        let full_live = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let raw = std::fs::read(&aof_path).unwrap();
+        assert!(raw.len() > 100);
+        // Test truncation at every 17-byte stride plus exact end: every prefix
+        // must replay cleanly with zero structural errors (truncating partial
+        // trailing frames cleanly at EOF).
+        let trunc_path = dir.join("trunc_copy.aof");
+        let mut pos = 0usize;
+        while pos <= raw.len() {
+            std::fs::write(&trunc_path, &raw[..pos]).unwrap();
+            let replay_cfg = ServerConfig {
+                aof_path: Some(trunc_path.clone()),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg)
+                .unwrap_or_else(|e| panic!("truncation at byte {pos}/{} failed: {e}", raw.len()));
+            if pos == raw.len() {
+                assert_eq!(snapshot_full_keyspace(&replayed.engine), full_live);
+            }
+            if pos == raw.len() {
+                break;
+            }
+            pos = (pos + 17).min(raw.len());
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_victim_stripe_prevents_ticket_apply_inversion() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-stripe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("optd_stripe.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 2048,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state_raw = ServerState::from_config(&cfg).unwrap();
+
+        let target_victim: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let set_has_ticket = Arc::new((Mutex::new(false), Condvar::new()));
+        let evictor_at_stripe = Arc::new(AtomicBool::new(false));
+        let evictor_deleted = Arc::new(AtomicBool::new(false));
+        let state_slot: Arc<Mutex<Option<std::sync::Weak<ServerState>>>> =
+            Arc::new(Mutex::new(None));
+        let spawned_handle: Arc<Mutex<Option<std::thread::JoinHandle<()>>>> =
+            Arc::new(Mutex::new(None));
+
+        // When concurrent SET of the victim has acquired its AofSeqTicket (and
+        // stripe) and is about to apply, signal the evictor and wait briefly so
+        // an unstriped evictor races ahead, takes a higher ticket, and deletes
+        // the victim BEFORE SET applies (inverting AOF order: SET then DEL).
+        let tv_apply = Arc::clone(&target_victim);
+        let sht_apply = Arc::clone(&set_has_ticket);
+        let eas_apply = Arc::clone(&evictor_at_stripe);
+        let ed_apply = Arc::clone(&evictor_deleted);
+        state_raw.aof_pre_apply_hook = Some(Arc::new(move |args: &[&[u8]]| {
+            let is_target = tv_apply.lock().unwrap().as_deref().is_some_and(|v| {
+                args.len() >= 3 && args[0] == b"SET" && args[1] == v && args[2] == b"fresh_val"
+            });
+            if is_target {
+                {
+                    let (lk, cv) = &*sht_apply;
+                    *lk.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                while !eas_apply.load(Ordering::Acquire) {
+                    std::thread::yield_now();
+                }
+                for _ in 0..50_000 {
+                    if ed_apply.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::yield_now();
+                }
+            }
+        }));
+
+        let tv_peek = Arc::clone(&target_victim);
+        let sht_peek = Arc::clone(&set_has_ticket);
+        let eas_peek = Arc::clone(&evictor_at_stripe);
+        let ss_peek = Arc::clone(&state_slot);
+        let sh_peek = Arc::clone(&spawned_handle);
+        state_raw.aof_evict_after_peek_hook = Some(Arc::new(move |vkey: &[u8]| {
+            *tv_peek.lock().unwrap() = Some(vkey.to_vec());
+            let st = ss_peek.lock().unwrap().as_ref().unwrap().upgrade().unwrap();
+            let vk = vkey.to_vec();
+            let h = std::thread::spawn(move || {
+                let mut c = ConnState::new(true);
+                let r = exec_cmd(&st, &mut c, &[b"SET", &vk, b"fresh_val"]);
+                assert_eq!(r, b"+OK\r\n");
+            });
+            *sh_peek.lock().unwrap() = Some(h);
+            // Wait until the concurrent SET has acquired its AofSeqTicket.
+            let (lk, cv) = &*sht_peek;
+            let mut ready = lk.lock().unwrap();
+            while !*ready {
+                ready = cv.wait(ready).unwrap();
+            }
+            eas_peek.store(true, Ordering::Release);
+        }));
+
+        let ed_del = Arc::clone(&evictor_deleted);
+        state_raw.aof_evict_after_delete_hook = Some(Arc::new(move |_: &[u8]| {
+            ed_del.store(true, Ordering::Release);
+        }));
+
+        let state = Arc::new(state_raw);
+        *state_slot.lock().unwrap() = Some(Arc::downgrade(&state));
+
+        // Seed keys (under max_memory so SET fresh_val won't recurse into eviction).
+        {
+            let mut conn = ConnState::new(true);
+            for i in 0..3u32 {
+                let k = format!("vs:{i}").into_bytes();
+                assert_eq!(
+                    exec_cmd(&state, &mut conn, &[b"SET", &k, b"old"]),
+                    b"+OK\r\n"
+                );
+            }
+        }
+
+        // Run one concurrent eviction step directly so the after-peek hook races
+        // a concurrent SET of the exact peeked victim.
+        let mut buf = Vec::new();
+        let _ = state.evict_concurrent_step(0, 0, &mut buf).unwrap();
+        if let Some(h) = spawned_handle.lock().unwrap().take() {
+            h.join().unwrap();
+        }
+
+        let vkey = target_victim.lock().unwrap().clone().unwrap();
+        state.flush_aof().unwrap();
+        let live_val = state.engine.get(&vkey).unwrap();
+        assert_eq!(
+            live_val.as_deref(),
+            Some(b"fresh_val".as_slice()),
+            "acknowledged SET on victim must be visible in live memory"
+        );
+        let live_snap = snapshot_full_keyspace(&state.engine);
+        drop(state);
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(
+            replayed.engine.get(&vkey).unwrap().as_deref(),
+            Some(b"fresh_val".as_slice()),
+            "acknowledged SET on victim was lost on replay (missing victim stripe)"
+        );
+        assert_eq!(snapshot_full_keyspace(&replayed.engine), live_snap);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_tx_gate_read_blocks_rewrite_exec_and_mset_between_delete_and_append() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::{Arc, Condvar, Mutex};
+
+        for op_kind in ["BGREWRITEAOF", "EXEC_RO", "EXEC", "MSET"] {
+            let dir = std::env::temp_dir().join(format!(
+                "expanse-kv-optd-txgate-{op_kind}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let aof_path = dir.join("txgate.aof");
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 4096,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let mut state_raw = ServerState::from_config(&cfg).unwrap();
+            let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+            let gate_hook = Arc::clone(&gate);
+            state_raw.aof_evict_after_delete_hook = Some(Arc::new(move |_: &[u8]| {
+                let (lk, cv) = &*gate_hook;
+                let mut g = lk.lock().unwrap();
+                g.0 = true;
+                cv.notify_all();
+                while !g.1 {
+                    g = cv.wait(g).unwrap();
+                }
+            }));
+            let state = Arc::new(state_raw);
+
+            {
+                let mut conn = ConnState::new(true);
+                for i in 0..4u32 {
+                    let k = format!("tg:{i}").into_bytes();
+                    assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, b"v"]), b"+OK\r\n");
+                }
+            }
+
+            // Thread 1: evict one victim and pause between delete and append.
+            let st1 = Arc::clone(&state);
+            let t_evict = std::thread::spawn(move || {
+                let mut buf = Vec::new();
+                assert_eq!(
+                    st1.evict_concurrent_step(0, 0, &mut buf).unwrap(),
+                    Some(true)
+                );
+            });
+
+            {
+                let (lk, cv) = &*gate;
+                let mut g = lk.lock().unwrap();
+                while !g.0 {
+                    g = cv.wait(g).unwrap();
+                }
+            }
+
+            // Thread 2: run exclusive op while evictor is paused between delete and append.
+            let st2 = Arc::clone(&state);
+            let op_done = Arc::new(AtomicBool::new(false));
+            let op_done_t2 = Arc::clone(&op_done);
+            let t_op = std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                match op_kind {
+                    "BGREWRITEAOF" => {
+                        let r = exec_cmd(&st2, &mut conn, &[b"BGREWRITEAOF"]);
+                        assert!(r.starts_with(b"+Background"), "BGREWRITEAOF failed: {r:?}");
+                    }
+                    "EXEC_RO" => {
+                        // Read-only MULTI/EXEC acquires `tx_gate.write()` without
+                        // acquiring an AofSeqTicket, so only `tx_gate.read()` in
+                        // `evict_concurrent_step` blocks it while paused.
+                        assert_eq!(exec_cmd(&st2, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+                        assert_eq!(
+                            exec_cmd(&st2, &mut conn, &[b"GET", b"tg:0"]),
+                            b"+QUEUED\r\n"
+                        );
+                        let r = exec_cmd(&st2, &mut conn, &[b"EXEC"]);
+                        assert!(r.starts_with(b"*1\r\n"), "EXEC_RO failed: {r:?}");
+                    }
+                    "EXEC" => {
+                        assert_eq!(exec_cmd(&st2, &mut conn, &[b"MULTI"]), b"+OK\r\n");
+                        assert_eq!(
+                            exec_cmd(&st2, &mut conn, &[b"SET", b"tx:k", b"1"]),
+                            b"+QUEUED\r\n"
+                        );
+                        let r = exec_cmd(&st2, &mut conn, &[b"EXEC"]);
+                        assert!(r.starts_with(b"*1\r\n"), "EXEC failed: {r:?}");
+                    }
+                    "MSET" => {
+                        assert_eq!(
+                            exec_cmd(&st2, &mut conn, &[b"MSET", b"ms:1", b"a", b"ms:2", b"b"]),
+                            b"+OK\r\n"
+                        );
+                    }
+                    _ => unreachable!(),
+                }
+                op_done_t2.store(true, Ordering::Release);
+            });
+
+            for _ in 0..50_000 {
+                if op_done.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::yield_now();
+            }
+            assert!(
+                !op_done.load(Ordering::Acquire),
+                "{op_kind} bypassed tx_gate.read() while evictor was paused between delete and append"
+            );
+            // Also verify mutating EXEC / MSET have NOT applied in memory while
+            // the evictor holds `tx_gate.read()` (without `tx_gate.read()`, they
+            // apply in memory immediately and only later block on `next_emit_seq`).
+            if op_kind == "EXEC" {
+                assert!(
+                    state.engine.get(b"tx:k").unwrap().is_none(),
+                    "EXEC applied in memory while evictor held tx_gate.read()"
+                );
+            } else if op_kind == "MSET" {
+                assert!(
+                    state.engine.get(b"ms:1").unwrap().is_none(),
+                    "MSET applied in memory while evictor held tx_gate.read()"
+                );
+            }
+
+            {
+                let (lk, cv) = &*gate;
+                let mut g = lk.lock().unwrap();
+                g.1 = true;
+                cv.notify_all();
+            }
+            t_evict.join().unwrap();
+            t_op.join().unwrap();
+
+            state.flush_aof().unwrap();
+            let live = snapshot_full_keyspace(&state.engine);
+            drop(state);
+
+            let replay_cfg = ServerConfig {
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            assert_eq!(
+                snapshot_full_keyspace(&replayed.engine),
+                live,
+                "{op_kind} replay diverged after concurrent eviction"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn aof_option_d_dispatch_direct_fallback_for_hset_incr_zadd_and_setbit() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let cmds: &[(&str, &[&[u8]])] = &[
+            ("HSET", &[b"HSET", b"fb:h", b"f1", b"v1"]),
+            ("INCR", &[b"INCR", b"fb:i"]),
+            ("ZADD", &[b"ZADD", b"fb:z", b"1.5", b"m1"]),
+            ("SETBIT", &[b"SETBIT", b"fb:b", b"7", b"1"]),
+        ];
+
+        for &(label, cmd) in cmds {
+            let dir = std::env::temp_dir().join(format!(
+                "expanse-kv-optd-fb-{label}-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let aof_path = dir.join("fb.aof");
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 32 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 4,
+                },
+                ..ServerConfig::default()
+            };
+            let state = ServerState::from_config(&cfg).unwrap();
+            let mut conn = ConnState::new(true);
+            let val = vec![b'x'; 512];
+            for i in 0..58u32 {
+                let k = format!("pad:{i:03}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            }
+            // Push mem_used ~20 KiB over max_memory (> 16 x 512 B concurrent budget).
+            let big = vec![b'B'; 20 * 1024];
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", b"big:anchor", &big]),
+                b"+OK\r\n"
+            );
+
+            let slow_before = state.aof_eviction_slow_path_total.load(Ordering::Relaxed);
+            let resp = exec_cmd(&state, &mut conn, cmd);
+            assert!(
+                !resp.is_empty() && resp.starts_with(b":"),
+                "{label} must return a valid integer reply via fallback, got {resp:?}"
+            );
+            assert!(
+                state.aof_eviction_slow_path_total.load(Ordering::Relaxed) > slow_before,
+                "{label} must fall back to dispatch_with_eviction_slow_path when bounded rounds cannot free headroom"
+            );
+
+            state.flush_aof().unwrap();
+            let live = snapshot_full_keyspace(&state.engine);
+            drop(state);
+
+            let replay_cfg = ServerConfig {
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 4,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = ServerState::from_config(&replay_cfg).unwrap();
+            assert_eq!(
+                snapshot_full_keyspace(&replayed.engine),
+                live,
+                "{label} fallback replay diverged"
+            );
+
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    #[test]
+    fn aof_option_d_evict_step_fault_check_preserves_memory_and_key_count() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-optd-fcheck-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("fcheck.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 2048,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let fail_hook = Arc::clone(&fail_next);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _, _| {
+            if op == AofIoOp::Append && fail_hook.load(Ordering::Acquire) {
+                return Err("injected fault".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        let val = vec![b'a'; 512];
+        for i in 0..3u32 {
+            let k = format!("fc:{i}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+        }
+        // Latch aof_faulted on the next write.
+        fail_next.store(true, Ordering::Release);
+        let r = exec_cmd(&state, &mut conn, &[b"SET", b"fc:fault", &val]);
+        assert!(r.starts_with(b"-ERR AOF append failed"));
+        assert!(state.aof_faulted.load(Ordering::Acquire));
+
+        // Calling evict_concurrent_step with aof_faulted latched MUST fail
+        // immediately without deleting any victim (memory & key count unchanged).
+        let mem_before = state.engine.mem_used();
+        let keys_before = state.engine.dbsize();
+        let mut buf = Vec::new();
+        let step_res = state.evict_concurrent_step(0, 0, &mut buf);
+        assert!(
+            step_res.is_err(),
+            "evict_concurrent_step must reject when aof_faulted is latched"
+        );
+        assert_eq!(
+            state.engine.mem_used(),
+            mem_before,
+            "faulted evict_concurrent_step must not alter mem_used"
+        );
+        assert_eq!(
+            state.engine.dbsize(),
+            keys_before,
+            "faulted evict_concurrent_step must not delete any victim"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_option_d_version_check_prevents_stale_eviction_of_updated_hash_zset_and_bitmap() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+
+        // 1. Existing Hash field overwrite keeps header_handle and 1s lru24
+        //    identical within the same clock tick; ONLY `version` changes.
+        {
+            let engine = Engine::new(EngineConfig {
+                max_memory: 4096,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            });
+            engine.hset(b"hkey", &[(b"f1", b"v1")]).unwrap();
+            let cand = engine.peek_eviction_candidate(0).unwrap();
+            assert_eq!(cand.key(), b"hkey");
+            // Update existing field (added == 0, same handle, same lru24 tick).
+            assert_eq!(engine.hset(b"hkey", &[(b"f1", b"v2")]).unwrap(), 0);
+            assert!(
+                !engine.delete_victim_if_unchanged(&cand),
+                "stale pick must not evict a Hash updated in-place within the same lru24 tick"
+            );
+            assert_eq!(
+                engine.hget(b"hkey", b"f1").unwrap().as_deref(),
+                Some(b"v2".as_slice())
+            );
+        }
+
+        // 2. Existing ZSet member score update (added == 0, same handle/lru24).
+        {
+            let engine = Engine::new(EngineConfig {
+                max_memory: 4096,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            });
+            engine.zadd(b"zkey", &[(1.0, b"m1")]).unwrap();
+            let cand = engine.peek_eviction_candidate(0).unwrap();
+            assert_eq!(cand.key(), b"zkey");
+            assert_eq!(engine.zadd(b"zkey", &[(2.5, b"m1")]).unwrap(), 0);
+            assert!(
+                !engine.delete_victim_if_unchanged(&cand),
+                "stale pick must not evict a ZSet updated in-place within the same lru24 tick"
+            );
+            assert_eq!(engine.zscore(b"zkey", b"m1").unwrap(), Some(2.5));
+        }
+
+        // 3. Existing Bitmap SETBIT (same handle/lru24, even on unchanged bit).
+        {
+            let engine = Engine::new(EngineConfig {
+                max_memory: 4096,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            });
+            assert_eq!(engine.setbit(b"bkey", 7, true).unwrap(), 0);
+            let cand = engine.peek_eviction_candidate(0).unwrap();
+            assert_eq!(cand.key(), b"bkey");
+            assert_eq!(engine.setbit(b"bkey", 7, true).unwrap(), 1);
+            assert!(
+                !engine.delete_victim_if_unchanged(&cand),
+                "stale pick must not evict a Bitmap written in-place within the same lru24 tick"
+            );
+            assert_eq!(engine.getbit(b"bkey", 7).unwrap(), 1);
         }
     }
 }

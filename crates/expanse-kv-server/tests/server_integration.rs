@@ -1521,3 +1521,235 @@ fn tls_large_replies_slow_reader_pipelined_and_quit_do_not_stall() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn tcp_aof_eviction_and_type_reuse_replays_cleanly_across_policies() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-tcp-evict-aof-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let rt = build_rt();
+    for policy in [FsyncPolicy::Always, FsyncPolicy::EverySec, FsyncPolicy::No] {
+        let aof_path = tmp_dir.join(format!("evict-{policy:?}.aof"));
+        let expected_keys: Vec<(Vec<u8>, Vec<u8>)> = rt.block_on(async {
+            let cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: policy,
+                engine: EngineConfig {
+                    max_memory: 24 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            let val = vec![b'v'; 1024];
+            let mut inserted = Vec::new();
+            for i in 0..50u32 {
+                let k = format!("ev:{i:02}").into_bytes();
+                assert_eq!(
+                    send_and_recv(&mut client, &[b"SET", &k, &val]).await,
+                    b"+OK\r\n"
+                );
+                inserted.push(k);
+            }
+
+            // Find an evicted key and reuse it as a Hash over TCP.
+            let mut reused_key = None;
+            for k in &inserted {
+                let r = send_and_recv(&mut client, &[b"GET", k]).await;
+                if r == b"$-1\r\n" {
+                    assert_eq!(
+                        send_and_recv(&mut client, &[b"HSET", k, b"f", b"hashval"]).await,
+                        b":1\r\n"
+                    );
+                    reused_key = Some(k.clone());
+                    break;
+                }
+            }
+            let reused = reused_key.expect("expected at least one evicted key over TCP");
+
+            // Record every key's TYPE over TCP before shutdown.
+            let mut live_types = Vec::new();
+            for k in &inserted {
+                let ty = send_and_recv(&mut client, &[b"TYPE", k]).await;
+                live_types.push((k.clone(), ty));
+            }
+            assert!(
+                live_types
+                    .iter()
+                    .any(|(k, ty)| k == &reused && ty == b"+hash\r\n"),
+                "reused evicted key must have type hash"
+            );
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+            live_types
+        });
+
+        // Restart server with unlimited memory and verify every key's TYPE matches.
+        rt.block_on(async {
+            let replay_cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&replay_cfg).await.unwrap();
+            let addr = server.local_addr();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut client = TcpStream::connect(addr).await.unwrap();
+            for (k, expected_ty) in &expected_keys {
+                let got_ty = send_and_recv(&mut client, &[b"TYPE", k]).await;
+                assert_eq!(
+                    &got_ty,
+                    expected_ty,
+                    "policy={policy:?} key={} type diverged after restart",
+                    String::from_utf8_lossy(k)
+                );
+            }
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        });
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
+#[test]
+fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-sigkill-optd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let rt = build_rt();
+
+    for fsync_str in ["always", "everysec", "no"] {
+        let aof_path = tmp_dir.join(format!("sigkill_{fsync_str}.aof"));
+        // Reserve an ephemeral port and release it just before spawning the server.
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+
+        let mut child = Command::new(bin)
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--maxmemory",
+                "16384",
+                "--eviction",
+                "allkeys-lru",
+                "--aof",
+                aof_path.to_str().unwrap(),
+                "--fsync",
+                fsync_str,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn expanse-kv binary");
+
+        let addr = format!("127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut client = rt.block_on(async {
+            loop {
+                match TcpStream::connect(&addr).await {
+                    Ok(s) => break s,
+                    Err(_) if Instant::now() < deadline => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => panic!("server ({fsync_str}) did not start in time: {e}"),
+                }
+            }
+        });
+
+        let val = vec![b'k'; 512];
+        let count: u32 = if fsync_str == "always" { 45 } else { 80 };
+        let last_key = format!("sk:{fsync_str}:{:03}", count - 1).into_bytes();
+
+        rt.block_on(async {
+            for i in 0..count {
+                let k = format!("sk:{fsync_str}:{i:03}").into_bytes();
+                let r = send_and_recv(&mut client, &[b"SET", &k, &val]).await;
+                assert_eq!(r, b"+OK\r\n", "policy={fsync_str} SET {i} failed: {r:?}");
+            }
+        });
+        drop(client);
+
+        // Hard-kill the server process (`SIGKILL` on Unix).
+        child.kill().expect("SIGKILL failed");
+        let _ = child.wait();
+
+        // Recover by restarting with the same AOF file (unlimited memory for
+        // replay verification).
+        let replay_cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg)
+            .unwrap_or_else(|e| panic!("SIGKILL replay failed under {fsync_str}: {e}"));
+
+        if fsync_str == "always" {
+            // Under Always, the last acknowledged SET MUST survive SIGKILL.
+            assert_eq!(
+                replayed.engine.get(&last_key).unwrap().as_deref(),
+                Some(val.as_slice()),
+                "last acknowledged SET lost after SIGKILL under fsync=always"
+            );
+            // Evictions must also have been logged, keeping recovered key count
+            // strictly below the total inserted count.
+            let mut present = 0u32;
+            for i in 0..count {
+                let k = format!("sk:{fsync_str}:{i:03}").into_bytes();
+                if replayed.engine.get(&k).unwrap().is_some() {
+                    present += 1;
+                }
+            }
+            assert!(
+                present > 0 && present < count,
+                "expected evicted subset after SIGKILL under always, got {present}/{count}"
+            );
+        }
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
