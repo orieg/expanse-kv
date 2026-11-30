@@ -376,6 +376,10 @@ pub struct AofCommitState {
     /// Cleared only after a successful `BGREWRITEAOF` atomically rewrites and
     /// reopens a clean AOF file.
     faulted: Option<String>,
+    /// Number of threads currently blocked in `aof_cond.wait(...)` inside
+    /// `commit_aof_raw_ordered` or `rewrite_aof_inner`. Guarded by `aof_mutex`
+    /// so `notify_all()` is skipped when zero threads are waiting.
+    waiters: usize,
 }
 
 impl AofCommitState {
@@ -386,6 +390,7 @@ impl AofCommitState {
             pending: BTreeMap::new(),
             waiter_results: BTreeMap::new(),
             faulted: None,
+            waiters: 0,
         }
     }
 }
@@ -488,6 +493,10 @@ pub struct ServerState {
     /// to deterministically test AOF error latching and `BGREWRITEAOF` recovery.
     #[cfg(test)]
     aof_io_fault_hook: Option<AofIoFaultHook>,
+    /// Test-only counter of `aof_cond.notify_all()` calls fired from
+    /// `commit_aof_raw_ordered` (asserted zero on uncontended commits).
+    #[cfg(test)]
+    aof_notify_all_count: AtomicU64,
 }
 
 impl ServerState {
@@ -518,6 +527,8 @@ impl ServerState {
             aof_pre_append_hook: None,
             #[cfg(test)]
             aof_io_fault_hook: None,
+            #[cfg(test)]
+            aof_notify_all_count: AtomicU64::new(0),
         };
 
         let has_existing_aof = config.aof_path.as_ref().is_some_and(|p| p.exists());
@@ -737,6 +748,8 @@ impl ServerState {
             aof_pre_append_hook: None,
             #[cfg(test)]
             aof_io_fault_hook: None,
+            #[cfg(test)]
+            aof_notify_all_count: AtomicU64::new(0),
         })
     }
 
@@ -881,10 +894,15 @@ impl ServerState {
         // `tx_gate` before committing (e.g. the eviction slow path) so they
         // finish appending to the old AOF before we scan and swap writers.
         while guard.next_emit_seq < self.aof_next_seq.load(Ordering::Acquire) {
-            guard = self
-                .aof_cond
-                .wait(guard)
-                .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+            guard.waiters += 1;
+            let wait_res = self.aof_cond.wait(guard);
+            match wait_res {
+                Ok(mut g) => {
+                    g.waiters = g.waiters.saturating_sub(1);
+                    guard = g;
+                }
+                Err(_) => return Err("ERR AOF mutex poisoned".to_string()),
+            }
         }
         let target_path = guard.writer.path().to_path_buf();
         let now_ms = self.engine.now_ms();
@@ -1414,10 +1432,15 @@ impl ServerState {
             st.pending
                 .insert(seq, encoded_opt.map(|(b, c)| (b.to_vec(), c)));
             while st.next_emit_seq <= seq {
-                st = self
-                    .aof_cond
-                    .wait(st)
-                    .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+                st.waiters += 1;
+                let wait_res = self.aof_cond.wait(st);
+                match wait_res {
+                    Ok(mut g) => {
+                        g.waiters = g.waiters.saturating_sub(1);
+                        st = g;
+                    }
+                    Err(_) => return Err("ERR AOF mutex poisoned".to_string()),
+                }
             }
             return st.waiter_results.remove(&seq).unwrap_or(Ok(()));
         }
@@ -1543,7 +1566,11 @@ impl ServerState {
                 st.waiter_results.insert(dseq, dres);
             }
         }
-        self.aof_cond.notify_all();
+        if st.waiters > 0 {
+            #[cfg(test)]
+            self.aof_notify_all_count.fetch_add(1, Ordering::Relaxed);
+            self.aof_cond.notify_all();
+        }
 
         own_result
     }
@@ -6931,6 +6958,92 @@ mod tests {
                 after_snap.len(),
             );
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_notify_all_zero_on_uncontended_commits_and_wakes_rewrite_drain() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-notify-gate-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("notify_gate.aof");
+
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let state = Arc::new(ServerState::from_config(&cfg).unwrap());
+        let mut conn = ConnState::new(true);
+
+        // 1. Uncontended path: 100 sequential SETs must fire zero notify_all() calls.
+        for i in 0..100u32 {
+            let k = format!("uncontended:{i:04}").into_bytes();
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", &k, b"val"]),
+                b"+OK\r\n"
+            );
+        }
+        assert_eq!(
+            state.aof_notify_all_count.load(Ordering::Relaxed),
+            0,
+            "uncontended AOF commits must not call aof_cond.notify_all()"
+        );
+
+        // 2. Contended M2 rewrite-drain path: hold an in-flight sequence ticket
+        //    while rewrite_aof() waits on aof_cond, then commit and verify
+        //    rewrite_aof() wakes promptly with waiters returning to 0.
+        let ticket = AofSeqTicket::acquire(&state);
+        let st_bg = Arc::clone(&state);
+        let (tx, rx) = std::sync::mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let res = st_bg.rewrite_aof();
+            let _ = tx.send(res);
+        });
+
+        // Wait until rewrite_aof_inner is actually blocked inside aof_cond.wait().
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let waiters = state.aof.as_ref().unwrap().lock().unwrap().waiters;
+            if waiters > 0 {
+                break;
+            }
+            assert!(
+                std::time::Instant::now() < deadline,
+                "rewrite_aof_inner did not enter aof_cond.wait()"
+            );
+            std::thread::yield_now();
+        }
+
+        // Committing the held ticket must wake rewrite_aof_inner.
+        let mut buf = Vec::new();
+        encode_aof_command(&[b"SET", b"waker", b"1"], &mut buf);
+        ticket.commit_raw(&buf, 1).unwrap();
+
+        let rewrite_res = rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("rewrite_aof_inner missed wakeup after ticket commit");
+        assert!(rewrite_res.is_ok(), "rewrite_aof failed: {rewrite_res:?}");
+        handle.join().unwrap();
+
+        assert!(
+            state.aof_notify_all_count.load(Ordering::Relaxed) >= 1,
+            "expected at least one notify_all() when rewrite_aof_inner was waiting"
+        );
+        assert_eq!(
+            state.aof.as_ref().unwrap().lock().unwrap().waiters,
+            0,
+            "waiters count leaked after rewrite_aof_inner woke"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
