@@ -83,10 +83,10 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-if [[ "$BLOCKS" -lt 2 ]]; then
-  echo "ERROR: --blocks must be >= 2 (paired block t CI requires df >= 1)." >&2
-  exit 2
-fi
+case "$BLOCKS" in
+  4|5|6|8|10) ;;
+  *) echo "ERROR: --blocks must be one of 4,5,6,8,10 (matching prereg_bounds.py T_CRIT_95; got: $BLOCKS)." >&2; exit 2 ;;
+esac
 if [[ "$REPS_PER_BLOCK" -lt 2 ]]; then
   echo "ERROR: --reps-per-block must be >= 2." >&2
   exit 2
@@ -119,10 +119,10 @@ block_arm_order() {
   local b="$1"
   case $((b % 5)) in
     0) echo "main main_null arm_a arm_b arm_c" ;;
-    1) echo "arm_c main main_null arm_a arm_b" ;;
-    2) echo "arm_b arm_c main main_null arm_a" ;;
-    3) echo "arm_a arm_b arm_c main main_null" ;;
-    4) echo "main_null arm_a arm_b arm_c main" ;;
+    1) echo "arm_c arm_a main_null arm_b main" ;;
+    2) echo "arm_b arm_a main arm_c main_null" ;;
+    3) echo "arm_b main_null arm_c main arm_a" ;;
+    4) echo "main_null arm_b arm_c arm_a main" ;;
   esac
 }
 
@@ -245,6 +245,7 @@ build_bin "arm_a" "$ARM_A_SHA" "expanse-kv" "$ART_DIR/bins/expanse_arm_a"
 build_bin "arm_b" "$ARM_B_SHA" "expanse-kv" "$ART_DIR/bins/expanse_arm_b"
 build_bin "arm_c" "$ARM_C_SHA" "expanse-kv" "$ART_DIR/bins/expanse_arm_c"
 
+SHA_CLIENT_BIN="$(sha256sum "$BIN_BENCH" | awk '{print $1}')"
 SHA_MAIN_BIN="$(sha256sum "$ART_DIR/bins/expanse_main" | awk '{print $1}')"
 SHA_ARM_A_BIN="$(sha256sum "$ART_DIR/bins/expanse_arm_a" | awk '{print $1}')"
 SHA_ARM_B_BIN="$(sha256sum "$ART_DIR/bins/expanse_arm_b" | awk '{print $1}')"
@@ -531,11 +532,96 @@ for ((b = 0; b < BLOCKS; b++)); do
   done
 done
 
+CPU_MODEL="$(awk -F: '/model name/{gsub(/^[ \t]+/,"",$2); print $2; exit}' /proc/cpuinfo 2>/dev/null || echo unknown)"
+KERNEL_REL="$(uname -sr)"
+python3 - "$ART_DIR/campaign_meta.json" "$ART_DIR/logs/host_snapshots.jsonl" \
+  "$CPU_MODEL" "$NPROC" "$KERNEL_REL" "$VOLUME_INFO" \
+  "$CLIENT_SHA" "$MAIN_SHA" "$ARM_A_SHA" "$ARM_B_SHA" "$ARM_C_SHA" \
+  "$SHA_CLIENT_BIN" "$SHA_MAIN_BIN" "$SHA_ARM_A_BIN" "$SHA_ARM_B_BIN" "$SHA_ARM_C_BIN" \
+  "$BLOCKS" "$REPS_PER_BLOCK" "$N_KEYS" "$EVICT_MAXMEMORY" \
+  "$OPS_RW_P16" "$OPS_RW_P1" "$OPS_RW_MIX16" "$OPS_EVICT_P16" \
+  "$SERVER_CPUS" "$CLIENT_CPUS" "$DISCARDS" "$MAX_DISCARDS" <<'PY'
+import json, os, sys
+(
+    out_path, snap_path,
+    cpu_model, nproc_s, kernel_rel, volume_info,
+    client_sha, main_sha, arm_a_sha, arm_b_sha, arm_c_sha,
+    sha_client_bin, sha_main_bin, sha_arm_a_bin, sha_arm_b_bin, sha_arm_c_bin,
+    blocks_s, reps_s, n_keys_s, evict_mm_s,
+    ops_rw_p16_s, ops_rw_p1_s, ops_rw_mix16_s, ops_evict_p16_s,
+    server_cpus, client_cpus, discards_s, max_discards_s,
+) = sys.argv[1:]
+
+snaps = []
+if os.path.isfile(snap_path):
+    with open(snap_path, encoding="utf-8") as f:
+        for line in f:
+            line = line.strip()
+            if line:
+                snaps.append(json.loads(line))
+
+snap_summary = {
+    "count": len(snaps),
+    "clean_count": sum(1 for s in snaps if s.get("clean")),
+    "dirty_count": sum(1 for s in snaps if not s.get("clean")),
+    "max_loadavg_1m": max((s["loadavg_1m"] for s in snaps), default=None),
+    "max_foreign_cpu_pct": max((s["max_foreign_cpu_pct"] for s in snaps), default=None),
+    "min_free_gib": min((s["free_gib"] for s in snaps), default=None),
+}
+
+meta = {
+    "hardware": {
+        "cpu_model": cpu_model,
+        "logical_cpus": int(nproc_s),
+        "kernel": kernel_rel,
+        "volume_info": volume_info,
+    },
+    "arms": {
+        "client": client_sha,
+        "main": main_sha,
+        "main_null": main_sha,
+        "arm_a": arm_a_sha,
+        "arm_b": arm_b_sha,
+        "arm_c": arm_c_sha,
+    },
+    "binary_sha256": {
+        "client": sha_client_bin,
+        "main": sha_main_bin,
+        "main_null": sha_main_bin,
+        "arm_a": sha_arm_a_bin,
+        "arm_b": sha_arm_b_bin,
+        "arm_c": sha_arm_c_bin,
+    },
+    "parameters": {
+        "blocks": int(blocks_s),
+        "reps_per_block": int(reps_s),
+        "n_keys": int(n_keys_s),
+        "evict_maxmemory": int(evict_mm_s),
+        "ops_rw_p16": int(ops_rw_p16_s),
+        "ops_rw_p1": int(ops_rw_p1_s),
+        "ops_rw_mix16": int(ops_rw_mix16_s),
+        "ops_evict_p16": int(ops_evict_p16_s),
+        "server_cpus": server_cpus,
+        "client_cpus": client_cpus,
+    },
+    "discards": int(discards_s),
+    "max_discards": int(max_discards_s),
+    "host_snapshots_summary": snap_summary,
+}
+with open(out_path, "w", encoding="utf-8") as f:
+    json.dump(meta, f, indent=2)
+    f.write("\n")
+PY
+
 echo "[campaign] Running fail-loud analyzer scripts/analyze_aof_ablation.py..."
 ANALYZER_RC=0
 python3 "$REPO_ROOT/scripts/analyze_aof_ablation.py" \
   --raw-dir "$ART_DIR/raw" \
   --blocks "$BLOCKS" \
+  --reps-per-block "$REPS_PER_BLOCK" \
+  --meta-json "$ART_DIR/campaign_meta.json" \
   --out-json "${OUT_PREFIX}.json" || ANALYZER_RC=$?
-REPORT_WRITTEN=1
+if [[ -s "${OUT_PREFIX}.json" ]]; then
+  REPORT_WRITTEN=1
+fi
 exit "$ANALYZER_RC"

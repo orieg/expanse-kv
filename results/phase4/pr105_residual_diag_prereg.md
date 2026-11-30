@@ -41,17 +41,18 @@ Uninstrumented timed/profiling arms isolate PR `#105` (`bf478ef`) directly again
 
 Correlation in a profiler is not attribution. Each candidate hypothesis carries an explicit falsifier *(baseline figures `(measured: 16-physical-core 4th-Gen AMD EPYC Zen 4, SMT off, 6a04ccb)`; falsifier cutoffs `(target)`)*:
 
-| Hypothesis | Target Phenomenon | Falsifier |
-| :--- | :--- | :--- |
-| **H1 (`tx_gate.write()` slow-path fallback)** | Full-cache `P=1`/`P=16` batch p99 jump (`333 -> 3,101 us`, `3,527 -> 8,824 us`) | Falsified if `aof_eviction_slow_path_total == 0` across the entire run, **or** if `diag_slow_path_max_ns` is strictly smaller than the measured `p99` increase (`< 500 us` at `P=1`, `< 1,000 us` at `P=16`). |
-| **H2 (`evict_concurrent_step` CAS retry churn)** | Full-cache `P=1`/`P=16` batch p99 jump | Falsified if `diag_evict_cas_retries_total == 0` or `< 1%` of `aof_eviction_concurrent_total` (and if elevated, follow up with per-batch retry telemetry at the `p99` tail). |
-| **H3 (`aof_mutex` / `aof_cond` wait contention)** | `evict_nopressure_p16_everysec` `0.898x` (`+11.36%` wall time/op) | Falsified if `(diag_aof_mutex_wait_ns + diag_aof_cond_wait_ns)` delta (`p105_ctr - parent_ctr`) divided by total worker wall time accounts for `< 25%` of the measured `+11.36%` slowdown (`< 2.8%` of baseline wall time). |
-| **H4 (per-command CPU overhead in `router.rs`/`engine.rs`)** | `evict_nopressure_p16_everysec` `0.898x` | Falsified if differential `task-clock` flamegraph (`p105` vs `parent`) shows no hot-path function delta exceeding the `p105`-vs-`p105` null diff noise band. |
+| Hypothesis | Target Phenomenon | Evaluation Mode | Falsifier & Scope Limit |
+| :--- | :--- | :---: | :--- |
+| **H1 (`tx_gate.write()` slow-path fallback)** | Full-cache `P=1`/`P=16` batch p99 jump (`333 -> 3,101 us`, `3,527 -> 8,824 us`) | **Automated** (`scripts/analyze_pr105_diag.py`) | **Zero-count falsifier only:** `FALSIFIED` iff `aof_eviction_slow_path_total == 0` across the run. If `> 0`, verdict is `UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY` — counter builds record aggregate totals/max without per-batch p99 tail correlation, so magnitude attribution is **UNTESTABLE** by this campaign. |
+| **H2 (`evict_concurrent_step` CAS retry churn)** | Full-cache `P=1`/`P=16` batch p99 jump | **Automated** (`scripts/analyze_pr105_diag.py`) | **Zero-count falsifier only:** `FALSIFIED` iff `diag_evict_cas_retries_total == 0` across the run. If `> 0`, verdict is `UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY` — aggregate average retry rates cannot adjudicate a `p99` tail jump at `P=16`, so magnitude attribution is **UNTESTABLE** by this campaign. |
+| **H3 (`aof_mutex` / `aof_cond` wait contention)** | `evict_nopressure_p16_everysec` `0.898x` (`+11.36%` wall time/op) | **Automated** (`scripts/analyze_pr105_diag.py`) | Wait counters sum across server worker threads; denominator is explicitly defined as `total_worker_wall_ns = elapsed_ns * server_worker_threads` (captured per counter run by the runner). `FALSIFIED` iff `((p105_wait_ns - parent_wait_ns) / parent_total_worker_wall_ns) < 0.0284` (`< 25%` of the measured `+11.36%` wall-time slowdown); otherwise `CONSISTENT_WITH_H3`. |
+| **H4 (per-command CPU overhead in `router.rs`/`engine.rs`)** | `evict_nopressure_p16_everysec` `0.898x` | **Manual** (`perf diff` inspection) | `FALSIFIED` iff differential `task-clock` flamegraph (`p105` vs `parent`) shows no hot-path function delta exceeding the `p105`-vs-`p105_null` diff noise band. Recorded manually from committed `perf diff` outputs. |
 
 ---
 
-## 4. Runner & Fail-Closed Policy
+## 4. Runner, Analyzer & Fail-Closed Policy
 
-- **Runner:** [`scripts/diag_pr105_residual.sh`](../../scripts/diag_pr105_residual.sh) (supports `--dry-run` launching nothing).
-- **Host load record (`AGENTS.md` §8.11):** Snapshot `loadavg[0]`, `cpu0` frequency, free disk (`>= 20 GiB`), and delta-CPU `foreign_top` before and after each diagnostic run.
-- **No threshold:** Verdict is purely diagnostic (`ATTRIBUTED` / `FALSIFIED` per hypothesis `H1–H4`, or `UNRUN` on any harness/tool failure).
+- **Runner:** [`scripts/diag_pr105_residual.sh`](../../scripts/diag_pr105_residual.sh) (supports `--dry-run` launching nothing; writes `UNRUN` JSON on any early abort; signals the traced child `expanse-kv` PID in Phase 3 `strace` with a bounded wait and fails loud on missing/unparsed `.strace.txt` summaries).
+- **Automated H1–H3 evaluator:** [`scripts/analyze_pr105_diag.py`](../../scripts/analyze_pr105_diag.py) + [`scripts/test_analyze_pr105_diag.py`](../../scripts/test_analyze_pr105_diag.py).
+- **Host load record (`AGENTS.md` §8.11):** Snapshot `loadavg[0]`, `cpu0` frequency, governor, free disk (`>= 20 GiB`), and delta-CPU `foreign_top` (`max_foreign_cpu_pct <= 50%`) before and after each diagnostic run.
+- **No threshold:** Verdict is purely diagnostic (`FALSIFIED` / `UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY` / `CONSISTENT_WITH_H3` / `MANUAL_PERF_DIFF`, or `UNRUN` on any harness/tool failure).
