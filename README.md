@@ -100,10 +100,14 @@ and TLS 1.3), indexed by the
         background tick flushes buffered bytes to the OS page cache via
         `write(2)` without calling `sync_data()`) and OS-managed/unbounded loss
         window on power/kernel loss.
-    - On a failed AOF append, flush, or sync, the client receives an error, the
-      in-memory mutation stays applied, and the AOF latches a faulted state so
-      no subsequent writes append past a gap or partial frame (reads remain
-      available; `BGREWRITEAOF` rewrites a clean log and clears the fault).
+    - A failed AOF append or sync of a write returns an error to that client
+      while leaving the in-memory mutation applied; a flush or sync failure in
+      the 1 s background tick latches the fault without returning an error to
+      earlier acknowledged writes (which may be lost on restart). In both cases
+      the AOF latches a faulted state so later writes are rejected before
+      modifying memory and cannot append past a gap or partial frame (reads
+      remain available; `BGREWRITEAOF` rewrites a clean log and clears the
+      fault).
     - `maxmemory` eviction deletes are logged to the AOF as explicit `DEL`
       commands in apply order (since `#105`). Passive/active TTL expiry deletes
       remain unlogged and are reproduced deterministically via absolute
