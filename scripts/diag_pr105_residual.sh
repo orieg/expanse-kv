@@ -474,13 +474,17 @@ for spec in "${PROF_CELLS[@]}"; do
       >"$ART_DIR/logs/strace_srv_${run_arm}_${cell_name}.log" 2>&1 &
     STRACE_PID=$!
     wait_ready "$PORT" "$STRACE_PID"
-    snapshot_host "strace_${run_arm}_${cell_name}_pre" "$STRACE_PID" || true
+    strace_children="$(pgrep -P "$STRACE_PID" 2>/dev/null | paste -sd, - || true)"
+    strace_ignore="${STRACE_PID}${strace_children:+,${strace_children}}"
+    snapshot_host "strace_${run_arm}_${cell_name}_pre" "$strace_ignore" || true
 
     run_client "$pipeline" "$ops" \
       "$ART_DIR/strace/cli_${run_arm}_${cell_name}.json" \
       "$ART_DIR/logs/strace_cli_${run_arm}_${cell_name}.err"
 
-    snapshot_host "strace_${run_arm}_${cell_name}_post" "$STRACE_PID" || true
+    strace_children="$(pgrep -P "$STRACE_PID" 2>/dev/null | paste -sd, - || true)"
+    strace_ignore="${STRACE_PID}${strace_children:+,${strace_children}}"
+    snapshot_host "strace_${run_arm}_${cell_name}_post" "$strace_ignore" || true
     stop_strace_graceful
     rm -f "$aof_path"
 
@@ -502,11 +506,13 @@ for spec in "${CTR_CELLS[@]}"; do
     [[ "$maxmemory" != "0" ]] && srv_args+=(--maxmemory "$maxmemory" --eviction allkeys-lru)
 
     srv_log="$ART_DIR/counters/srv_${run_arm}_${cell_name}.log"
-    TOKIO_WORKER_THREADS="$SERVER_WORKER_THREADS" \
-      taskset -c "$SERVER_CPUS" "$ART_DIR/bins/expanse_${run_arm}" "${srv_args[@]}" \
+    # Server sizes its Tokio worker pool via std::thread::available_parallelism()
+    # under taskset -c "$SERVER_CPUS" (8 workers on 0-7).
+    taskset -c "$SERVER_CPUS" "$ART_DIR/bins/expanse_${run_arm}" "${srv_args[@]}" \
       >"$srv_log" 2>&1 &
     SERVER_PID=$!
     wait_ready "$PORT" "$SERVER_PID"
+    proc_threads="$(awk '/^Threads:/ {print $2}' "/proc/${SERVER_PID}/status" 2>/dev/null || echo 0)"
     snapshot_host "ctr_${run_arm}_${cell_name}_pre" "$SERVER_PID" || true
 
     t0_ns="$(python3 -c 'import time; print(time.monotonic_ns())')"
@@ -521,12 +527,16 @@ for spec in "${CTR_CELLS[@]}"; do
     rm -f "$aof_path"
 
     python3 - "$ART_DIR/counters/timing_${run_arm}_${cell_name}.json" \
-      "$elapsed_ns" "$SERVER_WORKER_THREADS" <<'PY'
+      "$elapsed_ns" "$SERVER_WORKER_THREADS" "$proc_threads" <<'PY'
 import json, sys
-out_path, elapsed_ns_s, workers_s = sys.argv[1:]
+out_path, elapsed_ns_s, workers_s, proc_threads_s = sys.argv[1:]
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(
-        {"elapsed_ns": int(elapsed_ns_s), "server_worker_threads": int(workers_s)},
+        {
+            "elapsed_ns": int(elapsed_ns_s),
+            "server_worker_threads": int(workers_s),
+            "proc_status_threads": int(proc_threads_s),
+        },
         f,
         indent=2,
     )

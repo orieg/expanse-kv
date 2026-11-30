@@ -146,6 +146,12 @@ def analyze_diag(
             except Exception as exc:
                 errors.append(str(exc))
 
+    dirty_count = int(
+        (meta or {}).get("host_snapshots_summary", {}).get("dirty_count", 0)
+    )
+    if dirty_count > 0:
+        errors.append(f"dirty host snapshots detected (dirty_count={dirty_count})")
+
     if errors:
         return {
             "status": "UNRUN",

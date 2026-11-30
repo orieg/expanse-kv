@@ -41,8 +41,8 @@ NULL_HALF_BAND: float = 0.04
 BCA_RESAMPLES: int = 2000
 BCA_SEED: int = 42
 
-# Locked pre-registration parameters (results/phase4/aof_ablation_prereg.md).
-LOCKED_PARAMS: dict[str, int] = {
+# Locked pre-registration parameters and commit pins (results/phase4/aof_ablation_prereg.md).
+LOCKED_PARAMS: dict[str, int | str] = {
     "blocks": 4,
     "reps_per_block": 5,
     "n_keys": 50000,
@@ -51,7 +51,19 @@ LOCKED_PARAMS: dict[str, int] = {
     "ops_rw_p1": 3500000,
     "ops_rw_mix16": 30000000,
     "ops_evict_p16": 900000,
+    "server_cpus": "0-7",
+    "client_cpus": "8-15",
 }
+LOCKED_ARMS: dict[str, str] = {
+    "client": "8beaa165018716ca15106654d5fe3cebed58bac0",
+    "main": "6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb",
+    "main_null": "6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb",
+    "arm_a": "8cb03b50a5fca27950d24df04f5a3d22ed4fd826",
+    "arm_b": "56a0efafe26527c8d3dd295ee43740b1ef5af042",
+    "arm_c": "3371adc7fdf69e0b545831e91f56043c974a883f",
+}
+REQUIRED_BINARY_SHA_KEYS: tuple[str, ...] = ("client", "main", "arm_a", "arm_b", "arm_c")
+DISTINCT_SERVER_SHA_KEYS: tuple[str, ...] = ("main", "arm_a", "arm_b", "arm_c")
 
 
 def bca_ci95(
@@ -149,13 +161,47 @@ def _check_non_locked_params(
         mismatches.append(
             f"reps_per_block={reps_per_block}!={LOCKED_PARAMS['reps_per_block']}"
         )
-    params = (meta or {}).get("parameters")
-    if isinstance(params, dict):
+    if not isinstance(meta, dict) or not meta:
+        mismatches.append("missing campaign_meta.json provenance")
+        return mismatches
+
+    params = meta.get("parameters")
+    if not isinstance(params, dict):
+        mismatches.append("missing meta.parameters")
+    else:
         for key, locked_val in LOCKED_PARAMS.items():
-            if key in params and int(params[key]) != locked_val:
-                entry = f"{key}={params[key]}!={locked_val}"
-                if entry not in mismatches:
-                    mismatches.append(entry)
+            if key not in params:
+                mismatches.append(f"missing parameter {key}")
+            elif isinstance(locked_val, int):
+                if int(params[key]) != locked_val:
+                    entry = f"{key}={params[key]}!={locked_val}"
+                    if entry not in mismatches:
+                        mismatches.append(entry)
+            elif str(params[key]) != locked_val:
+                mismatches.append(f"{key}={params[key]!r}!={locked_val!r}")
+
+    arms = meta.get("arms")
+    if not isinstance(arms, dict):
+        mismatches.append("missing meta.arms")
+    else:
+        for arm_key, expected_sha in LOCKED_ARMS.items():
+            got = arms.get(arm_key)
+            if got != expected_sha:
+                mismatches.append(f"arm.{arm_key}={got!r}!={expected_sha!r}")
+
+    bin_shas = meta.get("binary_sha256")
+    if not isinstance(bin_shas, dict):
+        mismatches.append("missing meta.binary_sha256")
+    else:
+        for k in REQUIRED_BINARY_SHA_KEYS:
+            val = bin_shas.get(k)
+            if not isinstance(val, str) or not val.strip():
+                mismatches.append(f"missing binary_sha256.{k}")
+        srv_digests = [bin_shas.get(k) for k in DISTINCT_SERVER_SHA_KEYS if bin_shas.get(k)]
+        if len(srv_digests) == len(DISTINCT_SERVER_SHA_KEYS) and len(set(srv_digests)) != len(
+            DISTINCT_SERVER_SHA_KEYS
+        ):
+            mismatches.append("duplicate server binary_sha256 across distinct arms")
     return mismatches
 
 

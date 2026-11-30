@@ -113,6 +113,18 @@ class AnalyzePr105DiagTests(unittest.TestCase):
             self.assertEqual(rep["verdicts"]["H3"]["verdict"], "FALSIFIED")
             self.assertEqual(rep["verdicts"]["H4"]["verdict"], "MANUAL_PERF_DIFF")
 
+    def test_dirty_host_snapshot_forces_unrun(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_fixture(tmp)
+            rep = ad.analyze_diag(
+                tmp,
+                pmu_available=False,
+                arms={"p105": "bf478ef"},
+                meta={"host_snapshots_summary": {"dirty_count": 1}},
+            )
+            self.assertEqual(rep["status"], "UNRUN")
+            self.assertTrue(any("dirty host snapshots" in e for e in rep["errors"]))
+
     def test_missing_strace_fails_loud_unrun(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _write_fixture(tmp, omit_strace=True)
