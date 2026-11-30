@@ -1,0 +1,541 @@
+#!/usr/bin/env bash
+# Single-instance EC2 speed campaign for #84 AOF page-cache flush ablation vs main (6ccbb2a):
+#   - Shared client: 8beaa16 (merged PR #109 on main)
+#   - Server arms (all based on main 6ccbb2a):
+#       main      = 6ccbb2a (origin/main: PR #105 Option D + PR #118 fsync=no tick)
+#       main_null = 6ccbb2a (identical main binary, independent interleaved null arm)
+#       arm_a     = 8cb03b5 (UNSHIPPABLE reply-path write(2) no-op upper bound)
+#       arm_b     = 56a0efa (c9fb0fd on 6ccbb2a minus Option B)
+#       arm_c     = 3371adc (arm_b + writer target = max_seq only)
+#
+# Pre-registration: results/phase4/aof_ablation_prereg.md
+# Analyzer:         scripts/analyze_aof_ablation.py
+#
+# Usage:
+#   scripts/bench_aof_ablation.sh [options]
+#     --dry-run                    Validate config and print execution plan; launch nothing
+#     --server-cpus <list>         CPU list for server arm (default: 0-7)
+#     --client-cpus <list>         CPU list for client driver (default: 8-15)
+#     --aof-dir <path>             Directory on a real block device for AOF files
+#     --volume-info <text>         Block device IOPS/throughput description
+#     --blocks <B>                 Interleaved arm-order blocks (default: 4)
+#     --reps-per-block <R>         Replicates per block per cell (default: 5; total = B*R = 20)
+#     --ops-rw-p16 <N>             Ops/rep for rw50 P=16 everysec/no (default: 7500000)
+#     --ops-rw-p1 <N>              Ops/rep for rw50 P=1 everysec/no (default: 3500000)
+#     --ops-rw-mix16 <N>           Ops/rep for rw50_mix16 P=16 everysec (default: 30000000)
+#     --ops-evict-p16 <N>          Ops/rep for evict P=16 everysec (default: 900000)
+#     --n-keys <N>                 Key count for timed cells (default: 50000)
+#     --evict-maxmemory <B>        maxmemory bytes for evict_p16_everysec (default: 4194304)
+#     --min-free-gib <G>           Minimum free GiB required on AOF device (default: 20)
+#     --max-discards <D>           Max discarded blocks before aborting UNRUN (default: 2)
+#     --out-prefix <path>          Output prefix for .json and _artifacts/
+#                                  (default: results/quick/aof_ablation_bench)
+#     --allow-dirty                Permit running on a dirty git working tree (scratch only)
+
+set -euo pipefail
+export HOME="${HOME:-/root}"
+export PATH="$HOME/.cargo/bin:$PATH"
+
+DRY_RUN=0
+SERVER_CPUS="0-7"
+CLIENT_CPUS="8-15"
+AOF_DIR=""
+VOLUME_INFO="gp3 3000 IOPS 125 MiB/s baseline"
+BLOCKS=4
+REPS_PER_BLOCK=5
+OPS_RW_P16=7500000
+OPS_RW_P1=3500000
+OPS_RW_MIX16=30000000
+OPS_EVICT_P16=900000
+N_KEYS=50000
+EVICT_MAXMEMORY=4194304
+MIN_FREE_GIB=20
+MAX_DISCARDS=2
+OUT_PREFIX="results/quick/aof_ablation_bench"
+ALLOW_DIRTY=0
+
+CLIENT_SHA="8beaa165018716ca15106654d5fe3cebed58bac0"
+MAIN_SHA="6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb"
+ARM_A_SHA="8cb03b50a5fca27950d24df04f5a3d22ed4fd826"
+ARM_B_SHA="56a0efafe26527c8d3dd295ee43740b1ef5af042"
+ARM_C_SHA="3371adc7fdf69e0b545831e91f56043c974a883f"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --dry-run) DRY_RUN=1; shift ;;
+    --server-cpus) SERVER_CPUS="$2"; shift 2 ;;
+    --client-cpus) CLIENT_CPUS="$2"; shift 2 ;;
+    --aof-dir) AOF_DIR="$2"; shift 2 ;;
+    --volume-info) VOLUME_INFO="$2"; shift 2 ;;
+    --blocks) BLOCKS="$2"; shift 2 ;;
+    --reps-per-block) REPS_PER_BLOCK="$2"; shift 2 ;;
+    --ops-rw-p16) OPS_RW_P16="$2"; shift 2 ;;
+    --ops-rw-p1) OPS_RW_P1="$2"; shift 2 ;;
+    --ops-rw-mix16) OPS_RW_MIX16="$2"; shift 2 ;;
+    --ops-evict-p16) OPS_EVICT_P16="$2"; shift 2 ;;
+    --n-keys) N_KEYS="$2"; shift 2 ;;
+    --evict-maxmemory) EVICT_MAXMEMORY="$2"; shift 2 ;;
+    --min-free-gib) MIN_FREE_GIB="$2"; shift 2 ;;
+    --max-discards) MAX_DISCARDS="$2"; shift 2 ;;
+    --out-prefix) OUT_PREFIX="$2"; shift 2 ;;
+    --allow-dirty) ALLOW_DIRTY=1; shift ;;
+    *) echo "Unknown argument: $1" >&2; exit 2 ;;
+  esac
+done
+
+if [[ "$BLOCKS" -lt 2 ]]; then
+  echo "ERROR: --blocks must be >= 2 (paired block t CI requires df >= 1)." >&2
+  exit 2
+fi
+if [[ "$REPS_PER_BLOCK" -lt 2 ]]; then
+  echo "ERROR: --reps-per-block must be >= 2." >&2
+  exit 2
+fi
+
+REPO_ROOT="$(git rev-parse --show-toplevel)"
+cd "$REPO_ROOT"
+
+if [[ "$OUT_PREFIX" != /* ]]; then
+  OUT_PREFIX="$REPO_ROOT/$OUT_PREFIX"
+fi
+ART_DIR="${OUT_PREFIX}_artifacts"
+
+# Verify all required pinned SHAs exist locally.
+for sha in "$CLIENT_SHA" "$MAIN_SHA" "$ARM_A_SHA" "$ARM_B_SHA" "$ARM_C_SHA"; do
+  git rev-parse --verify "${sha}^{commit}" >/dev/null
+done
+
+# 6 cells: cell_name|workload|pipeline|fsync_mode|ops|maxmemory|reader_conns
+CELL_SPECS=(
+  "rw50_p16_everysec|rw50|16|everysec|${OPS_RW_P16}|0|0"
+  "rw50_p16_no|rw50|16|no|${OPS_RW_P16}|0|0"
+  "rw50_p1_everysec|rw50|1|everysec|${OPS_RW_P1}|0|0"
+  "rw50_p1_no|rw50|1|no|${OPS_RW_P1}|0|0"
+  "rw50_mix16_p16_everysec|rw50|16|everysec|${OPS_RW_MIX16}|0|16"
+  "evict_p16_everysec|evict_steady|16|everysec|${OPS_EVICT_P16}|${EVICT_MAXMEMORY}|0"
+)
+
+block_arm_order() {
+  local b="$1"
+  case $((b % 5)) in
+    0) echo "main main_null arm_a arm_b arm_c" ;;
+    1) echo "arm_c main main_null arm_a arm_b" ;;
+    2) echo "arm_b arm_c main main_null arm_a" ;;
+    3) echo "arm_a arm_b arm_c main main_null" ;;
+    4) echo "main_null arm_a arm_b arm_c main" ;;
+  esac
+}
+
+if [[ "$DRY_RUN" -eq 1 ]]; then
+  echo "[dry-run] Campaign A (#84) AOF page-cache flush ablation"
+  echo "[dry-run] Pre-registration: results/phase4/aof_ablation_prereg.md"
+  echo "[dry-run] Pinned commits (all verified locally):"
+  echo "  client    = ${CLIENT_SHA}"
+  echo "  main      = ${MAIN_SHA}"
+  echo "  main_null = ${MAIN_SHA} (reuses main binary)"
+  echo "  arm_a     = ${ARM_A_SHA} (UNSHIPPABLE reply-path write(2) no-op)"
+  echo "  arm_b     = ${ARM_B_SHA} (minus Option B)"
+  echo "  arm_c     = ${ARM_C_SHA} (minus Option B + target=max_seq)"
+  echo "[dry-run] CPU pinning: server=${SERVER_CPUS}, client=${CLIENT_CPUS}"
+  echo "[dry-run] Blocks=${BLOCKS}, reps/block=${REPS_PER_BLOCK}, n_keys=${N_KEYS}, min_free_gib=${MIN_FREE_GIB}, max_discards=${MAX_DISCARDS}"
+  echo "[dry-run] Volume info: ${VOLUME_INFO}"
+  echo "[dry-run] Output prefix: ${OUT_PREFIX}"
+  echo "[dry-run] Cells (${#CELL_SPECS[@]}):"
+  for spec in "${CELL_SPECS[@]}"; do
+    echo "  - ${spec}"
+  done
+  echo "[dry-run] Block arm rotation:"
+  for ((b = 0; b < BLOCKS; b++)); do
+    echo "  block_${b} (seed_offset=$((b * REPS_PER_BLOCK))): $(block_arm_order "$b")"
+  done
+  echo "[dry-run] Post-run analyzer:"
+  echo "  python3 scripts/analyze_aof_ablation.py --raw-dir ${ART_DIR}/raw --blocks ${BLOCKS} --out-json ${OUT_PREFIX}.json"
+  echo "[dry-run] No binaries built, no servers started, no benchmarks executed."
+  exit 0
+fi
+
+mkdir -p "$(dirname "$OUT_PREFIX")" "$ART_DIR/raw" "$ART_DIR/logs" "$ART_DIR/discarded" "$ART_DIR/bins"
+
+ABORT_REASON=""
+REPORT_WRITTEN=0
+SERVER_PID=""
+
+write_unrun_fallback() {
+  local rc=$?
+  if [[ -n "$SERVER_PID" ]]; then
+    kill -KILL "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+  fi
+  if [[ "$REPORT_WRITTEN" -eq 0 ]]; then
+    local reason="${ABORT_REASON:-aborted early with exit code $rc}"
+    python3 - "$OUT_PREFIX" "$reason" "$CLIENT_SHA" "$MAIN_SHA" "$ARM_A_SHA" "$ARM_B_SHA" "$ARM_C_SHA" <<'PY'
+import json, sys
+out_prefix, reason, client_sha, main_sha, arm_a_sha, arm_b_sha, arm_c_sha = sys.argv[1:]
+payload = {
+    "status": "UNRUN",
+    "abort_reason": reason,
+    "arms": {
+        "client": client_sha,
+        "main": main_sha,
+        "main_null": main_sha,
+        "arm_a": arm_a_sha,
+        "arm_b": arm_b_sha,
+        "arm_c": arm_c_sha,
+    },
+}
+with open(f"{out_prefix}.json", "w", encoding="utf-8") as f:
+    json.dump(payload, f, indent=2)
+    f.write("\n")
+PY
+  fi
+}
+trap write_unrun_fallback EXIT
+
+if [[ -n "$(git status --porcelain)" ]]; then
+  if [[ "$ALLOW_DIRTY" -ne 1 ]]; then
+    ABORT_REASON="git working tree is dirty; commit or stash before running (or pass --allow-dirty for scratch)"
+    echo "ERROR: ${ABORT_REASON}" >&2
+    exit 1
+  fi
+fi
+
+if [[ -z "$AOF_DIR" ]]; then
+  AOF_DIR="$ART_DIR/aof"
+fi
+mkdir -p "$AOF_DIR"
+
+AOF_FSTYPE="$(df -T "$AOF_DIR" | awk 'NR==2 {print $2}')"
+if [[ "$AOF_FSTYPE" == "tmpfs" || "$AOF_FSTYPE" == "ramfs" ]]; then
+  ABORT_REASON="AOF directory $AOF_DIR is on $AOF_FSTYPE; real block device required"
+  echo "ERROR: ${ABORT_REASON}" >&2
+  exit 1
+fi
+
+check_free_gib() {
+  df -BG --output=avail "$AOF_DIR" | tail -n1 | tr -dc '0-9'
+}
+FREE_GIB="$(check_free_gib)"
+if [[ "$FREE_GIB" -lt "$MIN_FREE_GIB" ]]; then
+  ABORT_REASON="only ${FREE_GIB} GiB free on $AOF_DIR (minimum ${MIN_FREE_GIB} GiB required)"
+  echo "ERROR: ${ABORT_REASON}" >&2
+  exit 1
+fi
+
+build_bin() {
+  local name="$1"
+  local sha="$2"
+  local bin_name="$3"
+  local out_path="$4"
+  echo "[campaign] Building ${name} (${bin_name} @ ${sha:0:7})..."
+  local wt="$ART_DIR/wt_${name}"
+  local target_dir="$ART_DIR/cargo_target_${name}"
+  rm -rf "$wt" "$target_dir"
+  git worktree add --detach -q "$wt" "$sha"
+  (cd "$wt" && CARGO_TARGET_DIR="$target_dir" cargo build --release --locked --bin "$bin_name" >/dev/null)
+  cp "$target_dir/release/$bin_name" "$out_path"
+  rm -rf "$target_dir"
+  git worktree remove --force "$wt"
+}
+
+BIN_BENCH="$ART_DIR/bins/fair_comparative_bench"
+build_bin "client" "$CLIENT_SHA" "fair_comparative_bench" "$BIN_BENCH"
+build_bin "main" "$MAIN_SHA" "expanse-kv" "$ART_DIR/bins/expanse_main"
+build_bin "arm_a" "$ARM_A_SHA" "expanse-kv" "$ART_DIR/bins/expanse_arm_a"
+build_bin "arm_b" "$ARM_B_SHA" "expanse-kv" "$ART_DIR/bins/expanse_arm_b"
+build_bin "arm_c" "$ARM_C_SHA" "expanse-kv" "$ART_DIR/bins/expanse_arm_c"
+
+SHA_MAIN_BIN="$(sha256sum "$ART_DIR/bins/expanse_main" | awk '{print $1}')"
+SHA_ARM_A_BIN="$(sha256sum "$ART_DIR/bins/expanse_arm_a" | awk '{print $1}')"
+SHA_ARM_B_BIN="$(sha256sum "$ART_DIR/bins/expanse_arm_b" | awk '{print $1}')"
+SHA_ARM_C_BIN="$(sha256sum "$ART_DIR/bins/expanse_arm_c" | awk '{print $1}')"
+
+# Verify all four distinct server arm binaries have pairwise-distinct SHA-256 digests.
+python3 - "$SHA_MAIN_BIN" "$SHA_ARM_A_BIN" "$SHA_ARM_B_BIN" "$SHA_ARM_C_BIN" <<'PY'
+import sys
+names = ["main", "arm_a", "arm_b", "arm_c"]
+seen = {}
+for name, digest in zip(names, sys.argv[1:]):
+    if digest in seen:
+        sys.stderr.write(f"ERROR: arm {name} has identical binary SHA-256 to {seen[digest]} ({digest})\n")
+        sys.exit(1)
+    seen[digest] = name
+PY
+
+NPROC="$(nproc)"
+MAX_PRE_LOAD="$(awk -v n="$NPROC" 'BEGIN { printf "%.1f", n / 2.0 }')"
+IDLE_OK=0
+for _ in $(seq 1 18); do
+  LOAD_PRE="$(awk '{print $1}' /proc/loadavg)"
+  if awk -v l="$LOAD_PRE" -v m="$MAX_PRE_LOAD" 'BEGIN { exit !(l < m) }'; then
+    IDLE_OK=1
+    break
+  fi
+  echo "[campaign] Waiting for post-build load to settle: load=${LOAD_PRE} (target < ${MAX_PRE_LOAD})..."
+  sleep 5
+done
+if [[ "$IDLE_OK" -eq 0 ]]; then
+  ABORT_REASON="host loadavg ${LOAD_PRE} >= ${MAX_PRE_LOAD} after 90s post-build wait"
+  echo "ERROR: ${ABORT_REASON}" >&2
+  exit 1
+fi
+
+pin_cmd() {
+  local cpus="$1"; shift
+  if command -v taskset >/dev/null 2>&1; then
+    exec taskset -c "$cpus" "$@"
+  else
+    exec "$@"
+  fi
+}
+
+snapshot_host() {
+  local label="$1"
+  local ignore_pids="${2:-}"
+  local load_now free_now freq_khz gov top_out
+  load_now="$(awk '{print $1}' /proc/loadavg)"
+  free_now="$(check_free_gib)"
+  freq_khz="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0)"
+  gov="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
+  top_out="$(top -bn2 -d 0.2 2>/dev/null || true)"
+  python3 - "$label" "$load_now" "$free_now" "$MIN_FREE_GIB" "$freq_khz" "$gov" \
+    "$ignore_pids" "$$" "$ART_DIR/logs/host_snapshots.jsonl" "$top_out" <<'PY'
+import json, os, sys, time
+label, load_now, free_now, min_free, freq_khz, gov, ignore_s, self_pid_s, out_path, top_out = sys.argv[1:]
+ignore = {int(self_pid_s), os.getpid(), os.getppid()}
+for tok in ignore_s.split(","):
+    tok = tok.strip()
+    if tok.isdigit():
+        ignore.add(int(tok))
+sections = top_out.split("PID USER")
+rows_text = sections[-1] if len(sections) >= 2 else ""
+
+def is_kernel_thread(pid: int, cmd: str) -> bool:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return len(f.read()) == 0
+    except OSError:
+        return cmd.startswith("[") and cmd.endswith("]")
+
+foreign = []
+for line in rows_text.splitlines():
+    parts = line.split()
+    if len(parts) < 12 or not parts[0].isdigit():
+        continue
+    pid = int(parts[0])
+    try:
+        cpu = float(parts[8])
+    except ValueError:
+        continue
+    cmd = parts[11]
+    if pid in ignore or cmd == "top":
+        continue
+    if not is_kernel_thread(pid, cmd):
+        foreign.append({"pid": pid, "cpu_pct": cpu, "cmd": cmd})
+foreign.sort(key=lambda x: x["cpu_pct"], reverse=True)
+max_foreign = foreign[0]["cpu_pct"] if foreign else 0.0
+dirty_reason = None
+if int(free_now) < int(min_free):
+    dirty_reason = f"free_gib={free_now}<{min_free}"
+elif max_foreign > 50.0:
+    dirty_reason = f"foreign_cpu={max_foreign:.1f}%({foreign[0]['cmd']})"
+rec = {
+    "ts": time.time(),
+    "label": label,
+    "loadavg_1m": float(load_now),
+    "cpu0_freq_khz": int(freq_khz) if freq_khz.isdigit() else 0,
+    "governor": gov,
+    "free_gib": int(free_now),
+    "max_foreign_cpu_pct": max_foreign,
+    "foreign_top": foreign[:5],
+    "clean": dirty_reason is None,
+    "dirty_reason": dirty_reason,
+}
+with open(out_path, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\n")
+if dirty_reason is not None:
+    sys.stderr.write(f"[campaign] SNAPSHOT DIRTY ({label}): {dirty_reason}\n")
+    sys.exit(1)
+PY
+}
+
+stop_server() {
+  if [[ -n "$SERVER_PID" ]]; then
+    kill -INT "$SERVER_PID" 2>/dev/null || kill "$SERVER_PID" 2>/dev/null || true
+    for _ in $(seq 1 50); do
+      if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+        break
+      fi
+      sleep 0.1
+    done
+    kill -KILL "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" 2>/dev/null || true
+    SERVER_PID=""
+  fi
+}
+
+PORT=16395
+DISCARDS=0
+
+run_one_cell() {
+  local blk="$1"
+  local arm="$2"
+  local cell_name="$3"
+  local workload="$4"
+  local pipeline="$5"
+  local fsync_mode="$6"
+  local ops="$7"
+  local maxmemory="$8"
+  local reader_conns="$9"
+  local seed_offset="${10}"
+  local out_dir="${11}"
+
+  local bin_arm="$arm"
+  if [[ "$arm" == "main_null" ]]; then
+    bin_arm="main"
+  fi
+  local srv_bin="$ART_DIR/bins/expanse_${bin_arm}"
+  local aof_path="${AOF_DIR}/${arm}_b${blk}_${cell_name}.aof"
+  rm -f "$aof_path"
+
+  local srv_args=(serve --bind 127.0.0.1 --port "$PORT" --aof "$aof_path" --fsync "$fsync_mode")
+  if [[ "$maxmemory" != "0" ]]; then
+    srv_args+=(--maxmemory "$maxmemory" --eviction allkeys-lru)
+  fi
+
+  local srv_log="$ART_DIR/logs/srv_${arm}_b${blk}_${cell_name}.log"
+  pin_cmd "$SERVER_CPUS" "$srv_bin" "${srv_args[@]}" >"$srv_log" 2>&1 &
+  SERVER_PID=$!
+
+  local ready=0
+  for _ in $(seq 1 100); do
+    if ! kill -0 "$SERVER_PID" 2>/dev/null; then
+      break
+    fi
+    if python3 -c "import socket; s=socket.create_connection(('127.0.0.1', $PORT), 0.1); s.sendall(b'*1\r\n\$4\r\nPING\r\n'); d=s.recv(16); s.close(); assert d.startswith(b'+PONG')" 2>/dev/null && kill -0 "$SERVER_PID" 2>/dev/null; then
+      ready=1
+      break
+    fi
+    sleep 0.05
+  done
+  if [[ "$ready" -ne 1 ]]; then
+    stop_server
+    ABORT_REASON="server failed to start for ${arm}/b${blk}/${cell_name}"
+    echo "ERROR: ${ABORT_REASON}" >&2
+    return 2
+  fi
+
+  local dirty=0
+  if ! snapshot_host "${arm}_b${blk}_${cell_name}_pre" "$SERVER_PID"; then
+    dirty=1
+  fi
+
+  local out_json="$out_dir/${cell_name}.json"
+  local cli_err="$ART_DIR/logs/cli_${arm}_b${blk}_${cell_name}.err"
+  local cli_args=(
+    --host 127.0.0.1
+    --port "$PORT"
+    --workload "$workload"
+    --key-shape prefix37
+    --n-keys "$N_KEYS"
+    --value-bytes 64
+    --conns 32
+    --pipeline "$pipeline"
+    --total-ops "$ops"
+    --replicates "$REPS_PER_BLOCK"
+    --seed-offset "$seed_offset"
+  )
+  if [[ "$reader_conns" != "0" ]]; then
+    cli_args+=(--reader-conns "$reader_conns")
+  fi
+
+  pin_cmd "$CLIENT_CPUS" "$BIN_BENCH" "${cli_args[@]}" >"$out_json" 2>"$cli_err" &
+  local cli_pid=$!
+
+  sleep 0.5
+  if kill -0 "$cli_pid" 2>/dev/null; then
+    if ! snapshot_host "${arm}_b${blk}_${cell_name}_mid" "${SERVER_PID},${cli_pid}"; then
+      dirty=1
+    fi
+  fi
+
+  local cli_rc=0
+  wait "$cli_pid" || cli_rc=$?
+
+  if ! snapshot_host "${arm}_b${blk}_${cell_name}_post" "$SERVER_PID"; then
+    dirty=1
+  fi
+  stop_server
+
+  if [[ "$cli_rc" -ne 0 ]]; then
+    rm -f "$aof_path"
+    ABORT_REASON="client failed (rc=${cli_rc}) for ${arm}/b${blk}/${cell_name}"
+    echo "ERROR: ${ABORT_REASON}" >&2
+    return 2
+  fi
+
+  if [[ ! -f "$aof_path" ]]; then
+    ABORT_REASON="AOF file missing after run: $aof_path"
+    echo "ERROR: ${ABORT_REASON}" >&2
+    return 2
+  fi
+  local aof_bytes
+  aof_bytes="$(stat -c %s "$aof_path")"
+  rm -f "$aof_path"
+  if [[ "$aof_bytes" -le 0 ]]; then
+    ABORT_REASON="AOF file empty after run: $aof_path"
+    echo "ERROR: ${ABORT_REASON}" >&2
+    return 2
+  fi
+
+  return "$dirty"
+}
+
+for ((b = 0; b < BLOCKS; b++)); do
+  seed_offset=$((b * REPS_PER_BLOCK))
+  while true; do
+    block_dirty=0
+    order="$(block_arm_order "$b")"
+    echo "[campaign] Starting block ${b}/${BLOCKS} (seed_offset=${seed_offset}, order: ${order})"
+    for arm in $order; do
+      out_dir="$ART_DIR/raw/${arm}/block_${b}"
+      mkdir -p "$out_dir"
+      for spec in "${CELL_SPECS[@]}"; do
+        IFS='|' read -r cell_name workload pipeline fsync_mode ops maxmemory reader_conns <<<"$spec"
+        rc=0
+        run_one_cell "$b" "$arm" "$cell_name" "$workload" "$pipeline" "$fsync_mode" \
+          "$ops" "$maxmemory" "$reader_conns" "$seed_offset" "$out_dir" || rc=$?
+        if [[ "$rc" -eq 2 ]]; then
+          exit 1
+        elif [[ "$rc" -eq 1 ]]; then
+          block_dirty=1
+        fi
+      done
+    done
+    if [[ "$block_dirty" -eq 0 ]]; then
+      break
+    fi
+    DISCARDS=$((DISCARDS + 1))
+    echo "[campaign] Discarding dirty block ${b} (discard ${DISCARDS}/${MAX_DISCARDS})" >&2
+    mkdir -p "$ART_DIR/discarded/block_${b}_d${DISCARDS}"
+    for arm in main main_null arm_a arm_b arm_c; do
+      if [[ -d "$ART_DIR/raw/${arm}/block_${b}" ]]; then
+        mv "$ART_DIR/raw/${arm}/block_${b}" "$ART_DIR/discarded/block_${b}_d${DISCARDS}/${arm}"
+      fi
+    done
+    if [[ "$DISCARDS" -gt "$MAX_DISCARDS" ]]; then
+      ABORT_REASON="exceeded max_discards (${MAX_DISCARDS}) at block ${b}"
+      echo "ERROR: ${ABORT_REASON}" >&2
+      exit 1
+    fi
+  done
+done
+
+echo "[campaign] Running fail-loud analyzer scripts/analyze_aof_ablation.py..."
+ANALYZER_RC=0
+python3 "$REPO_ROOT/scripts/analyze_aof_ablation.py" \
+  --raw-dir "$ART_DIR/raw" \
+  --blocks "$BLOCKS" \
+  --out-json "${OUT_PREFIX}.json" || ANALYZER_RC=$?
+REPORT_WRITTEN=1
+exit "$ANALYZER_RC"
