@@ -5,7 +5,7 @@
 #   - Server arms:
 #       base  = da86de5 (origin/main, includes PR #113 cursors + PR #103 fmix64)
 #       p105  = c448b1c (redesigned PR #105: Option D concurrent eviction)
-#       combo = d8de754 (feat/pr105-plus-pr106-combo: PR #105 Option D + PR #106 batch flush)
+#       combo = c9fb0fd (feat/pr105-plus-pr106-combo: PR #105 Option D + PR #106 batch flush)
 #
 # Pre-registration: results/phase4/pr105_optd_combo_prereg.md
 #
@@ -498,13 +498,16 @@ if errs != 0 or oom != 0 or other != 0:
 qps_mean = float(data["qps_mean"])
 if qps_mean <= 0:
     raise SystemExit(f"invalid qps_mean={qps_mean} in {out_json}")
+cs = data.get("checksum")
+if not isinstance(cs, int) or isinstance(cs, bool) or cs <= 0:
+    raise SystemExit(f"missing or invalid checksum={cs!r} in {out_json}")
 meta = {
     "aof_bytes": int(aof_bytes_s),
     "fsync_mode": fsync_mode,
     "n_keys": int(n_keys_s),
     "requested_ops_per_rep": int(ops_s),
     "total_sets_executed": int(data.get("total_sets_executed", 0)),
-    "checksum": data.get("checksum", data.get("reply_length_sum")),
+    "checksum": cs,
 }
 if fsync_mode != "off" and meta["total_sets_executed"] >= 0:
     denom = meta["total_sets_executed"] + meta["n_keys"]
@@ -732,17 +735,25 @@ def load_arm_cell(sub_id, arm, cell_name):
             d = json.load(f)
         with open(mp) as f:
             m = json.load(f)
-        reps_q = d.get("replicates_qps", [d["qps_mean"]])
+        reps_q = d.get("replicates_qps")
+        reps_p = d.get("replicates_p99_us")
+        if not reps_q or not reps_p:
+            return None
+        cs = d.get("checksum", m.get("checksum"))
+        if not isinstance(cs, int) or isinstance(cs, bool) or cs <= 0:
+            return None
+        conns = int(d.get("conns", 32))
+        pipe = int(d.get("pipeline", 1))
+        raw_ops = int(d.get("total_ops", m.get("requested_ops_per_rep", 0)))
+        eff_ops = max(pipe, raw_ops // conns) // pipe * pipe * conns
         qps_all.extend(reps_q)
+        p99_all.extend([float(x) for x in reps_p])
+        win_secs.extend([(eff_ops / float(q)) if float(q) > 0 else 0.0 for q in reps_q])
         block_means.append(sum(reps_q) / len(reps_q))
-        p99_all.append(float(d.get("batch_p99_us_mean", 0.0)))
         err_total += int(d.get("error_replies", 0))
-        checksums.append(m.get("checksum"))
+        checksums.append(cs)
         if m.get("aof_bytes_per_set") is not None:
             aof_bps.append(float(m["aof_bytes_per_set"]))
-        req_ops = int(m.get("requested_ops_per_rep", 0))
-        if req_ops > 0 and float(d["qps_mean"]) > 0:
-            win_secs.append(req_ops / float(d["qps_mean"]))
         if "replicates_reader_qps" in d and d["replicates_reader_qps"] and float(d.get("reader_qps_mean", 0.0)) > 0:
             rq = d["replicates_reader_qps"]
             wq = d["replicates_writer_qps"]
@@ -750,17 +761,19 @@ def load_arm_cell(sub_id, arm, cell_name):
             writer_qps_all.extend(wq)
             reader_block_means.append(sum(rq) / len(rq))
             writer_block_means.append(sum(wq) / len(wq))
-            reader_p99_all.append(float(d.get("reader_p99_us_mean", 0.0)))
-            writer_p99_all.append(float(d.get("writer_p99_us_mean", 0.0)))
-            overlap_all.append(float(d.get("overlap_ratio_mean", 0.0)))
+            reader_p99_all.extend([float(x) for x in d.get("replicates_reader_p99_us", [d.get("reader_p99_us_mean", 0.0)])])
+            writer_p99_all.extend([float(x) for x in d.get("replicates_writer_p99_us", [d.get("writer_p99_us_mean", 0.0)])])
+            overlap_all.extend([float(x) for x in d.get("replicates_overlap_ratio", [d.get("overlap_ratio_mean", 0.0)])])
     out = {
         "qps_mean": sum(qps_all) / len(qps_all),
         "qps_per_rep": qps_all,
         "block_means": block_means,
         "p99_us_mean": sum(p99_all) / len(p99_all),
+        "p99_us_per_rep": p99_all,
         "error_replies": err_total,
         "checksums": checksums,
         "aof_bytes_per_set_mean": (sum(aof_bps) / len(aof_bps)) if aof_bps else 0.0,
+        "window_sec_per_rep": win_secs,
         "window_sec_min": min(win_secs) if win_secs else 0.0,
         "window_sec_mean": (sum(win_secs) / len(win_secs)) if win_secs else 0.0,
     }
@@ -772,9 +785,17 @@ def load_arm_cell(sub_id, arm, cell_name):
         out["reader_block_means"] = reader_block_means
         out["writer_block_means"] = writer_block_means
         out["reader_p99_us_mean"] = sum(reader_p99_all) / len(reader_p99_all)
+        out["reader_p99_us_per_rep"] = reader_p99_all
         out["writer_p99_us_mean"] = sum(writer_p99_all) / len(writer_p99_all)
+        out["writer_p99_us_per_rep"] = writer_p99_all
         out["overlap_ratio_mean"] = sum(overlap_all) / len(overlap_all)
     return out
+
+def valid_checksums(cs_list):
+    return (
+        len(cs_list) == blocks
+        and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in cs_list)
+    )
 
 def summarize_3arm(sub_id, cells, arm_a, arm_b, arm_c):
     res = {}
@@ -786,6 +807,10 @@ def summarize_3arm(sub_id, cells, arm_a, arm_b, arm_c):
         if da is None or db is None or dc is None:
             ok = False
             res[cell_name] = {"status": "UNRUN"}
+            continue
+        if not (valid_checksums(da["checksums"]) and valid_checksums(db["checksums"]) and valid_checksums(dc["checksums"])):
+            ok = False
+            res[cell_name] = {"status": "UNRUN", "checksum_status": "INVALID_CHECKSUM"}
             continue
         cs = "EXACT_MATCH" if (da["checksums"] == db["checksums"] == dc["checksums"]) else "MISMATCH"
         if cs == "MISMATCH":
@@ -823,6 +848,10 @@ def summarize_2arm(sub_id, cells, arm_a, arm_b):
             res[cell_name] = {"status": "UNRUN"}
             continue
         if comparable:
+            if not (valid_checksums(da["checksums"]) and valid_checksums(db["checksums"])):
+                ok = False
+                res[cell_name] = {"status": "UNRUN", "checksum_status": "INVALID_CHECKSUM"}
+                continue
             cs = "EXACT_MATCH" if da["checksums"] == db["checksums"] else "MISMATCH"
             if cs == "MISMATCH":
                 ok = False

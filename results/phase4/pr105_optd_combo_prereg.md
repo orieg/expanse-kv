@@ -96,7 +96,10 @@ No blocking throughput floor is pre-set (`AGENTS.md` §5); all comparisons are r
 1. **Redesigned PR `#105` (`p105` vs `base`):**
    - Full-cache `evict_steady` (`everysec` and `no`): `p105` achieves **`~0.70–0.85x`** of `base` (unmeasured prediction), with batch p99 near `base`.
    - `evict_p16_always` and `evict_p1_always`: `p105` is not slower than **`0.95x`** of `base` (unmeasured prediction; subject to the `gp3` volume IOPS cap caveat).
-   - `evict_nopressure_p16_everysec` and AOF-`off` controls (`evict_p16_off`, `evict_p1_off`): `p105` is near **`1.00x`** of `base` (unmeasured prediction).
-2. **Combined PR `#105` + `#106` (`combo` vs `base`):**
+   - `evict_nopressure_p16_everysec`: `p105` is near **`1.00x`** of `base` (unmeasured prediction), directly testing the `aof_cond.notify_all()` waiter-gate fix against the earlier `c06c5eb` regression (`0.875x` `[0.866, 0.884]` in `results/phase4/pr103_105_106_bench.md`).
+   - AOF-`off` controls (`evict_p16_off`, `evict_p1_off`): `p105` is near **`1.00x`** of `base` (unmeasured prediction), testing the `track_evictions` `AtomicBool` fast path against the earlier `c06c5eb` `0.968x`/`0.975x`.
+2. **Combined PR `#105` + `#106` (`combo` vs `base` and `combo` vs `p105`):**
+   - Full-cache `evict_steady` at `P=16` (`evict_p16_everysec` and `evict_p16_no`): `combo` achieves **`~0.65–0.80x`** of `base` and **`~0.90–1.00x`** of `p105` (unmeasured predictions; per-pipeline batch flush adds small overhead at `P=16` while preserving zero acknowledged write loss across `SIGKILL`).
    - On `rw50_p16_everysec` and `rw50_p16_no`: `combo` achieves **`~0.75x`** of `base` or better (unmeasured prediction).
+   - On `rw50_p1_everysec` and `rw50_p1_no`: `combo` achieves **`~0.85–0.90x`** of `base` (unmeasured prediction, tracking PR `#106`'s measured `0.882x`/`0.858x` at `P=1`).
 3. **Honest refutation:** Any prediction contradicted by the measured 4-block `t` 95% intervals is reported as refuted rather than adjusted post-hoc.
