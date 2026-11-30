@@ -1,0 +1,9 @@
+{
+  "aof_bytes": 2886796544,
+  "fsync_mode": "no",
+  "n_keys": 50000,
+  "requested_ops_per_rep": 7500000,
+  "total_sets_executed": 22503098,
+  "checksum": 1293500435,
+  "aof_bytes_per_set": 128.0
+}
