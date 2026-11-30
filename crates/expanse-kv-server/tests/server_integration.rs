@@ -1688,11 +1688,32 @@ impl SubprocessGuard {
     }
 
     fn format_diagnostics(&mut self, set_index: Option<u32>, detail: &str) -> String {
-        let status_desc = match self.child.try_wait() {
-            Ok(Some(status)) => format!("exited ({status})"),
-            Ok(None) => "still running".to_string(),
-            Err(e) => format!("try_wait error ({e})"),
+        self.format_diagnostics_with_grace(set_index, detail, std::time::Duration::from_secs(1))
+    }
+
+    fn format_diagnostics_with_grace(
+        &mut self,
+        set_index: Option<u32>,
+        detail: &str,
+        grace: std::time::Duration,
+    ) -> String {
+        // Failure-path-only bounded grace poll: a crashing server can close its
+        // TCP socket microseconds before the kernel reaps the process, so a
+        // single immediate try_wait() can falsely report "still running".
+        let deadline = std::time::Instant::now() + grace;
+        let status_desc = loop {
+            match self.child.try_wait() {
+                Ok(Some(status)) => break format!("exited ({status})"),
+                Ok(None) => {
+                    if std::time::Instant::now() >= deadline {
+                        break format!("still running after {}ms", grace.as_millis());
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                Err(e) => break format!("try_wait error ({e})"),
+            }
         };
+        // Read stderr after the poll so late-flushed crash lines are captured.
         let tail = self.stderr_tail(4096);
         format!(
             "{detail} [policy={}, set_index={set_index:?}, port={}, child_status={status_desc}, stderr_tail={tail:?}]",
@@ -1787,6 +1808,50 @@ fn subprocess_guard_reports_early_exit_status_and_stderr_line() {
     assert!(
         msg.contains(bad_flag),
         "diagnostic missing child stderr line containing {bad_flag:?}: {msg}"
+    );
+
+    drop(guard);
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn subprocess_guard_waits_for_delayed_child_exit_in_diagnostics() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-guard-delayed-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let stderr_path = tmp_dir.join("delayed_exit.stderr");
+
+    let mut guard = SubprocessGuard::spawn(
+        "sh",
+        &["-c", "sleep 0.15; echo delayed-crash-marker >&2; exit 77"],
+        stderr_path,
+        12346,
+        "always",
+    );
+
+    // Call format_diagnostics immediately without waiting on the child first:
+    // with the 1 s failure-path grace poll, the delayed exit and stderr line
+    // must both be captured (without the grace poll, try_wait() races and
+    // reports "still running").
+    let msg = guard.format_diagnostics(Some(3), "unexpected EOF while reading RESP frame");
+    assert!(
+        msg.contains("child_status=exited ("),
+        "expected exited status after grace poll, got: {msg}"
+    );
+    assert!(
+        msg.contains("77"),
+        "expected exit code 77 in diagnostics, got: {msg}"
+    );
+    assert!(
+        msg.contains("delayed-crash-marker"),
+        "expected delayed stderr line in diagnostics, got: {msg}"
     );
 
     drop(guard);
