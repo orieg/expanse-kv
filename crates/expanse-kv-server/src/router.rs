@@ -830,16 +830,22 @@ impl ServerState {
                     && guard.faulted.is_none()
                 {
                     #[cfg(test)]
-                    if let Some(ref hook) = self.aof_io_fault_hook
-                        && let Err(e) = hook(AofIoOp::Sync, guard.writer.path(), &[])
-                    {
-                        let msg = format!("ERR AOF sync failed: {e}");
-                        guard.faulted = Some(msg);
-                        self.aof_faulted.store(true, Ordering::Release);
-                        return;
-                    }
-                    if let Err(e) = guard.writer.sync_if_dirty() {
-                        let msg = format!("ERR AOF sync failed: {e}");
+                    let injected = if let Some(ref hook) = self.aof_io_fault_hook {
+                        hook(AofIoOp::Sync, guard.writer.path(), &[])
+                            .map_err(|e| format!("ERR AOF sync failed: {e}"))
+                    } else {
+                        Ok(())
+                    };
+                    #[cfg(not(test))]
+                    let injected: Result<(), String> = Ok(());
+
+                    let res = injected.and_then(|()| {
+                        guard
+                            .writer
+                            .sync_if_dirty()
+                            .map_err(|e| format!("ERR AOF sync failed: {e}"))
+                    });
+                    if let Err(msg) = res {
                         guard.faulted = Some(msg);
                         self.aof_faulted.store(true, Ordering::Release);
                     }
@@ -851,16 +857,22 @@ impl ServerState {
                     && guard.writer.has_buffered_bytes()
                 {
                     #[cfg(test)]
-                    if let Some(ref hook) = self.aof_io_fault_hook
-                        && let Err(e) = hook(AofIoOp::Flush, guard.writer.path(), &[])
-                    {
-                        let msg = format!("ERR AOF flush failed: {e}");
-                        guard.faulted = Some(msg);
-                        self.aof_faulted.store(true, Ordering::Release);
-                        return;
-                    }
-                    if let Err(e) = guard.writer.flush_buffered_to_page_cache() {
-                        let msg = format!("ERR AOF flush failed: {e}");
+                    let injected = if let Some(ref hook) = self.aof_io_fault_hook {
+                        hook(AofIoOp::Flush, guard.writer.path(), &[])
+                            .map_err(|e| format!("ERR AOF flush failed: {e}"))
+                    } else {
+                        Ok(())
+                    };
+                    #[cfg(not(test))]
+                    let injected: Result<(), String> = Ok(());
+
+                    let res = injected.and_then(|()| {
+                        guard
+                            .writer
+                            .flush_buffered_to_page_cache()
+                            .map_err(|e| format!("ERR AOF flush failed: {e}"))
+                    });
+                    if let Err(msg) = res {
                         guard.faulted = Some(msg);
                         self.aof_faulted.store(true, Ordering::Release);
                     }
@@ -8856,6 +8868,55 @@ mod tests {
             let guard = always_state.aof.as_ref().unwrap().lock().unwrap();
             assert_eq!(guard.writer.flushes_total(), flushes_before);
             assert_eq!(guard.writer.syncs_total(), syncs_before);
+        }
+
+        // EverySec tick still calls sync_if_dirty (syncs_total += 1, clears dirty)
+        // and skips when clean.
+        let es_path = dir.join("everysec.aof");
+        let es_cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(es_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let es_state = ServerState::from_config(&es_cfg).unwrap();
+        let mut es_conn = ConnState::new(true);
+        let mut es_reader = es_state.engine.reader();
+        es_state.sync_aof_if_dirty();
+        {
+            let guard = es_state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.writer.syncs_total(), 0);
+            assert!(!guard.writer.is_dirty());
+        }
+        out.clear();
+        es_state.handle_command(
+            &[b"SET", b"ek", b"ev"],
+            &mut es_conn,
+            &mut es_reader,
+            &mut out,
+        );
+        assert_eq!(out, b"+OK\r\n");
+        es_state.sync_aof_if_dirty();
+        {
+            let guard = es_state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(
+                guard.writer.syncs_total(),
+                1,
+                "EverySec tick must call sync_data"
+            );
+            assert!(
+                !guard.writer.is_dirty(),
+                "EverySec tick must clear dirty after sync_data"
+            );
+        }
+        es_state.sync_aof_if_dirty();
+        {
+            let guard = es_state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(
+                guard.writer.syncs_total(),
+                1,
+                "idle EverySec tick on clean writer must not re-sync"
+            );
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
