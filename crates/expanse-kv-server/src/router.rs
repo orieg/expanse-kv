@@ -9983,4 +9983,168 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn aof_combo_slow_path_fallback_and_direct_post_evict_error_track_pending_aof() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        // Part 1: Large-value fallback (`dispatch_with_eviction_slow_path`) +
+        // Flush fault MUST rewrite the fallback `+OK` reply to `-ERR AOF append failed`.
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "expanse-kv-combo-fb-fault-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let aof_path = dir.join("fb_fault.aof");
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::EverySec,
+                engine: EngineConfig {
+                    max_memory: 32 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let mut state = ServerState::from_config(&cfg).unwrap();
+            let fail_flush = Arc::new(AtomicBool::new(false));
+            let fail_hook = Arc::clone(&fail_flush);
+            state.aof_io_fault_hook = Some(Arc::new(move |op, _, _| {
+                if op == AofIoOp::Flush && fail_hook.load(Ordering::Acquire) {
+                    return Err("injected slow-path flush failure".to_string());
+                }
+                Ok(())
+            }));
+
+            let mut conn = ConnState::new(true);
+            let mut reader = state.engine.reader();
+            let val = vec![b'x'; 512];
+            for i in 0..58u32 {
+                let k = format!("fb:{i:03}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            }
+            let big = vec![b'L'; 20 * 1024];
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", b"zz:big:1", &big]),
+                b"+OK\r\n"
+            );
+
+            // Next SET hits `dispatch_with_eviction_slow_path` and buffers `+OK\r\n`.
+            let slow_before = state.aof_eviction_slow_path_total.load(Ordering::Relaxed);
+            let mut out = Vec::new();
+            conn.pending_aof_replies.clear();
+            state.handle_command(
+                &[b"SET", b"zz:big:2", &val],
+                &mut conn,
+                &mut reader,
+                &mut out,
+            );
+            assert!(
+                state.aof_eviction_slow_path_total.load(Ordering::Relaxed) > slow_before,
+                "expected large-value SET to enter dispatch_with_eviction_slow_path"
+            );
+            assert_eq!(out, b"+OK\r\n");
+            assert_eq!(
+                conn.pending_aof_replies.len(),
+                1,
+                "slow-path commit must record PendingAofReply"
+            );
+
+            fail_flush.store(true, Ordering::Release);
+            state.finalize_batch_aof(&mut conn, &mut out);
+            assert!(state.aof_faulted.load(Ordering::Acquire));
+            assert!(
+                out.starts_with(b"-ERR AOF append failed"),
+                "slow-path +OK must be rewritten to -ERR on flush fault, got {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // Part 2: Non-SET command in `dispatch_direct` (`HSET` on a string key)
+        // that triggers concurrent eviction (buffering a victim DEL) and then
+        // fails with `-WRONGTYPE` MUST still record the buffered DEL token in
+        // `conn.pending_aof_replies` so `finalize_batch_aof` flushes it (and
+        // latches `aof_faulted` on flush fault while preserving `-WRONGTYPE`).
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "expanse-kv-combo-dir-del-{}-{}",
+                std::process::id(),
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+            std::fs::create_dir_all(&dir).unwrap();
+            let aof_path = dir.join("dir_del.aof");
+            let cfg = ServerConfig {
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::EverySec,
+                engine: EngineConfig {
+                    max_memory: 2048,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 1,
+                },
+                ..ServerConfig::default()
+            };
+            let mut state = ServerState::from_config(&cfg).unwrap();
+            let fail_flush = Arc::new(AtomicBool::new(false));
+            let fail_hook = Arc::clone(&fail_flush);
+            state.aof_io_fault_hook = Some(Arc::new(move |op, _, _| {
+                if op == AofIoOp::Flush && fail_hook.load(Ordering::Acquire) {
+                    return Err("injected direct-del flush failure".to_string());
+                }
+                Ok(())
+            }));
+
+            let mut conn = ConnState::new(true);
+            let mut reader = state.engine.reader();
+            let val = vec![b's'; 512];
+            for i in 0..5u32 {
+                let k = format!("ds:{i}").into_bytes();
+                assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+            }
+            assert!(state.engine.mem_used() > state.engine.max_memory());
+            // Target a live string key (ds:4) with HSET -> triggers concurrent
+            // eviction of an older victim, then returns -WRONGTYPE.
+            let conc_before = state.aof_eviction_concurrent_total.load(Ordering::Relaxed);
+            let mut out = Vec::new();
+            conn.pending_aof_replies.clear();
+            state.handle_command(
+                &[b"HSET", b"ds:4", b"f1", b"v1"],
+                &mut conn,
+                &mut reader,
+                &mut out,
+            );
+            assert!(
+                state.aof_eviction_concurrent_total.load(Ordering::Relaxed) > conc_before,
+                "HSET must have triggered concurrent eviction"
+            );
+            assert!(out.starts_with(b"-WRONGTYPE"));
+            assert_eq!(
+                conn.pending_aof_replies.len(),
+                1,
+                "dispatch_direct must track buffered victim DEL token even when causing command errored"
+            );
+
+            fail_flush.store(true, Ordering::Release);
+            state.finalize_batch_aof(&mut conn, &mut out);
+            assert!(state.aof_faulted.load(Ordering::Acquire));
+            // Per PR #106 already-errored-reply rule, `-WRONGTYPE` stays verbatim.
+            assert!(
+                out.starts_with(b"-WRONGTYPE"),
+                "already-errored -WRONGTYPE reply must stay verbatim on flush fault, got {:?}",
+                String::from_utf8_lossy(&out)
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
 }
