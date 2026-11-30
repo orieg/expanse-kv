@@ -198,18 +198,49 @@ impl AofWriter {
         Ok(())
     }
 
+    /// Flushes buffered frames from the user-space `BufWriter` to the OS page
+    /// cache (`write(2)`) without calling `sync_data()`.
+    ///
+    /// Used for reader-triggered visibility flushes so pure readers never
+    /// incur inline `fsync` latency.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on flush failure.
+    pub fn flush_to_page_cache(&mut self) -> Result<(), AofError> {
+        self.flush_buffered_to_page_cache()
+    }
+
+    /// Calls `sync_data()` on the underlying file descriptor **without**
+    /// flushing any un-flushed bytes still sitting in `BufWriter`.
+    ///
+    /// Used during clean shutdown after an AOF fault has latched so earlier
+    /// acknowledged writes already in the OS page cache are synced to disk
+    /// without pushing post-fault buffered bytes.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on sync failure.
+    pub fn sync_data_only(&mut self) -> Result<(), AofError> {
+        self.writer.get_ref().sync_data()?;
+        self.last_sync = Instant::now();
+        self.dirty = false;
+        Ok(())
+    }
+
     /// Applies the configured [`FsyncPolicy`] to buffered writes.
     ///
-    /// Under [`FsyncPolicy::Always`], flushes the buffer and calls
-    /// [`File::sync_data`] before returning.
+    /// Flushes buffered frames to the OS page cache (`write(2)`) under all
+    /// policies before returning so acknowledged writes survive process
+    /// `SIGKILL`. Under [`FsyncPolicy::Always`], also calls [`File::sync_data`]
+    /// on every call; under [`FsyncPolicy::EverySec`], calls
+    /// [`File::sync_data`] at most once per second.
     ///
     /// # Errors
     /// Returns [`AofError::Io`] on flush or fsync failure.
     pub fn apply_fsync_policy(&mut self) -> Result<(), AofError> {
+        self.writer.flush()?;
+        self.flushes_total += 1;
         match self.policy {
             FsyncPolicy::Always => {
-                self.writer.flush()?;
-                self.flushes_total += 1;
                 self.writer.get_ref().sync_data()?;
                 self.syncs_total += 1;
                 self.last_sync = Instant::now();
@@ -219,15 +250,15 @@ impl AofWriter {
                 if (self.commands_appended & 4095) == 0
                     && self.last_sync.elapsed() >= Duration::from_secs(1)
                 {
-                    self.writer.flush()?;
-                    self.flushes_total += 1;
                     self.writer.get_ref().sync_data()?;
                     self.syncs_total += 1;
                     self.last_sync = Instant::now();
                     self.dirty = false;
                 }
             }
-            FsyncPolicy::No => {}
+            FsyncPolicy::No => {
+                self.dirty = false;
+            }
         }
         Ok(())
     }
@@ -261,10 +292,10 @@ impl AofWriter {
             self.bytes_appended += self.scratch.len() as u64;
             self.dirty = true;
         }
+        self.writer.flush()?;
+        self.flushes_total += 1;
         match self.policy {
             FsyncPolicy::Always => {
-                self.writer.flush()?;
-                self.flushes_total += 1;
                 self.writer.get_ref().sync_data()?;
                 self.syncs_total += 1;
                 self.last_sync = Instant::now();
@@ -272,15 +303,15 @@ impl AofWriter {
             }
             FsyncPolicy::EverySec => {
                 if self.last_sync.elapsed() >= Duration::from_secs(1) {
-                    self.writer.flush()?;
-                    self.flushes_total += 1;
                     self.writer.get_ref().sync_data()?;
                     self.syncs_total += 1;
                     self.last_sync = Instant::now();
                     self.dirty = false;
                 }
             }
-            FsyncPolicy::No => {}
+            FsyncPolicy::No => {
+                self.dirty = false;
+            }
         }
         Ok(())
     }
@@ -1153,8 +1184,10 @@ mod tests {
         assert_eq!(w.flushes_total(), 0);
         assert_eq!(w.syncs_total(), 0);
 
-        // Small write sits in BufWriter until flushed.
-        w.append(&[b"SET", b"idle_k", b"idle_v"]).unwrap();
+        // Small buffered write sits in BufWriter until flushed.
+        let mut raw = Vec::new();
+        encode_aof_command(&[b"SET", b"idle_k", b"idle_v"], &mut raw);
+        w.append_raw_buffered(&raw).unwrap();
         assert!(w.has_buffered_bytes());
         assert!(w.is_dirty());
         assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);

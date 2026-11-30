@@ -229,6 +229,20 @@ type AofIoFaultHook =
 #[cfg(test)]
 type AofEvictAfterPeekHook = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+/// Tracks a buffered, not-yet-flushed AOF write's reply byte range in a
+/// connection's outbound `write_buf` so [`ServerState::finalize_batch_aof`]
+/// can flush once per pipeline batch and conservatively rewrite any
+/// un-flushed write replies to `-ERR AOF append failed: ...` on I/O error.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingAofReply {
+    /// Start byte offset of this command's reply in `write_buf`.
+    pub reply_start: usize,
+    /// Exclusive end byte offset of this command's reply in `write_buf`.
+    pub reply_end: usize,
+    /// 1-based global AOF sequence token assigned to this write (`seq + 1`).
+    pub seq_token: u64,
+}
+
 const AOF_FAULTED_ERR: &[u8] = b"ERR AOF is in error state; run BGREWRITEAOF to recover";
 
 /// Maximum keys per chunked `DEL` AOF frame emitted for eviction deletes so a
@@ -381,6 +395,10 @@ enum AofLogMode<'a> {
 pub struct AofCommitState {
     writer: AofWriter,
     next_emit_seq: u64,
+    /// 1-based high-water mark of sequence slots whose frames have been
+    /// flushed from `BufWriter` to the OS page cache (or superseded by a
+    /// synced `BGREWRITEAOF`).
+    flushed_seq: u64,
     pending: BTreeMap<u64, Option<(Vec<u8>, u64, bool)>>,
     waiter_results: BTreeMap<u64, Result<(), String>>,
     /// Latched error state set on the first AOF append, short-write, or fsync
@@ -399,6 +417,7 @@ impl AofCommitState {
         Self {
             writer,
             next_emit_seq: 0,
+            flushed_seq: 0,
             pending: BTreeMap::new(),
             waiter_results: BTreeMap::new(),
             faulted: None,
@@ -430,19 +449,30 @@ impl<'a> AofSeqTicket<'a> {
         }
     }
 
-    fn commit(mut self, args: &[&[u8]], encode_buf: &mut Vec<u8>) -> Result<(), String> {
+    fn commit(mut self, args: &[&[u8]], encode_buf: &mut Vec<u8>) -> Result<Option<u64>, String> {
         let Some(seq) = self.seq.take() else {
-            return Ok(());
-        };
-        self.state.commit_aof_ordered(seq, Some((args, encode_buf)))
-    }
-
-    fn commit_raw(mut self, pre_encoded: &[u8], cmd_count: u64) -> Result<(), String> {
-        let Some(seq) = self.seq.take() else {
-            return Ok(());
+            return Ok(None);
         };
         self.state
-            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), true)
+            .commit_aof_ordered(seq, Some((args, encode_buf)))?;
+        if self.state.aof.is_some() && self.state.aof_fsync != FsyncPolicy::Always {
+            Ok(Some(seq + 1))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn commit_raw(mut self, pre_encoded: &[u8], cmd_count: u64) -> Result<Option<u64>, String> {
+        let Some(seq) = self.seq.take() else {
+            return Ok(None);
+        };
+        self.state
+            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), true)?;
+        if self.state.aof.is_some() && self.state.aof_fsync != FsyncPolicy::Always {
+            Ok(Some(seq + 1))
+        } else {
+            Ok(None)
+        }
     }
 
     /// Appends `pre_encoded` in strict global sequence order without forcing an
@@ -450,14 +480,24 @@ impl<'a> AofSeqTicket<'a> {
     ///
     /// Used by concurrent eviction (`evict_concurrent_step`) so a victim `DEL`
     /// rides in the AOF `BufWriter` ahead of the causing write and shares the
-    /// causing write's single `fdatasync` under `Always`. If an append error
-    /// occurs, `st.faulted` is latched and `Err` is returned immediately.
-    fn commit_raw_buffered(mut self, pre_encoded: &[u8], cmd_count: u64) -> Result<(), String> {
+    /// causing write's single `fdatasync` under `Always` (and shares the
+    /// per-pipeline batch `write(2)` flush under `EverySec`/`No`). If an append
+    /// error occurs, `st.faulted` is latched and `Err` is returned immediately.
+    fn commit_raw_buffered(
+        mut self,
+        pre_encoded: &[u8],
+        cmd_count: u64,
+    ) -> Result<Option<u64>, String> {
         let Some(seq) = self.seq.take() else {
-            return Ok(());
+            return Ok(None);
         };
         self.state
-            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), false)
+            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), false)?;
+        if self.state.aof.is_some() && self.state.aof_fsync != FsyncPolicy::Always {
+            Ok(Some(seq + 1))
+        } else {
+            Ok(None)
+        }
     }
 }
 
@@ -484,6 +524,13 @@ pub struct ServerState {
     pub aof_cond: Condvar,
     /// Monotonic pre-visibility sequence counter for ordered AOF emission.
     pub aof_next_seq: AtomicU64,
+    /// 1-based high-water mark of sequence slots appended into `AofWriter`'s
+    /// user-space `BufWriter` (updated under `aof_mutex` with `Release`).
+    pub aof_buffered_seq: AtomicU64,
+    /// 1-based high-water mark of sequence slots flushed to the OS page cache
+    /// (or superseded by a synced `BGREWRITEAOF`), enabling lock-free
+    /// cross-connection flush coalescing and Option (B) read checks.
+    pub aof_flushed_seq: AtomicU64,
     /// Fast-path mirror of `AofCommitState::faulted.is_some()`, updated under
     /// `aof_mutex` (`Release`) and checked before mutating commands (`Acquire`)
     /// so writes fail closed once an AOF I/O error occurs until `BGREWRITEAOF`
@@ -555,6 +602,8 @@ impl ServerState {
             aof: None,
             aof_cond: Condvar::new(),
             aof_next_seq: AtomicU64::new(0),
+            aof_buffered_seq: AtomicU64::new(0),
+            aof_flushed_seq: AtomicU64::new(0),
             aof_faulted: AtomicBool::new(false),
             aof_fsync: config.fsync_policy,
             snapshot_path: None,
@@ -781,6 +830,8 @@ impl ServerState {
             aof,
             aof_cond: Condvar::new(),
             aof_next_seq: AtomicU64::new(0),
+            aof_buffered_seq: AtomicU64::new(0),
+            aof_flushed_seq: AtomicU64::new(0),
             aof_faulted: AtomicBool::new(false),
             aof_fsync: config.fsync_policy,
             snapshot_path: config.snapshot_path.clone(),
@@ -845,9 +896,16 @@ impl ServerState {
                             .sync_if_dirty()
                             .map_err(|e| format!("ERR AOF sync failed: {e}"))
                     });
-                    if let Err(msg) = res {
-                        guard.faulted = Some(msg);
-                        self.aof_faulted.store(true, Ordering::Release);
+                    match res {
+                        Ok(()) => {
+                            guard.flushed_seq = guard.next_emit_seq;
+                            self.aof_flushed_seq
+                                .store(guard.flushed_seq, Ordering::Release);
+                        }
+                        Err(msg) => {
+                            guard.faulted = Some(msg);
+                            self.aof_faulted.store(true, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -872,9 +930,16 @@ impl ServerState {
                             .flush_buffered_to_page_cache()
                             .map_err(|e| format!("ERR AOF flush failed: {e}"))
                     });
-                    if let Err(msg) = res {
-                        guard.faulted = Some(msg);
-                        self.aof_faulted.store(true, Ordering::Release);
+                    match res {
+                        Ok(()) => {
+                            guard.flushed_seq = guard.next_emit_seq;
+                            self.aof_flushed_seq
+                                .store(guard.flushed_seq, Ordering::Release);
+                        }
+                        Err(msg) => {
+                            guard.faulted = Some(msg);
+                            self.aof_faulted.store(true, Ordering::Release);
+                        }
                     }
                 }
             }
@@ -1113,13 +1178,25 @@ impl ServerState {
         }
 
         // AOF now contains a fresh, complete snapshot of live in-memory state;
-        // clear any latched AOF error state so writes resume cleanly.
+        // clear any latched AOF error state and advance `flushed_seq` so
+        // concurrent connections whose writes were already applied in memory
+        // see them durably covered by the rewritten AOF.
         guard.faulted = None;
         self.aof_faulted.store(false, Ordering::Release);
+        guard.flushed_seq = guard.next_emit_seq;
+        self.aof_flushed_seq
+            .store(guard.flushed_seq, Ordering::Release);
+        self.aof_buffered_seq
+            .store(guard.next_emit_seq, Ordering::Release);
         Ok(())
     }
 
     /// Flushes and fsyncs the AOF file during graceful shutdown.
+    ///
+    /// When the AOF is in a latched fault state, refuses to flush un-flushed
+    /// post-fault bytes from `BufWriter` but still calls `sync_data_only()` so
+    /// earlier acknowledged writes already in the OS page cache are synced to
+    /// disk before returning the latched error.
     ///
     /// # Errors
     /// Returns an error string if the AOF is in a latched error state or if
@@ -1129,8 +1206,11 @@ impl ServerState {
             let mut guard = aof_mutex
                 .lock()
                 .map_err(|_| "AOF mutex poisoned".to_string())?;
-            if let Some(ref fault) = guard.faulted {
-                return Err(fault.clone());
+            if let Some(fault) = guard.faulted.clone() {
+                // Do not flush post-fault buffered bytes, but still fsync
+                // earlier acknowledged data already in the OS page cache.
+                let _sync_res = guard.writer.sync_data_only();
+                return Err(fault);
             }
             if let Err(e) = guard.writer.flush_and_sync() {
                 let msg = format!("AOF flush failed: {e}");
@@ -1138,8 +1218,150 @@ impl ServerState {
                 self.aof_faulted.store(true, Ordering::Release);
                 return Err(msg);
             }
+            guard.flushed_seq = guard.next_emit_seq;
+            self.aof_flushed_seq
+                .store(guard.flushed_seq, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Returns the total number of explicit `BufWriter::flush` calls completed
+    /// by the active `AofWriter`, or `0` if AOF is disabled.
+    #[must_use]
+    pub fn aof_flushes_total(&self) -> u64 {
+        let Some(aof_mutex) = &self.aof else {
+            return 0;
+        };
+        aof_mutex
+            .lock()
+            .map(|guard| guard.writer.flushes_total())
+            .unwrap_or(0)
+    }
+
+    /// Flushes buffered AOF frames to the OS page cache (`write(2)` only)
+    /// covering at least `target_seq` (1-based).
+    ///
+    /// Under `FsyncPolicy::EverySec`, leaves `dirty = true` so the 1 s
+    /// background [`Self::sync_aof_if_dirty`] tick performs `sync_data()`
+    /// without blocking worker threads on inline `fsync`.
+    fn flush_aof_up_to(&self, target_seq: u64) -> Result<(), (String, u64)> {
+        let Some(aof_mutex) = &self.aof else {
+            return Ok(());
+        };
+        if target_seq == 0 {
+            return Ok(());
+        }
+        if !self.aof_faulted.load(Ordering::Acquire)
+            && self.aof_flushed_seq.load(Ordering::Acquire) >= target_seq
+        {
+            return Ok(());
+        }
+
+        let mut st = aof_mutex
+            .lock()
+            .map_err(|_| ("ERR AOF mutex poisoned".to_string(), 0))?;
+        if st.faulted.is_none() && st.flushed_seq >= target_seq {
+            return Ok(());
+        }
+        if let Some(ref fault) = st.faulted {
+            return Err((fault.clone(), st.flushed_seq));
+        }
+
+        #[cfg(test)]
+        let injected = if let Some(ref hook) = self.aof_io_fault_hook {
+            hook(AofIoOp::Flush, st.writer.path(), &[])
+        } else {
+            Ok(())
+        };
+        #[cfg(not(test))]
+        let injected: Result<(), String> = Ok(());
+
+        let res = injected
+            .map_err(|e| format!("ERR AOF append failed: {e}"))
+            .and_then(|()| {
+                st.writer
+                    .flush_to_page_cache()
+                    .map_err(|e| format!("ERR AOF append failed: {e}"))
+            });
+
+        match res {
+            Ok(()) => {
+                st.flushed_seq = st.next_emit_seq;
+                self.aof_flushed_seq
+                    .store(st.flushed_seq, Ordering::Release);
+                Ok(())
+            }
+            Err(msg) => {
+                let flushed_before = st.flushed_seq;
+                st.faulted = Some(msg.clone());
+                self.aof_faulted.store(true, Ordering::Release);
+                Err((msg, flushed_before))
+            }
+        }
+    }
+
+    /// Finalizes AOF page-cache durability for a pipelined connection batch
+    /// immediately before `write_buf` is written to the client socket.
+    ///
+    /// - Under `FsyncPolicy::Always` (or AOF disabled): no-op (writes already
+    ///   flushed and fsynced in `commit_aof_raw_ordered`).
+    /// - Under `FsyncPolicy::EverySec` and `FsyncPolicy::No`:
+    ///   - Write or mixed batches issue a `write(2)`-only page-cache flush up
+    ///     to `max(max_seq, buffered_seq)` once per batch (`EverySec` `fsync`
+    ///     is left to the 1 s background tick); on failure, `aof_faulted`
+    ///     latches and every un-flushed non-error reply in
+    ///     `conn.pending_aof_replies` (`seq_token > flushed`) is conservatively
+    ///     rewritten to `-ERR AOF append failed: ...`, keeping reads,
+    ///     already-errored replies, and reply order intact.
+    ///   - Read-only batches check `!aof_faulted && aof_flushed_seq <
+    ///     aof_buffered_seq` (Option B) and issue a `write(2)`-only flush; if
+    ///     that flush fails, `aof_faulted` latches while read replies stay
+    ///     intact, and subsequent read-only batches skip `aof_mutex` while
+    ///     faulted.
+    pub fn finalize_batch_aof(&self, conn: &mut ConnState, write_buf: &mut Vec<u8>) {
+        if self.aof.is_none() || self.aof_fsync == FsyncPolicy::Always {
+            conn.pending_aof_replies.clear();
+            return;
+        }
+
+        // Campaign A (#84) ablation arm_b: Option B read-only flush removed;
+        // durability guarantee is scoped strictly to acknowledged writes.
+        if conn.pending_aof_replies.is_empty() {
+            return;
+        }
+
+        let max_seq = conn
+            .pending_aof_replies
+            .iter()
+            .map(|r| r.seq_token)
+            .max()
+            .unwrap_or(0);
+        let buffered = self.aof_buffered_seq.load(Ordering::Acquire);
+        let target = max_seq.max(buffered);
+
+        if let Err((err_msg, flushed_seq)) = self.flush_aof_up_to(target) {
+            let mut rebuilt = Vec::with_capacity(write_buf.len() + 64);
+            let mut cursor = 0usize;
+            for entry in &conn.pending_aof_replies {
+                if entry.reply_start > cursor {
+                    rebuilt.extend_from_slice(&write_buf[cursor..entry.reply_start]);
+                }
+                let already_error = write_buf.get(entry.reply_start) == Some(&b'-');
+                if entry.seq_token <= flushed_seq || already_error {
+                    rebuilt.extend_from_slice(&write_buf[entry.reply_start..entry.reply_end]);
+                } else {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(err_msg.as_bytes(), &mut rebuilt);
+                }
+                cursor = entry.reply_end;
+            }
+            if cursor < write_buf.len() {
+                rebuilt.extend_from_slice(&write_buf[cursor..]);
+            }
+            *write_buf = rebuilt;
+        }
+
+        conn.pending_aof_replies.clear();
     }
 
     /// Dispatches one parsed RESP command using a caller-reused [`EngineReader`],
@@ -1192,6 +1414,7 @@ impl ServerState {
                     if outcome == SetOutcome::EvictionNeeded {
                         let base_shard =
                             args.get(1).map_or(0, |k| self.engine.shard_idx_for_key(k));
+                        let mut last_evict_token: Option<u64> = None;
                         for attempt in 0..CONCURRENT_EVICT_MAX_ATTEMPTS {
                             out.truncate(reply_start);
                             match self.evict_concurrent_round(
@@ -1199,13 +1422,21 @@ impl ServerState {
                                 conn.worker_stripe,
                                 &mut conn.aof_encode_buf,
                             ) {
-                                Ok(true) => {
+                                Ok((true, ev_tok)) => {
+                                    if ev_tok.is_some() {
+                                        last_evict_token = ev_tok;
+                                    }
                                     outcome = self.dispatch_set_once(args, conn, reader, out);
                                     if outcome != SetOutcome::EvictionNeeded {
                                         break;
                                     }
                                 }
-                                Ok(false) => break,
+                                Ok((false, ev_tok)) => {
+                                    if ev_tok.is_some() {
+                                        last_evict_token = ev_tok;
+                                    }
+                                    break;
+                                }
                                 Err(e) => {
                                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                                     encode_simple_error(e.as_bytes(), out);
@@ -1216,6 +1447,14 @@ impl ServerState {
                         if outcome == SetOutcome::EvictionNeeded {
                             out.truncate(reply_start);
                             self.dispatch_with_eviction_slow_path(args, conn, reader, out);
+                        } else if outcome == SetOutcome::NoOp
+                            && let Some(ev_tok) = last_evict_token
+                        {
+                            // A no-op causing command (e.g. `SET k v NX` when `k`
+                            // exists) after concurrent eviction still carries a
+                            // buffered victim `DEL`; track it so a flush failure
+                            // rewrites this reply rather than acknowledging past it.
+                            conn.record_pending_aof(reply_start, out.len(), ev_tok);
                         }
                     }
                     return;
@@ -1334,10 +1573,16 @@ impl ServerState {
                         encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
                         conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
                         encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
-                        if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
-                            out.truncate(reply_start);
-                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            encode_simple_error(e.as_bytes(), out);
+                        match seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
+                            Ok(Some(seq_token)) => {
+                                conn.record_pending_aof(reply_start, out.len(), seq_token);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                out.truncate(reply_start);
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(e.as_bytes(), out);
+                            }
                         }
                     }
                 } else {
@@ -1371,15 +1616,19 @@ impl ServerState {
                             "pre-eviction under tx_gate.write() must not return EvictionNeeded"
                         );
                     }
+                    let mut deferred_seq_token: Option<u64> = None;
                     if tx_aof_sink.1 > 0 {
                         conn.aof_encode_buf.clear();
                         encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
                         conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
                         encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
-                        if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
-                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            encode_simple_error(e.as_bytes(), out);
-                            return;
+                        match seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
+                            Ok(tok) => deferred_seq_token = tok,
+                            Err(e) => {
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(e.as_bytes(), out);
+                                return;
+                            }
                         }
                     } else {
                         drop(seq_ticket);
@@ -1420,6 +1669,9 @@ impl ServerState {
                     encode_array_header(replies.len(), out);
                     for reply in &replies {
                         out.extend_from_slice(reply);
+                    }
+                    if let Some(seq_token) = deferred_seq_token {
+                        conn.record_pending_aof(reply_start, out.len(), seq_token);
                     }
                 }
                 return;
@@ -1623,31 +1875,50 @@ impl ServerState {
             st.next_emit_seq = cur_seq + 1;
         }
 
-        let should_sync = wrote_any && (self.aof_fsync != FsyncPolicy::Always || needs_sync);
-        let sync_res = if should_sync && st.faulted.is_none() {
-            #[cfg(test)]
-            let injected = if let Some(ref hook) = self.aof_io_fault_hook {
-                hook(AofIoOp::Sync, st.writer.path(), &[])
-                    .map_err(|e| format!("ERR AOF append failed: {e}"))
-            } else {
-                Ok(())
-            };
-            #[cfg(not(test))]
-            let injected: Result<(), String> = Ok(());
+        let sync_res = if wrote_any && st.faulted.is_none() {
+            if self.aof_fsync == FsyncPolicy::Always && needs_sync {
+                #[cfg(test)]
+                let injected = if let Some(ref hook) = self.aof_io_fault_hook {
+                    hook(AofIoOp::Sync, st.writer.path(), &[])
+                        .map_err(|e| format!("ERR AOF append failed: {e}"))
+                } else {
+                    Ok(())
+                };
+                #[cfg(not(test))]
+                let injected: Result<(), String> = Ok(());
 
-            let res = injected.and_then(|()| {
-                st.writer
-                    .apply_fsync_policy()
-                    .map_err(|e| format!("ERR AOF append failed: {e}"))
-            });
-            if let Err(ref e) = res {
-                st.faulted = Some(e.clone());
-                self.aof_faulted.store(true, Ordering::Release);
+                let res = injected.and_then(|()| {
+                    st.writer
+                        .apply_fsync_policy()
+                        .map_err(|e| format!("ERR AOF append failed: {e}"))
+                });
+                match res {
+                    Ok(()) => {
+                        st.flushed_seq = st.next_emit_seq;
+                        self.aof_flushed_seq
+                            .store(st.flushed_seq, Ordering::Release);
+                        self.aof_buffered_seq
+                            .store(st.next_emit_seq, Ordering::Release);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        st.faulted = Some(e.clone());
+                        self.aof_faulted.store(true, Ordering::Release);
+                        Err(e)
+                    }
+                }
+            } else {
+                // Under `EverySec`/`No` (or `Always` with only `sync_if_always == false`
+                // buffered victim `DEL` frames), frames remain in `BufWriter` until
+                // `finalize_batch_aof` (or the causing write's `Always` sync) flushes them.
+                self.aof_buffered_seq
+                    .store(st.next_emit_seq, Ordering::Release);
+                Ok(())
             }
-            res
-        } else if wrote_any && self.aof_fsync == FsyncPolicy::Always && needs_sync {
-            // A later entry in this coalesced batch faulted before `Always`
-            // fsync ran; do not acknowledge un-fsynced earlier entries.
+        } else if wrote_any {
+            // A later entry in this coalesced batch faulted before the batch
+            // was flushed to the OS page cache (and fsynced under `Always`);
+            // do not acknowledge any un-flushed earlier entries in this batch.
             Err(st
                 .faulted
                 .clone()
@@ -1764,10 +2035,16 @@ impl ServerState {
             if let Some(ref hook) = self.aof_pre_append_hook {
                 hook(args);
             }
-            if let Err(e) = seq_ticket.commit_raw(&tx_sink.0, tx_sink.1) {
-                out.truncate(reply_start);
-                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                encode_simple_error(e.as_bytes(), out);
+            match seq_ticket.commit_raw(&tx_sink.0, tx_sink.1) {
+                Ok(Some(seq_token)) => {
+                    conn.record_pending_aof(reply_start, out.len(), seq_token);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    out.truncate(reply_start);
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(e.as_bytes(), out);
+                }
             }
         }
     }
@@ -1814,10 +2091,16 @@ impl ServerState {
             if let Some(ref hook) = self.aof_pre_append_hook {
                 hook(args);
             }
-            if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
-                out.truncate(reply_start);
-                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                encode_simple_error(e.as_bytes(), out);
+            match seq_ticket.commit(args, &mut conn.aof_encode_buf) {
+                Ok(Some(seq_token)) => {
+                    conn.record_pending_aof(reply_start, out.len(), seq_token);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    out.truncate(reply_start);
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(e.as_bytes(), out);
+                }
             }
         }
         outcome
@@ -1855,7 +2138,7 @@ impl ServerState {
         start_shard: usize,
         worker_stripe: usize,
         encode_buf: &mut Vec<u8>,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<Option<(bool, Option<u64>)>, String> {
         let _rg = self.tx_gate.read(worker_stripe);
         if self.aof_faulted.load(Ordering::Acquire) {
             return Err(String::from_utf8_lossy(AOF_FAULTED_ERR).into_owned());
@@ -1873,7 +2156,7 @@ impl ServerState {
         drop(key_guard);
         if !deleted {
             // Stale pick: dropping `seq_ticket` skips its sequence slot cleanly.
-            return Ok(Some(false));
+            return Ok(Some((false, None)));
         }
         #[cfg(test)]
         if let Some(ref hook) = self.aof_evict_after_delete_hook {
@@ -1882,53 +2165,64 @@ impl ServerState {
         encode_buf.clear();
         let del_args: [&[u8]; 2] = [b"DEL", candidate.key()];
         encode_aof_command(&del_args, encode_buf);
-        seq_ticket.commit_raw_buffered(encode_buf, 1)?;
+        let del_token = seq_ticket.commit_raw_buffered(encode_buf, 1)?;
         self.aof_eviction_concurrent_total
             .fetch_add(1, Ordering::Relaxed);
-        Ok(Some(true))
+        Ok(Some((true, del_token)))
     }
 
     /// Runs one bounded concurrent eviction round (up to
     /// [`CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT`] steps), stopping as soon as
     /// `mem_used() <= max_memory`.
     ///
-    /// Returns `Ok(true)` if memory dropped to or below `max_memory` or at
-    /// least one step attempted progress (caller should retry the causing
-    /// command), `Ok(false)` if no evictable candidate exists (caller should
-    /// fall back to `dispatch_with_eviction_slow_path` / `-OOM`), or `Err(msg)`
-    /// if AOF append faulted.
+    /// Returns `Ok((true, last_del_token))` if memory dropped to or below
+    /// `max_memory` or at least one step attempted progress (caller should
+    /// retry the causing command), `Ok((false, last_del_token))` if no
+    /// evictable candidate exists (caller should fall back to
+    /// `dispatch_with_eviction_slow_path` / `-OOM`), or `Err(msg)` if AOF
+    /// append faulted.
     fn evict_concurrent_round(
         &self,
         start_shard: usize,
         worker_stripe: usize,
         encode_buf: &mut Vec<u8>,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<u64>), String> {
         let limit = self.engine.max_memory();
         if limit == 0 || self.engine.eviction_policy() == EvictionPolicy::NoEviction {
-            return Ok(false);
+            return Ok((false, None));
         }
         let mut made_progress = false;
+        let mut last_del_token: Option<u64> = None;
         for step in 0..CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT {
             if self.engine.mem_used() <= limit {
-                return Ok(true);
+                return Ok((true, last_del_token));
             }
             match self.evict_concurrent_step(
                 start_shard.wrapping_add(step),
                 worker_stripe,
                 encode_buf,
             )? {
-                Some(true) => {
+                Some((true, tok)) => {
                     made_progress = true;
+                    if tok.is_some() {
+                        last_del_token = tok;
+                    }
                 }
-                Some(false) => {
+                Some((false, _)) => {
                     // Stale pick; keep scanning within bounded budget.
                 }
                 None => {
-                    return Ok(made_progress || self.engine.mem_used() <= limit);
+                    return Ok((
+                        made_progress || self.engine.mem_used() <= limit,
+                        last_del_token,
+                    ));
                 }
             }
         }
-        Ok(made_progress || self.engine.mem_used() <= limit)
+        Ok((
+            made_progress || self.engine.mem_used() <= limit,
+            last_del_token,
+        ))
     }
 
     fn dispatch_direct(
@@ -1951,6 +2245,8 @@ impl ServerState {
             // still needing headroom (large values, OOM) fall back to the
             // exclusive `tx_gate.write()` slow path.
             let mut still_needs_evict = true;
+            let mut last_evict_token: Option<u64> = None;
+            let pending_before = conn.pending_aof_replies.len();
             if log_aof && self.aof.is_some() && !args.is_empty() {
                 let mut cmd_buf = [0u8; 24];
                 let cmd = uppercase_stack(args[0], &mut cmd_buf);
@@ -1963,7 +2259,10 @@ impl ServerState {
                             conn.worker_stripe,
                             &mut conn.aof_encode_buf,
                         ) {
-                            Ok(true) => {
+                            Ok((true, ev_tok)) => {
+                                if ev_tok.is_some() {
+                                    last_evict_token = ev_tok;
+                                }
                                 still_needs_evict = self.dispatch_direct_inner(
                                     args,
                                     conn,
@@ -1975,7 +2274,12 @@ impl ServerState {
                                     break;
                                 }
                             }
-                            Ok(false) => break,
+                            Ok((false, ev_tok)) => {
+                                if ev_tok.is_some() {
+                                    last_evict_token = ev_tok;
+                                }
+                                break;
+                            }
                             Err(e) => {
                                 self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                                 encode_simple_error(e.as_bytes(), out);
@@ -1988,6 +2292,13 @@ impl ServerState {
             if still_needs_evict {
                 out.truncate(reply_start);
                 self.dispatch_with_eviction_slow_path(args, conn, reader, out);
+            } else if conn.pending_aof_replies.len() == pending_before
+                && let Some(ev_tok) = last_evict_token
+            {
+                // Command succeeded as a no-op/error after concurrent eviction;
+                // still track the buffered victim DEL token so a flush failure
+                // cannot acknowledge past it.
+                conn.record_pending_aof(reply_start, out.len(), ev_tok);
             }
         }
     }
@@ -2367,11 +2678,16 @@ impl ServerState {
                             conn.aof_encode_buf.extend_from_slice(&mset_sink.0);
                             encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
                             drop(_tx_guard);
-                            if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, mset_sink.1)
-                            {
-                                out.truncate(reply_start);
-                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                                encode_simple_error(e.as_bytes(), out);
+                            match seq_ticket.commit_raw(&conn.aof_encode_buf, mset_sink.1) {
+                                Ok(Some(seq_token)) => {
+                                    conn.record_pending_aof(reply_start, out.len(), seq_token);
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    out.truncate(reply_start);
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(e.as_bytes(), out);
+                                }
                             }
                             return false;
                         }
@@ -3020,10 +3336,16 @@ impl ServerState {
                 if let Some(ref hook) = self.aof_pre_append_hook {
                     hook(args);
                 }
-                if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
-                    out.truncate(reply_start);
-                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(e.as_bytes(), out);
+                match seq_ticket.commit(args, &mut conn.aof_encode_buf) {
+                    Ok(Some(seq_token)) => {
+                        conn.record_pending_aof(reply_start, out.len(), seq_token);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        out.truncate(reply_start);
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        encode_simple_error(e.as_bytes(), out);
+                    }
                 }
             }
         }
@@ -3654,6 +3976,9 @@ pub struct ConnState {
     pub worker_stripe: usize,
     /// Reusable buffer for pre-encoding AOF RESP frames outside `aof_mutex`.
     pub aof_encode_buf: Vec<u8>,
+    /// Reply byte ranges of buffered AOF writes in the current pipeline batch
+    /// awaiting a single page-cache flush before the socket write.
+    pub pending_aof_replies: Vec<PendingAofReply>,
 }
 
 impl ConnState {
@@ -3671,7 +3996,17 @@ impl ConnState {
             should_close: false,
             worker_stripe: 0,
             aof_encode_buf: Vec::new(),
+            pending_aof_replies: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn record_pending_aof(&mut self, reply_start: usize, reply_end: usize, seq_token: u64) {
+        self.pending_aof_replies.push(PendingAofReply {
+            reply_start,
+            reply_end,
+            seq_token,
+        });
     }
 }
 
@@ -4500,7 +4835,9 @@ mod tests {
     fn exec_cmd(state: &ServerState, conn: &mut ConnState, args: &[&[u8]]) -> Vec<u8> {
         let mut reader = state.engine.reader();
         let mut out = Vec::new();
+        conn.pending_aof_replies.clear();
         state.handle_command(args, conn, &mut reader, &mut out);
+        state.finalize_batch_aof(conn, &mut out);
         out
     }
 
@@ -8438,9 +8775,12 @@ mod tests {
             let st1 = Arc::clone(&state);
             let t_evict = std::thread::spawn(move || {
                 let mut buf = Vec::new();
-                assert_eq!(
-                    st1.evict_concurrent_step(0, 0, &mut buf).unwrap(),
-                    Some(true)
+                assert!(
+                    matches!(
+                        st1.evict_concurrent_step(0, 0, &mut buf).unwrap(),
+                        Some((true, _))
+                    ),
+                    "expected concurrent eviction step to delete a victim"
                 );
             });
 

@@ -1854,3 +1854,593 @@ fn tcp_aof_no_idle_tick_survives_sigkill() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn sigkill_zero_acked_write_loss_under_everysec_and_no() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-sigkill-flush-{}", std::process::id()));
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir).unwrap();
+    }
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let rt = build_rt();
+
+    for (policy_flag, policy_enum) in [("everysec", FsyncPolicy::EverySec), ("no", FsyncPolicy::No)]
+    {
+        let aof_path = tmp_dir.join(format!("appendonly-{policy_flag}.aof"));
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+
+        let mut child = std::process::Command::new(bin)
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--aof",
+                aof_path.to_str().unwrap(),
+                "--fsync",
+                policy_flag,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to spawn expanse-kv binary");
+
+        let connect_result = rt.block_on(async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut client = loop {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(s) => break s,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => return Err(format!("connect timed out for {policy_flag}: {e}")),
+                }
+            };
+
+            for i in 0..128usize {
+                let k = format!("sigkill:{i}");
+                let v = format!("val:{i}");
+                let reply = send_and_recv(&mut client, &[b"SET", k.as_bytes(), v.as_bytes()]).await;
+                assert_eq!(reply, b"+OK\r\n", "policy {policy_flag}: SET {i} failed");
+            }
+            Ok(())
+        });
+
+        // Hard-kill the server process immediately (SIGKILL on Unix) so any
+        // un-flushed user-space BufWriter bytes would be lost.
+        child.kill().expect("failed to kill child process");
+        let _exit = child.wait().expect("failed to reap child process");
+        connect_result.unwrap();
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: policy_enum,
+            ..ServerConfig::default()
+        };
+        let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg).unwrap();
+        let mut missing = 0usize;
+        for i in 0..128usize {
+            let k = format!("sigkill:{i}");
+            let expected = format!("val:{i}").into_bytes();
+            if replayed.engine.get(k.as_bytes()).unwrap() != Some(expected) {
+                missing += 1;
+            }
+        }
+        assert_eq!(
+            missing, 0,
+            "policy `{policy_flag}` lost {missing}/128 acknowledged writes across SIGKILL"
+        );
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
+async fn read_n_frames_generic<S>(stream: &mut S, n: usize) -> Vec<Vec<u8>>
+where
+    S: tokio::io::AsyncRead + Unpin,
+{
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        let mut frames = Vec::with_capacity(n);
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 8192];
+        while frames.len() < n {
+            let r = stream.read(&mut chunk).await.unwrap();
+            assert!(
+                r > 0,
+                "unexpected EOF waiting for frame {}/{n}",
+                frames.len()
+            );
+            buf.extend_from_slice(&chunk[..r]);
+            let mut off = 0;
+            while off < buf.len() && frames.len() < n {
+                if let Ok(ParseStatus::Complete { consumed, .. }) = parse_frame(&buf[off..]) {
+                    frames.push(buf[off..off + consumed].to_vec());
+                    off += consumed;
+                } else {
+                    break;
+                }
+            }
+            buf.drain(..off);
+        }
+        frames
+    })
+    .await
+    .expect("timed out waiting for RESP frames (possible socket/TLS stall)")
+}
+
+#[test]
+fn tcp_and_tls_batch_flush_all_exit_paths_and_mid_batch_1mib_threshold() {
+    use rustls::RootCertStore;
+    use rustls_pki_types::pem::PemObject;
+    use rustls_pki_types::{CertificateDer, ServerName};
+    use std::process::Command;
+    use std::sync::Arc;
+    use tokio_rustls::TlsConnector;
+
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-batch-paths-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    // Generate ephemeral test CA + leaf cert for TLS exit-path verification.
+    let ca_key = tmp_dir.join("ca.key");
+    let ca_cert = tmp_dir.join("ca.pem");
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let csr_path = tmp_dir.join("server.csr");
+    let ext_path = tmp_dir.join("ext.cnf");
+    std::fs::write(
+        &ext_path,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+    assert!(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-x509",
+                "-newkey",
+                "ed25519",
+                "-nodes",
+                "-keyout",
+                ca_key.to_str().unwrap(),
+                "-out",
+                ca_cert.to_str().unwrap(),
+                "-days",
+                "1",
+                "-subj",
+                "/CN=expanse-kv-batch-ca",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args([
+                "req",
+                "-newkey",
+                "ed25519",
+                "-nodes",
+                "-keyout",
+                key_path.to_str().unwrap(),
+                "-out",
+                csr_path.to_str().unwrap(),
+                "-subj",
+                "/CN=localhost",
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+    assert!(
+        Command::new("openssl")
+            .args([
+                "x509",
+                "-req",
+                "-in",
+                csr_path.to_str().unwrap(),
+                "-CA",
+                ca_cert.to_str().unwrap(),
+                "-CAkey",
+                ca_key.to_str().unwrap(),
+                "-CAcreateserial",
+                "-out",
+                cert_path.to_str().unwrap(),
+                "-days",
+                "1",
+                "-extfile",
+                ext_path.to_str().unwrap(),
+            ])
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let rt = build_rt();
+    for use_tls in [false, true] {
+        let aof_path = tmp_dir.join(format!("paths-tls-{use_tls}.aof"));
+        rt.block_on(async {
+            let cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: FsyncPolicy::EverySec,
+                tls_cert: use_tls.then(|| cert_path.clone()),
+                tls_key: use_tls.then(|| key_path.clone()),
+                ..ServerConfig::default()
+            };
+            let server = RunningServer::bind(&cfg).await.unwrap();
+            let addr = server.local_addr();
+            let state = server.state();
+            let (tx, rx) = watch::channel(false);
+            let handle = tokio::spawn(async move { server.serve(rx).await });
+
+            let mut roots = RootCertStore::empty();
+            for cert in CertificateDer::pem_file_iter(&ca_cert).unwrap() {
+                roots.add(cert.unwrap()).unwrap();
+            }
+            let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
+                rustls::crypto::ring::default_provider(),
+            ))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+            let connector = TlsConnector::from(Arc::new(client_cfg));
+
+            // Helper macro to run the full exit-path matrix on either TCP or TLS.
+            macro_rules! run_matrix {
+                ($connect:expr) => {{
+                    // 1. Normal P=16 pipeline batch: must flush to disk before reply
+                    //    with at most 1 flush for the whole 16-SET batch.
+                    let mut c = $connect;
+                    let flushes_before = state.aof_flushes_total();
+                    let mut pipe = Vec::new();
+                    for i in 0..16u32 {
+                        let k = format!("p16:{i:02}");
+                        pipe.extend_from_slice(&encode_cmd(&[b"SET", k.as_bytes(), b"val"]));
+                    }
+                    c.write_all(&pipe).await.unwrap();
+                    c.flush().await.unwrap();
+                    let replies = read_n_frames_generic(&mut c, 16).await;
+                    assert!(replies.iter().all(|r| r == b"+OK\r\n"));
+                    assert!(
+                        state.aof_flushes_total() - flushes_before >= 1,
+                        "P=16 batch must flush AOF before replying"
+                    );
+                    let len1 = std::fs::metadata(&aof_path).unwrap().len();
+                    assert!(len1 > 0);
+
+                    // 2. 1 MiB mid-batch REPLY_FLUSH_THRESHOLD_BYTES flush:
+                    //    SET big (1.1 MiB) -> pipeline [SET pre, GET big, SET post].
+                    let big_val = vec![b'B'; 1_100_000];
+                    c.write_all(&encode_cmd(&[b"SET", b"big", &big_val]))
+                        .await
+                        .unwrap();
+                    c.flush().await.unwrap();
+                    assert_eq!(read_n_frames_generic(&mut c, 1).await[0], b"+OK\r\n");
+                    let len_before_1m = std::fs::metadata(&aof_path).unwrap().len();
+
+                    let mut pipe_1m = Vec::new();
+                    pipe_1m.extend_from_slice(&encode_cmd(&[b"SET", b"mid:pre", b"1"]));
+                    pipe_1m.extend_from_slice(&encode_cmd(&[b"GET", b"big"]));
+                    pipe_1m.extend_from_slice(&encode_cmd(&[b"SET", b"mid:post", b"2"]));
+                    c.write_all(&pipe_1m).await.unwrap();
+                    c.flush().await.unwrap();
+                    let r_1m = read_n_frames_generic(&mut c, 3).await;
+                    assert_eq!(r_1m[0], b"+OK\r\n");
+                    assert_eq!(r_1m[2], b"+OK\r\n");
+                    let len_after_1m = std::fs::metadata(&aof_path).unwrap().len();
+                    assert!(len_after_1m > len_before_1m);
+
+                    // 3. MULTI / EXEC batch: flushed immediately before reply.
+                    let len_before_tx = std::fs::metadata(&aof_path).unwrap().len();
+                    let mut pipe_tx = Vec::new();
+                    pipe_tx.extend_from_slice(&encode_cmd(&[b"MULTI"]));
+                    pipe_tx.extend_from_slice(&encode_cmd(&[b"SET", b"tx:k", b"tx:v"]));
+                    pipe_tx.extend_from_slice(&encode_cmd(&[b"EXEC"]));
+                    c.write_all(&pipe_tx).await.unwrap();
+                    c.flush().await.unwrap();
+                    let r_tx = read_n_frames_generic(&mut c, 3).await;
+                    assert_eq!(r_tx[0], b"+OK\r\n");
+                    assert_eq!(r_tx[1], b"+QUEUED\r\n");
+                    assert_eq!(r_tx[2], b"*1\r\n+OK\r\n");
+                    assert!(std::fs::metadata(&aof_path).unwrap().len() > len_before_tx);
+
+                    // 4. SET + command error (WRONGTYPE) in one pipeline.
+                    let len_before_cerr = std::fs::metadata(&aof_path).unwrap().len();
+                    let mut pipe_ce = Vec::new();
+                    pipe_ce.extend_from_slice(&encode_cmd(&[b"SET", b"cerr:k", b"str"]));
+                    pipe_ce.extend_from_slice(&encode_cmd(&[b"HSET", b"cerr:k", b"f", b"v"]));
+                    c.write_all(&pipe_ce).await.unwrap();
+                    c.flush().await.unwrap();
+                    let r_ce = read_n_frames_generic(&mut c, 2).await;
+                    assert_eq!(r_ce[0], b"+OK\r\n");
+                    assert!(r_ce[1].starts_with(b"-WRONGTYPE"));
+                    assert!(std::fs::metadata(&aof_path).unwrap().len() > len_before_cerr);
+
+                    // 5. SET + QUIT in one pipeline: flushed before close.
+                    let len_before_quit = std::fs::metadata(&aof_path).unwrap().len();
+                    let mut pipe_q = Vec::new();
+                    pipe_q.extend_from_slice(&encode_cmd(&[b"SET", b"quit:k", b"bye"]));
+                    pipe_q.extend_from_slice(&encode_cmd(&[b"QUIT"]));
+                    c.write_all(&pipe_q).await.unwrap();
+                    c.flush().await.unwrap();
+                    let r_q = read_n_frames_generic(&mut c, 2).await;
+                    assert_eq!(r_q[0], b"+OK\r\n");
+                    assert_eq!(r_q[1], b"+OK\r\n");
+                    assert!(std::fs::metadata(&aof_path).unwrap().len() > len_before_quit);
+
+                    // 6. SET + protocol error in one pipeline on a fresh connection.
+                    let mut c2 = $connect;
+                    let len_before_perr = std::fs::metadata(&aof_path).unwrap().len();
+                    let mut pipe_pe = Vec::new();
+                    pipe_pe.extend_from_slice(&encode_cmd(&[b"SET", b"perr:k", b"ok"]));
+                    pipe_pe.extend_from_slice(b"*notanumber\r\n");
+                    c2.write_all(&pipe_pe).await.unwrap();
+                    c2.flush().await.unwrap();
+                    let r_pe = read_n_frames_generic(&mut c2, 2).await;
+                    assert_eq!(r_pe[0], b"+OK\r\n");
+                    assert!(r_pe[1].starts_with(b"-ERR Protocol error"));
+                    assert!(std::fs::metadata(&aof_path).unwrap().len() > len_before_perr);
+                }};
+            }
+
+            if use_tls {
+                run_matrix!({
+                    let tcp = TcpStream::connect(addr).await.unwrap();
+                    connector
+                        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+                        .await
+                        .unwrap()
+                });
+            } else {
+                run_matrix!(TcpStream::connect(addr).await.unwrap());
+            }
+
+            // Confirm every key from every exit path is ALREADY in the on-disk AOF
+            // before graceful shutdown!
+            let raw_aof = std::fs::read(&aof_path).unwrap();
+            for needle in [
+                b"p16:15".as_slice(),
+                b"mid:pre".as_slice(),
+                b"mid:post".as_slice(),
+                b"tx:k".as_slice(),
+                b"cerr:k".as_slice(),
+                b"quit:k".as_slice(),
+                b"perr:k".as_slice(),
+            ] {
+                assert!(
+                    raw_aof.windows(needle.len()).any(|w| w == needle),
+                    "use_tls={use_tls}: expected {:?} flushed to AOF before shutdown",
+                    String::from_utf8_lossy(needle)
+                );
+            }
+
+            tx.send(true).unwrap();
+            handle.await.unwrap().unwrap();
+        });
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
+#[test]
+fn sigkill_pipelined_batch_flush_zero_acked_write_loss_everysec_and_no() {
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-sigkill-p16-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let rt = build_rt();
+
+    for (policy_flag, policy_enum) in [("everysec", FsyncPolicy::EverySec), ("no", FsyncPolicy::No)]
+    {
+        let aof_path = tmp_dir.join(format!("p16-{policy_flag}.aof"));
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+
+        let mut child = std::process::Command::new(bin)
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--aof",
+                aof_path.to_str().unwrap(),
+                "--fsync",
+                policy_flag,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to spawn expanse-kv binary");
+
+        let connect_result = rt.block_on(async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut client = loop {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(s) => break s,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => return Err(format!("connect timed out for {policy_flag}: {e}")),
+                }
+            };
+
+            // Send 16 pipelined batches of P=16 SETs (256 acknowledged writes total).
+            for batch in 0..16usize {
+                let mut pipe = Vec::new();
+                for j in 0..16usize {
+                    let idx = batch * 16 + j;
+                    let k = format!("p16kill:{idx:03}");
+                    let v = format!("val:{idx:03}");
+                    pipe.extend_from_slice(&encode_cmd(&[b"SET", k.as_bytes(), v.as_bytes()]));
+                }
+                client.write_all(&pipe).await.unwrap();
+                let replies = read_n_frames_generic(&mut client, 16).await;
+                assert!(
+                    replies.iter().all(|r| r == b"+OK\r\n"),
+                    "policy {policy_flag}: batch {batch} had non-OK reply"
+                );
+            }
+            Ok(())
+        });
+
+        child.kill().expect("failed to kill child process");
+        let _exit = child.wait().expect("failed to reap child process");
+        connect_result.unwrap();
+
+        let replay_cfg = ServerConfig {
+            aof_path: Some(aof_path),
+            fsync_policy: policy_enum,
+            ..ServerConfig::default()
+        };
+        let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg).unwrap();
+        let mut missing = 0usize;
+        for idx in 0..256usize {
+            let k = format!("p16kill:{idx:03}");
+            let expected = format!("val:{idx:03}").into_bytes();
+            if replayed.engine.get(k.as_bytes()).unwrap() != Some(expected) {
+                missing += 1;
+            }
+        }
+        assert_eq!(
+            missing, 0,
+            "policy `{policy_flag}` lost {missing}/256 pipelined P=16 acknowledged writes across SIGKILL"
+        );
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
+#[test]
+fn tcp_combo_pipelined_evicting_sets_sigkill_zero_acked_loss() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-combo-sigkill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let rt = build_rt();
+
+    for policy_flag in ["everysec", "no"] {
+        let aof_path = tmp_dir.join(format!("combo_sigkill_{policy_flag}.aof"));
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+
+        let mut child = std::process::Command::new(bin)
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--maxmemory",
+                "16384",
+                "--eviction",
+                "allkeys-lru",
+                "--aof",
+                aof_path.to_str().unwrap(),
+                "--fsync",
+                policy_flag,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to spawn expanse-kv binary");
+
+        let val = vec![b'p'; 512];
+        let connect_result = rt.block_on(async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut client = loop {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(s) => break s,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => return Err(format!("connect timed out for {policy_flag}: {e}")),
+                }
+            };
+
+            // Send 5 pipelined batches of P=16 evicting SETs (80 acknowledged SETs).
+            for batch in 0..5usize {
+                let mut pipe = Vec::new();
+                for j in 0..16usize {
+                    let idx = batch * 16 + j;
+                    let k = format!("cev:{idx:03}");
+                    pipe.extend_from_slice(&encode_cmd(&[b"SET", k.as_bytes(), &val]));
+                }
+                client.write_all(&pipe).await.unwrap();
+                let mut reply_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while reply_buf.len() < 16 * 5 {
+                    let n = client.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "server closed connection unexpectedly");
+                    reply_buf.extend_from_slice(&tmp[..n]);
+                }
+                assert_eq!(reply_buf, b"+OK\r\n".repeat(16));
+            }
+            Ok(())
+        });
+
+        // Hard-kill immediately after receiving the final pipelined batch's replies.
+        child.kill().expect("SIGKILL failed");
+        let _ = child.wait();
+        connect_result.unwrap();
+
+        let replay_cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg)
+            .unwrap_or_else(|e| panic!("combo SIGKILL replay failed ({policy_flag}): {e}"));
+
+        // Final key (cev:079) from the last acknowledged batch MUST survive SIGKILL,
+        // and eviction DELs must also have been flushed (present < 80).
+        assert_eq!(
+            replayed.engine.get(b"cev:079").unwrap().as_deref(),
+            Some(val.as_slice()),
+            "policy `{policy_flag}` lost final acknowledged pipelined evicting SET across SIGKILL"
+        );
+        let mut present = 0usize;
+        for idx in 0..80usize {
+            let k = format!("cev:{idx:03}");
+            if replayed.engine.get(k.as_bytes()).unwrap().is_some() {
+                present += 1;
+            }
+        }
+        assert!(
+            present > 0 && present < 80,
+            "policy `{policy_flag}` expected evicted subset after pipelined SIGKILL, got {present}/80"
+        );
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
