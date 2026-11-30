@@ -8,7 +8,8 @@ and TLS 1.3), indexed by the
 > **Status: Phases 0–4 implemented, tested, and measured.**
 > The `expanse-kv` server binary, `no_std` RESP2/RESP3 core, 16-shard ordered
 > radix-trie engine with optimistic SeqLock inline slab, CRC64 snapshots, and
-> crash-safe AOF persistence are implemented and gated by CI.
+> AOF persistence (`always`/`everysec`/`no` fsync policies) are implemented and
+> gated by CI.
 
 ## Highlights
 
@@ -85,19 +86,32 @@ and TLS 1.3), indexed by the
     and cross-key causal prefix ordering.
   - **Current AOF semantics & Redis differences (full details in
     [`docs/PRD.md`](docs/PRD.md) §4):**
-    - Only `fsync=always` guarantees survival of acknowledged writes across
-      process `SIGKILL`. Under `fsync=everysec` and `fsync=no`, bytes wait in a
-      256 KiB user-space `BufWriter` (unlike Redis/Valkey, which `write(2)` to
-      the OS page cache before replying), so a process kill — not just power
-      loss — can lose up to ~1 s of acknowledged writes under `everysec` and an
-      unbounded window under `no`.
-    - On a failed AOF append or sync, the client receives an error, the
-      in-memory mutation stays applied, and the AOF latches a faulted state so
-      no subsequent writes append past a gap or partial frame (reads remain
-      available; `BGREWRITEAOF` rewrites a clean log and clears the fault).
-    - `maxmemory` evictions and passive/active TTL expiry deletes are not logged
-      (TTL expiry is persisted via absolute `PXAT`/`PEXPIREAT`; evicted keys
-      reappear after AOF replay).
+    - **Per-policy durability bounds (differs from Redis/Valkey):** Under
+      `fsync=everysec` and `fsync=no`, acknowledged writes wait in a 256 KiB
+      user-space `BufWriter` rather than issuing `write(2)` before replying
+      (unlike Redis/Valkey). All time bounds below are **best-effort** and
+      **void while the AOF is in a latched fault state**:
+      - `fsync=always`: zero acknowledged-write loss on process `SIGKILL` or
+        power loss (flushes and calls `sync_data()` before replying).
+      - `fsync=everysec`: best-effort ~1 s loss window on both process
+        `SIGKILL` and power/kernel loss (flushed and synced by the 1 s
+        background tick, buffer fill, or 4,096-write 1 s check).
+      - `fsync=no`: best-effort ~1 s loss window on process `SIGKILL` (the 1 s
+        background tick flushes buffered bytes to the OS page cache via
+        `write(2)` without calling `sync_data()`) and OS-managed/unbounded loss
+        window on power/kernel loss.
+    - A failed AOF append or sync of a write returns an error to that client
+      while leaving the in-memory mutation applied; a flush or sync failure in
+      the 1 s background tick latches the fault without returning an error to
+      earlier acknowledged writes (which may be lost on restart). In both cases
+      the AOF latches a faulted state so later writes are rejected before
+      modifying memory and cannot append past a gap or partial frame (reads
+      remain available; `BGREWRITEAOF` rewrites a clean log and clears the
+      fault).
+    - `maxmemory` eviction deletes are logged to the AOF as explicit `DEL`
+      commands in apply order (since `#105`). Passive/active TTL expiry deletes
+      remain unlogged and are reproduced deterministically via absolute
+      `PXAT`/`PEXPIREAT` timestamps.
     - Non-empty mutating `MULTI`/`EXEC` transactions are framed in enclosing
       `MULTI` ... `EXEC` records in the AOF; replay discards incomplete
       trailing `MULTI` blocks atomically and rejects nested or stray
@@ -120,6 +134,11 @@ Optional persistence and TLS 1.3 flags:
   --snapshot ./data/dump.ekvs \
   --tls-cert ./certs/server.pem --tls-key ./certs/server.key
 ```
+
+> **Note:** `--fsync everysec` carries a best-effort ~1 s acknowledged-write
+> loss window on both process `SIGKILL` and power loss (void while the AOF is
+> faulted). Use `--fsync always` if zero acknowledged-write loss across process
+> `SIGKILL` is required.
 
 ## Benchmarking & Verification
 

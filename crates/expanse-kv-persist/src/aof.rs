@@ -137,6 +137,8 @@ pub struct AofWriter {
     scratch: Vec<u8>,
     commands_appended: u64,
     bytes_appended: u64,
+    flushes_total: u64,
+    syncs_total: u64,
     dirty: bool,
 }
 
@@ -159,6 +161,8 @@ impl AofWriter {
             scratch: Vec::with_capacity(256),
             commands_appended: 0,
             bytes_appended: 0,
+            flushes_total: 0,
+            syncs_total: 0,
             dirty: false,
         })
     }
@@ -205,7 +209,9 @@ impl AofWriter {
         match self.policy {
             FsyncPolicy::Always => {
                 self.writer.flush()?;
+                self.flushes_total += 1;
                 self.writer.get_ref().sync_data()?;
+                self.syncs_total += 1;
                 self.last_sync = Instant::now();
                 self.dirty = false;
             }
@@ -214,7 +220,9 @@ impl AofWriter {
                     && self.last_sync.elapsed() >= Duration::from_secs(1)
                 {
                     self.writer.flush()?;
+                    self.flushes_total += 1;
                     self.writer.get_ref().sync_data()?;
+                    self.syncs_total += 1;
                     self.last_sync = Instant::now();
                     self.dirty = false;
                 }
@@ -256,14 +264,18 @@ impl AofWriter {
         match self.policy {
             FsyncPolicy::Always => {
                 self.writer.flush()?;
+                self.flushes_total += 1;
                 self.writer.get_ref().sync_data()?;
+                self.syncs_total += 1;
                 self.last_sync = Instant::now();
                 self.dirty = false;
             }
             FsyncPolicy::EverySec => {
                 if self.last_sync.elapsed() >= Duration::from_secs(1) {
                     self.writer.flush()?;
+                    self.flushes_total += 1;
                     self.writer.get_ref().sync_data()?;
+                    self.syncs_total += 1;
                     self.last_sync = Instant::now();
                     self.dirty = false;
                 }
@@ -281,11 +293,58 @@ impl AofWriter {
     pub fn sync_if_dirty(&mut self) -> Result<(), AofError> {
         if self.dirty {
             self.writer.flush()?;
+            self.flushes_total += 1;
             self.writer.get_ref().sync_data()?;
+            self.syncs_total += 1;
             self.last_sync = Instant::now();
             self.dirty = false;
         }
         Ok(())
+    }
+
+    /// Flushes buffered user-space bytes to the OS page cache (`write(2)`)
+    /// without calling `sync_data()`, if any un-flushed bytes are present.
+    ///
+    /// Called periodically by the server under [`FsyncPolicy::No`] so an idle
+    /// server does not leave acknowledged writes stranded indefinitely in the
+    /// user-space `BufWriter`. Leaves `dirty` unchanged because no `fsync` has
+    /// been issued.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] if flushing fails.
+    pub fn flush_buffered_to_page_cache(&mut self) -> Result<(), AofError> {
+        if !self.writer.buffer().is_empty() {
+            self.writer.flush()?;
+            self.flushes_total += 1;
+        }
+        Ok(())
+    }
+
+    /// Returns `true` if un-flushed bytes are currently sitting in the
+    /// user-space `BufWriter`.
+    #[must_use]
+    pub fn has_buffered_bytes(&self) -> bool {
+        !self.writer.buffer().is_empty()
+    }
+
+    /// Returns `true` if any writes have been appended since the last fsync.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Returns the total number of explicit user-space buffer flushes completed
+    /// by this writer.
+    #[must_use]
+    pub const fn flushes_total(&self) -> u64 {
+        self.flushes_total
+    }
+
+    /// Returns the total number of `sync_data`/`sync_all` calls completed by
+    /// this writer.
+    #[must_use]
+    pub const fn syncs_total(&self) -> u64 {
+        self.syncs_total
     }
 
     /// Flushes all buffered bytes and fsyncs the file to disk (graceful shutdown).
@@ -294,7 +353,9 @@ impl AofWriter {
     /// Returns [`AofError::Io`] if flushing or syncing fails.
     pub fn flush_and_sync(&mut self) -> Result<(), AofError> {
         self.writer.flush()?;
+        self.flushes_total += 1;
         self.writer.get_ref().sync_all()?;
+        self.syncs_total += 1;
         self.last_sync = Instant::now();
         self.dirty = false;
         Ok(())
@@ -677,6 +738,8 @@ where
                 scratch: Vec::with_capacity(256),
                 commands_appended: 0,
                 bytes_appended: 0,
+                flushes_total: 0,
+                syncs_total: 0,
                 dirty: false,
             })
         }
@@ -1074,5 +1137,47 @@ mod tests {
         }
 
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn flush_buffered_to_page_cache_under_no_writes_without_sync_and_preserves_dirty() {
+        let path = unique_temp_path("no-tick-flush");
+        let mut w = AofWriter::open(&path, FsyncPolicy::No).unwrap();
+        assert!(!w.has_buffered_bytes());
+        assert!(!w.is_dirty());
+        assert_eq!(w.flushes_total(), 0);
+        assert_eq!(w.syncs_total(), 0);
+
+        // No-op when buffer is empty.
+        w.flush_buffered_to_page_cache().unwrap();
+        assert_eq!(w.flushes_total(), 0);
+        assert_eq!(w.syncs_total(), 0);
+
+        // Small write sits in BufWriter until flushed.
+        w.append(&[b"SET", b"idle_k", b"idle_v"]).unwrap();
+        assert!(w.has_buffered_bytes());
+        assert!(w.is_dirty());
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 0);
+
+        // write(2)-only flush writes to OS page cache, never calls sync_data,
+        // and leaves `dirty` set because no fsync has happened.
+        w.flush_buffered_to_page_cache().unwrap();
+        assert!(!w.has_buffered_bytes());
+        assert!(w.is_dirty(), "write(2)-only flush must not clear dirty");
+        assert_eq!(w.flushes_total(), 1);
+        assert_eq!(w.syncs_total(), 0);
+        assert!(std::fs::metadata(&path).unwrap().len() > 0);
+
+        // Second call with empty buffer is a no-op.
+        w.flush_buffered_to_page_cache().unwrap();
+        assert_eq!(w.flushes_total(), 1);
+        assert_eq!(w.syncs_total(), 0);
+
+        // Graceful shutdown flush_and_sync still syncs and clears dirty.
+        w.flush_and_sync().unwrap();
+        assert!(!w.is_dirty());
+        assert_eq!(w.syncs_total(), 1);
+
+        let _ = std::fs::remove_file(&path);
     }
 }

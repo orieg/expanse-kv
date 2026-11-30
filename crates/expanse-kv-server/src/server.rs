@@ -142,8 +142,10 @@ impl RunningServer {
             }
         });
 
-        // Spawn 1-second background AOF fsync task for FsyncPolicy::EverySec so
-        // an idle server flushes buffered writes within 1 second before SIGKILL.
+        // Spawn 1-second background AOF tick: flushes and calls sync_data()
+        // under FsyncPolicy::EverySec, and issues a write(2)-only page-cache
+        // flush under FsyncPolicy::No so idle servers do not leave buffered
+        // writes stranded indefinitely in user space before SIGKILL.
         let aof_sync_state = Arc::clone(&self.state);
         let aof_sync_handle = tokio::spawn(async move {
             let mut ticker = tokio::time::interval(Duration::from_secs(1));

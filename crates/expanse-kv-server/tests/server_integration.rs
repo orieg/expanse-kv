@@ -1753,3 +1753,104 @@ fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+/// Real-process `SIGKILL` test for the 1 s `write(2)`-only AOF tick under
+/// `--fsync no`: an idle server with a small acknowledged write (well below
+/// the 256 KiB `BufWriter` threshold) flushes buffered bytes to the OS page
+/// cache on the background tick so the write survives `SIGKILL` and replays
+/// cleanly. Fails without the `FsyncPolicy::No` tick branch.
+#[test]
+fn tcp_aof_no_idle_tick_survives_sigkill() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+    use std::time::Duration;
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let tmp_dir =
+        std::env::temp_dir().join(format!("expanse-kv-no-tick-sigkill-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&tmp_dir);
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let aof_path = tmp_dir.join("appendonly.aof");
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+
+    let mut child = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--aof",
+            aof_path.to_str().unwrap(),
+            "--fsync",
+            "no",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn expanse-kv subprocess");
+
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let mut client = rt.block_on(async {
+        for _ in 0..100 {
+            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)).await {
+                return s;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        panic!("expanse-kv subprocess failed to listen on port {port}");
+    });
+
+    rt.block_on(async {
+        let r = send_and_recv(&mut client, &[b"SET", b"idle_no_key", b"idle_no_val"]).await;
+        assert_eq!(r, b"+OK\r\n");
+    });
+    drop(client);
+
+    // Bounded poll until the 1 s background write(2)-only tick flushes the
+    // small write out of the 256 KiB BufWriter into the OS page cache.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let mut flushed_len = 0u64;
+    while std::time::Instant::now() < deadline {
+        flushed_len = std::fs::metadata(&aof_path).map(|m| m.len()).unwrap_or(0);
+        if flushed_len > 0 {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(
+        flushed_len > 0,
+        "idle --fsync no server did not flush buffered write within 5 s"
+    );
+
+    // Hard-kill the server process (SIGKILL on Unix).
+    child.kill().expect("SIGKILL failed");
+    let _ = child.wait();
+
+    // Replay the AOF and confirm the write survived SIGKILL.
+    let replay_cfg = ServerConfig {
+        port: 0,
+        aof_path: Some(aof_path),
+        fsync_policy: FsyncPolicy::No,
+        engine: EngineConfig {
+            max_memory: 0,
+            eviction_policy: EvictionPolicy::NoEviction,
+            shards: 4,
+        },
+        ..ServerConfig::default()
+    };
+    let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg)
+        .expect("replay after SIGKILL under fsync=no failed");
+    assert_eq!(
+        replayed.engine.get(b"idle_no_key").unwrap().as_deref(),
+        Some(b"idle_no_val".as_slice()),
+        "acknowledged write flushed by 1 s tick under fsync=no must survive SIGKILL"
+    );
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
