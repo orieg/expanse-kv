@@ -217,6 +217,7 @@ type AofPreAppendHook = std::sync::Arc<dyn Fn(&[&[u8]]) + Send + Sync>;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum AofIoOp {
     Append,
+    Flush,
     Sync,
     PostRename,
 }
@@ -803,29 +804,69 @@ impl ServerState {
         })
     }
 
-    /// Periodically flushes and fsyncs buffered AOF writes when
-    /// `FsyncPolicy::EverySec` is configured. Latches the AOF fault state on
-    /// I/O error so no subsequent writes append past a failed sync.
+    /// Periodically flushes (and under `FsyncPolicy::EverySec`, fsyncs)
+    /// buffered AOF writes.
+    ///
+    /// - Under `FsyncPolicy::EverySec`: flushes and calls `sync_data()` when
+    ///   `dirty` is set.
+    /// - Under `FsyncPolicy::No`: flushes buffered user-space bytes to the OS
+    ///   page cache (`write(2)` only, no `sync_data()`) when un-flushed bytes
+    ///   exist in `BufWriter`, leaving `dirty` unchanged.
+    /// - Under `FsyncPolicy::Always`: no-op (writes already flush and fsync
+    ///   before replying).
+    ///
+    /// Latches the AOF fault state on I/O error so no subsequent writes append
+    /// past a failed flush or sync.
     pub fn sync_aof_if_dirty(&self) {
-        if self.aof_fsync == FsyncPolicy::EverySec
-            && let Some(aof_mutex) = &self.aof
-            && let Ok(mut guard) = aof_mutex.lock()
-            && guard.faulted.is_none()
-        {
-            #[cfg(test)]
-            if let Some(ref hook) = self.aof_io_fault_hook
-                && let Err(e) = hook(AofIoOp::Sync, guard.writer.path(), &[])
-            {
-                let msg = format!("ERR AOF sync failed: {e}");
-                guard.faulted = Some(msg);
-                self.aof_faulted.store(true, Ordering::Release);
-                return;
+        if self.aof_faulted.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(aof_mutex) = &self.aof else {
+            return;
+        };
+        match self.aof_fsync {
+            FsyncPolicy::EverySec => {
+                if let Ok(mut guard) = aof_mutex.lock()
+                    && guard.faulted.is_none()
+                {
+                    #[cfg(test)]
+                    if let Some(ref hook) = self.aof_io_fault_hook
+                        && let Err(e) = hook(AofIoOp::Sync, guard.writer.path(), &[])
+                    {
+                        let msg = format!("ERR AOF sync failed: {e}");
+                        guard.faulted = Some(msg);
+                        self.aof_faulted.store(true, Ordering::Release);
+                        return;
+                    }
+                    if let Err(e) = guard.writer.sync_if_dirty() {
+                        let msg = format!("ERR AOF sync failed: {e}");
+                        guard.faulted = Some(msg);
+                        self.aof_faulted.store(true, Ordering::Release);
+                    }
+                }
             }
-            if let Err(e) = guard.writer.sync_if_dirty() {
-                let msg = format!("ERR AOF sync failed: {e}");
-                guard.faulted = Some(msg);
-                self.aof_faulted.store(true, Ordering::Release);
+            FsyncPolicy::No => {
+                if let Ok(mut guard) = aof_mutex.lock()
+                    && guard.faulted.is_none()
+                    && guard.writer.has_buffered_bytes()
+                {
+                    #[cfg(test)]
+                    if let Some(ref hook) = self.aof_io_fault_hook
+                        && let Err(e) = hook(AofIoOp::Flush, guard.writer.path(), &[])
+                    {
+                        let msg = format!("ERR AOF flush failed: {e}");
+                        guard.faulted = Some(msg);
+                        self.aof_faulted.store(true, Ordering::Release);
+                        return;
+                    }
+                    if let Err(e) = guard.writer.flush_buffered_to_page_cache() {
+                        let msg = format!("ERR AOF flush failed: {e}");
+                        guard.faulted = Some(msg);
+                        self.aof_faulted.store(true, Ordering::Release);
+                    }
+                }
             }
+            FsyncPolicy::Always => {}
         }
     }
 
@@ -8719,5 +8760,234 @@ mod tests {
             );
             assert_eq!(engine.getbit(b"bkey", 7).unwrap(), 1);
         }
+    }
+
+    #[test]
+    fn aof_no_tick_flushes_without_sync_preserves_dirty_and_skips_when_empty() {
+        let dir =
+            std::env::temp_dir().join(format!("expanse-kv-no-tick-unit-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::No,
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let mut out = Vec::new();
+
+        // Tick on empty buffer does not flush.
+        state.sync_aof_if_dirty();
+        {
+            let guard = state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.writer.flushes_total(), 0);
+            assert_eq!(guard.writer.syncs_total(), 0);
+        }
+
+        // Small write stays in user-space BufWriter before tick.
+        let mut reader = state.engine.reader();
+        state.handle_command(
+            &[b"SET", b"tick_k", b"tick_v"],
+            &mut conn,
+            &mut reader,
+            &mut out,
+        );
+        assert_eq!(out, b"+OK\r\n");
+        assert_eq!(std::fs::metadata(&aof_path).unwrap().len(), 0);
+
+        // Tick flushes to OS page cache without calling sync_data and without clearing dirty.
+        state.sync_aof_if_dirty();
+        assert!(
+            std::fs::metadata(&aof_path).unwrap().len() > 0,
+            "fsync=no tick must flush buffered bytes to OS page cache"
+        );
+        {
+            let guard = state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.writer.flushes_total(), 1);
+            assert_eq!(
+                guard.writer.syncs_total(),
+                0,
+                "fsync=no tick must never call sync_data"
+            );
+            assert!(
+                guard.writer.is_dirty(),
+                "fsync=no write(2)-only tick must preserve dirty flag"
+            );
+            assert!(!guard.writer.has_buffered_bytes());
+        }
+
+        // Subsequent tick with no new writes is a no-op.
+        state.sync_aof_if_dirty();
+        {
+            let guard = state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.writer.flushes_total(), 1);
+            assert_eq!(guard.writer.syncs_total(), 0);
+        }
+
+        // Always policy tick remains a no-op (no extra flush or sync).
+        let always_path = dir.join("always.aof");
+        let always_cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(always_path),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        let always_state = ServerState::from_config(&always_cfg).unwrap();
+        let mut always_conn = ConnState::new(true);
+        let mut always_reader = always_state.engine.reader();
+        out.clear();
+        always_state.handle_command(
+            &[b"SET", b"ak", b"av"],
+            &mut always_conn,
+            &mut always_reader,
+            &mut out,
+        );
+        assert_eq!(out, b"+OK\r\n");
+        let (flushes_before, syncs_before) = {
+            let guard = always_state.aof.as_ref().unwrap().lock().unwrap();
+            (guard.writer.flushes_total(), guard.writer.syncs_total())
+        };
+        always_state.sync_aof_if_dirty();
+        {
+            let guard = always_state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.writer.flushes_total(), flushes_before);
+            assert_eq!(guard.writer.syncs_total(), syncs_before);
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn aof_no_tick_fault_latches_and_subsequent_tick_skips_when_faulted() {
+        let dir =
+            std::env::temp_dir().join(format!("expanse-kv-no-tick-fault-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let flush_calls = std::sync::Arc::new(AtomicU64::new(0));
+        let flush_calls_hook = std::sync::Arc::clone(&flush_calls);
+        state.aof_io_fault_hook = Some(std::sync::Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Flush {
+                flush_calls_hook.fetch_add(1, Ordering::Relaxed);
+                return Err("injected ENOSPC on no-tick flush".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        let mut reader = state.engine.reader();
+        let mut out = Vec::new();
+        state.handle_command(&[b"SET", b"k1", b"v1"], &mut conn, &mut reader, &mut out);
+        assert_eq!(out, b"+OK\r\n");
+
+        // First tick hits injected Flush failure and latches AOF fault.
+        state.sync_aof_if_dirty();
+        assert_eq!(flush_calls.load(Ordering::Relaxed), 1);
+        assert!(state.aof_faulted.load(Ordering::Acquire));
+
+        // Subsequent write is rejected with AOF_FAULTED_ERR.
+        out.clear();
+        state.handle_command(&[b"SET", b"k2", b"v2"], &mut conn, &mut reader, &mut out);
+        assert!(
+            std::str::from_utf8(&out)
+                .unwrap()
+                .contains("ERR AOF is in error state"),
+            "expected latched fault error, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+
+        // Subsequent tick MUST skip while faulted (must not invoke Flush again).
+        state.sync_aof_if_dirty();
+        assert_eq!(
+            flush_calls.load(Ordering::Relaxed),
+            1,
+            "tick must not attempt flush while AOF is faulted"
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn aof_no_tick_busy_server_sanity() {
+        let dir =
+            std::env::temp_dir().join(format!("expanse-kv-no-tick-busy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::No,
+            ..ServerConfig::default()
+        };
+        let state = std::sync::Arc::new(ServerState::from_config(&cfg).unwrap());
+        let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+
+        let tick_state = std::sync::Arc::clone(&state);
+        let tick_done = std::sync::Arc::clone(&done);
+        let ticker = std::thread::spawn(move || {
+            while !tick_done.load(Ordering::Acquire) {
+                tick_state.sync_aof_if_dirty();
+                std::thread::yield_now();
+            }
+            tick_state.sync_aof_if_dirty();
+        });
+
+        let mut writers = Vec::new();
+        for t in 0..4u32 {
+            let st = std::sync::Arc::clone(&state);
+            writers.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                let mut reader = st.engine.reader();
+                let mut out = Vec::new();
+                for i in 0..200u32 {
+                    let k = format!("busy:{t}:{i}").into_bytes();
+                    let v = format!("val:{t}:{i}").into_bytes();
+                    out.clear();
+                    st.handle_command(&[b"SET", &k, &v], &mut conn, &mut reader, &mut out);
+                    assert_eq!(out, b"+OK\r\n");
+                }
+            }));
+        }
+
+        for w in writers {
+            w.join().unwrap();
+        }
+        done.store(true, Ordering::Release);
+        ticker.join().unwrap();
+
+        assert!(!state.aof_faulted.load(Ordering::Acquire));
+        {
+            let guard = state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(guard.writer.syncs_total(), 0);
+            assert!(!guard.writer.has_buffered_bytes());
+        }
+
+        let replayed = ServerState::from_config(&cfg).unwrap();
+        for t in 0..4u32 {
+            for i in 0..200u32 {
+                let k = format!("busy:{t}:{i}").into_bytes();
+                let v = format!("val:{t}:{i}").into_bytes();
+                assert_eq!(
+                    replayed.engine.get(&k).unwrap().as_deref(),
+                    Some(v.as_slice())
+                );
+            }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
