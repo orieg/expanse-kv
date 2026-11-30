@@ -1336,8 +1336,9 @@ impl ServerState {
             .map(|r| r.seq_token)
             .max()
             .unwrap_or(0);
-        let buffered = self.aof_buffered_seq.load(Ordering::Acquire);
-        let target = max_seq.max(buffered);
+        // Campaign A (#84) ablation arm_c: writer flush target scoped to this
+        // connection's own max_seq only (no chasing newer buffered_seq).
+        let target = max_seq;
 
         if let Err((err_msg, flushed_seq)) = self.flush_aof_up_to(target) {
             let mut rebuilt = Vec::with_capacity(write_buf.len() + 64);
