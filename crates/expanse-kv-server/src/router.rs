@@ -509,6 +509,18 @@ pub struct ServerState {
     /// Number of times a live command entered the exclusive eviction-logging
     /// slow path (fallback for large values, `MSET`, or OOM).
     pub aof_eviction_slow_path_total: AtomicU64,
+    /// Diagnostic (#117): stale-pick CAS retries in `evict_concurrent_step`.
+    pub diag_evict_cas_retries_total: AtomicU64,
+    /// Diagnostic (#117): total `aof_mutex.lock()` calls in `commit_aof_raw_ordered`.
+    pub diag_aof_mutex_lock_calls: AtomicU64,
+    /// Diagnostic (#117): cumulative nanoseconds waiting on `aof_mutex.lock()`.
+    pub diag_aof_mutex_wait_ns: AtomicU64,
+    /// Diagnostic (#117): cumulative nanoseconds spent waiting on `aof_cond.wait()`.
+    pub diag_aof_cond_wait_ns: AtomicU64,
+    /// Diagnostic (#117): cumulative nanoseconds in `dispatch_with_eviction_slow_path`.
+    pub diag_slow_path_ns_total: AtomicU64,
+    /// Diagnostic (#117): maximum single `dispatch_with_eviction_slow_path` stall (ns).
+    pub diag_slow_path_max_ns: AtomicU64,
     /// Test-only deterministic hook invoked immediately after
     /// `AofSeqTicket::acquire` and before engine mutation to test per-key
     /// `AofKeyGate` serialization against sequence-inversion races.
@@ -562,6 +574,12 @@ impl ServerState {
             cursors: Mutex::new(CursorTable::new()),
             aof_eviction_concurrent_total: AtomicU64::new(0),
             aof_eviction_slow_path_total: AtomicU64::new(0),
+            diag_evict_cas_retries_total: AtomicU64::new(0),
+            diag_aof_mutex_lock_calls: AtomicU64::new(0),
+            diag_aof_mutex_wait_ns: AtomicU64::new(0),
+            diag_aof_cond_wait_ns: AtomicU64::new(0),
+            diag_slow_path_ns_total: AtomicU64::new(0),
+            diag_slow_path_max_ns: AtomicU64::new(0),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -788,6 +806,12 @@ impl ServerState {
             cursors: Mutex::new(CursorTable::new()),
             aof_eviction_concurrent_total: AtomicU64::new(0),
             aof_eviction_slow_path_total: AtomicU64::new(0),
+            diag_evict_cas_retries_total: AtomicU64::new(0),
+            diag_aof_mutex_lock_calls: AtomicU64::new(0),
+            diag_aof_mutex_wait_ns: AtomicU64::new(0),
+            diag_aof_cond_wait_ns: AtomicU64::new(0),
+            diag_slow_path_ns_total: AtomicU64::new(0),
+            diag_slow_path_max_ns: AtomicU64::new(0),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -1073,6 +1097,17 @@ impl ServerState {
     /// flushing or fsyncing fails.
     pub fn flush_aof(&self) -> Result<(), String> {
         if let Some(aof_mutex) = &self.aof {
+            eprintln!(
+                "DIAG_117_SUMMARY={{\"arm\":\"bf478ef_counters\",\"aof_eviction_concurrent_total\":{},\"aof_eviction_slow_path_total\":{},\"diag_evict_cas_retries_total\":{},\"diag_aof_mutex_lock_calls\":{},\"diag_aof_mutex_wait_ns\":{},\"diag_aof_cond_wait_ns\":{},\"diag_slow_path_ns_total\":{},\"diag_slow_path_max_ns\":{}}}",
+                self.aof_eviction_concurrent_total.load(Ordering::Relaxed),
+                self.aof_eviction_slow_path_total.load(Ordering::Relaxed),
+                self.diag_evict_cas_retries_total.load(Ordering::Relaxed),
+                self.diag_aof_mutex_lock_calls.load(Ordering::Relaxed),
+                self.diag_aof_mutex_wait_ns.load(Ordering::Relaxed),
+                self.diag_aof_cond_wait_ns.load(Ordering::Relaxed),
+                self.diag_slow_path_ns_total.load(Ordering::Relaxed),
+                self.diag_slow_path_max_ns.load(Ordering::Relaxed),
+            );
             let mut guard = aof_mutex
                 .lock()
                 .map_err(|_| "AOF mutex poisoned".to_string())?;
@@ -1460,9 +1495,16 @@ impl ServerState {
             return Ok(());
         };
 
+        let t_lock = std::time::Instant::now();
         let mut st = aof_mutex
             .lock()
             .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+        self.diag_aof_mutex_lock_calls
+            .fetch_add(1, Ordering::Relaxed);
+        self.diag_aof_mutex_wait_ns.fetch_add(
+            u64::try_from(t_lock.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
 
         if seq != st.next_emit_seq {
             st.pending.insert(
@@ -1471,7 +1513,12 @@ impl ServerState {
             );
             while st.next_emit_seq <= seq {
                 st.waiters += 1;
+                let t_cond = std::time::Instant::now();
                 let wait_res = self.aof_cond.wait(st);
+                self.diag_aof_cond_wait_ns.fetch_add(
+                    u64::try_from(t_cond.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
                 match wait_res {
                     Ok(mut g) => {
                         g.waiters = g.waiters.saturating_sub(1);
@@ -1680,11 +1727,17 @@ impl ServerState {
     ) {
         self.aof_eviction_slow_path_total
             .fetch_add(1, Ordering::Relaxed);
+        let t_slow = std::time::Instant::now();
         let reply_start = out.len();
         let tx_write = self.tx_gate.write();
         if self.aof_faulted.load(Ordering::Acquire) {
             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
             encode_simple_error(AOF_FAULTED_ERR, out);
+            let elapsed = u64::try_from(t_slow.elapsed().as_nanos()).unwrap_or(u64::MAX);
+            self.diag_slow_path_ns_total
+                .fetch_add(elapsed, Ordering::Relaxed);
+            self.diag_slow_path_max_ns
+                .fetch_max(elapsed, Ordering::Relaxed);
             return;
         }
         let mut tx_sink: (Vec<u8>, u64) = (Vec::new(), 0);
@@ -1705,6 +1758,11 @@ impl ServerState {
             "pre-eviction under tx_gate.write() must not return EvictionNeeded"
         );
         drop(tx_write);
+        let elapsed = u64::try_from(t_slow.elapsed().as_nanos()).unwrap_or(u64::MAX);
+        self.diag_slow_path_ns_total
+            .fetch_add(elapsed, Ordering::Relaxed);
+        self.diag_slow_path_max_ns
+            .fetch_max(elapsed, Ordering::Relaxed);
 
         if tx_sink.1 > 0 {
             #[cfg(test)]
@@ -1820,6 +1878,8 @@ impl ServerState {
         drop(key_guard);
         if !deleted {
             // Stale pick: dropping `seq_ticket` skips its sequence slot cleanly.
+            self.diag_evict_cas_retries_total
+                .fetch_add(1, Ordering::Relaxed);
             return Ok(Some(false));
         }
         #[cfg(test)]
