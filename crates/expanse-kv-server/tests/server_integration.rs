@@ -2007,6 +2007,7 @@ fn tcp_and_tls_batch_flush_all_exit_paths_and_mid_batch_1mib_threshold() {
                         pipe.extend_from_slice(&encode_cmd(&[b"SET", k.as_bytes(), b"val"]));
                     }
                     c.write_all(&pipe).await.unwrap();
+                    c.flush().await.unwrap();
                     let replies = read_n_frames_generic(&mut c, 16).await;
                     assert!(replies.iter().all(|r| r == b"+OK\r\n"));
                     assert!(
@@ -2022,6 +2023,7 @@ fn tcp_and_tls_batch_flush_all_exit_paths_and_mid_batch_1mib_threshold() {
                     c.write_all(&encode_cmd(&[b"SET", b"big", &big_val]))
                         .await
                         .unwrap();
+                    c.flush().await.unwrap();
                     assert_eq!(read_n_frames_generic(&mut c, 1).await[0], b"+OK\r\n");
                     let len_before_1m = std::fs::metadata(&aof_path).unwrap().len();
 
@@ -2030,6 +2032,7 @@ fn tcp_and_tls_batch_flush_all_exit_paths_and_mid_batch_1mib_threshold() {
                     pipe_1m.extend_from_slice(&encode_cmd(&[b"GET", b"big"]));
                     pipe_1m.extend_from_slice(&encode_cmd(&[b"SET", b"mid:post", b"2"]));
                     c.write_all(&pipe_1m).await.unwrap();
+                    c.flush().await.unwrap();
                     let r_1m = read_n_frames_generic(&mut c, 3).await;
                     assert_eq!(r_1m[0], b"+OK\r\n");
                     assert_eq!(r_1m[2], b"+OK\r\n");
@@ -2043,6 +2046,7 @@ fn tcp_and_tls_batch_flush_all_exit_paths_and_mid_batch_1mib_threshold() {
                     pipe_tx.extend_from_slice(&encode_cmd(&[b"SET", b"tx:k", b"tx:v"]));
                     pipe_tx.extend_from_slice(&encode_cmd(&[b"EXEC"]));
                     c.write_all(&pipe_tx).await.unwrap();
+                    c.flush().await.unwrap();
                     let r_tx = read_n_frames_generic(&mut c, 3).await;
                     assert_eq!(r_tx[0], b"+OK\r\n");
                     assert_eq!(r_tx[1], b"+QUEUED\r\n");
@@ -2055,6 +2059,7 @@ fn tcp_and_tls_batch_flush_all_exit_paths_and_mid_batch_1mib_threshold() {
                     pipe_ce.extend_from_slice(&encode_cmd(&[b"SET", b"cerr:k", b"str"]));
                     pipe_ce.extend_from_slice(&encode_cmd(&[b"HSET", b"cerr:k", b"f", b"v"]));
                     c.write_all(&pipe_ce).await.unwrap();
+                    c.flush().await.unwrap();
                     let r_ce = read_n_frames_generic(&mut c, 2).await;
                     assert_eq!(r_ce[0], b"+OK\r\n");
                     assert!(r_ce[1].starts_with(b"-WRONGTYPE"));
@@ -2066,6 +2071,7 @@ fn tcp_and_tls_batch_flush_all_exit_paths_and_mid_batch_1mib_threshold() {
                     pipe_q.extend_from_slice(&encode_cmd(&[b"SET", b"quit:k", b"bye"]));
                     pipe_q.extend_from_slice(&encode_cmd(&[b"QUIT"]));
                     c.write_all(&pipe_q).await.unwrap();
+                    c.flush().await.unwrap();
                     let r_q = read_n_frames_generic(&mut c, 2).await;
                     assert_eq!(r_q[0], b"+OK\r\n");
                     assert_eq!(r_q[1], b"+OK\r\n");
@@ -2078,6 +2084,7 @@ fn tcp_and_tls_batch_flush_all_exit_paths_and_mid_batch_1mib_threshold() {
                     pipe_pe.extend_from_slice(&encode_cmd(&[b"SET", b"perr:k", b"ok"]));
                     pipe_pe.extend_from_slice(b"*notanumber\r\n");
                     c2.write_all(&pipe_pe).await.unwrap();
+                    c2.flush().await.unwrap();
                     let r_pe = read_n_frames_generic(&mut c2, 2).await;
                     assert_eq!(r_pe[0], b"+OK\r\n");
                     assert!(r_pe[1].starts_with(b"-ERR Protocol error"));
