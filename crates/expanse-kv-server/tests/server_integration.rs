@@ -1633,10 +1633,169 @@ fn tcp_aof_eviction_and_type_reuse_replays_cleanly_across_policies() {
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
 
+/// Shared helper for subprocess-spawning `SIGKILL` integration tests.
+///
+/// Redirects child stderr to a temp file, kills and reaps the child on `Drop`
+/// (including panic unwind), and formats full diagnostics (`policy`, `SET`
+/// index, `try_wait()` exit status, `port`, and stderr tail) on connect
+/// failure, EOF, or unexpected reply. Does not add retries or alter port
+/// selection.
+struct SubprocessGuard {
+    child: std::process::Child,
+    stderr_path: std::path::PathBuf,
+    port: u16,
+    policy: String,
+}
+
+impl SubprocessGuard {
+    fn spawn(
+        bin: &str,
+        args: &[&str],
+        stderr_path: std::path::PathBuf,
+        port: u16,
+        policy: &str,
+    ) -> Self {
+        let stderr_file = std::fs::File::create(&stderr_path)
+            .expect("failed to create subprocess stderr temp file");
+        let child = std::process::Command::new(bin)
+            .args(args)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::from(stderr_file))
+            .spawn()
+            .expect("failed to spawn expanse-kv subprocess");
+        Self {
+            child,
+            stderr_path,
+            port,
+            policy: policy.to_string(),
+        }
+    }
+
+    fn kill_and_wait(&mut self) {
+        self.child.kill().expect("SIGKILL failed");
+        let _ = self.child.wait();
+    }
+
+    fn stderr_tail(&self, max_bytes: usize) -> String {
+        match std::fs::read(&self.stderr_path) {
+            Ok(bytes) if bytes.is_empty() => "<empty>".to_string(),
+            Ok(bytes) => {
+                let start = bytes.len().saturating_sub(max_bytes);
+                String::from_utf8_lossy(&bytes[start..]).into_owned()
+            }
+            Err(e) => format!("<unreadable stderr file: {e}>"),
+        }
+    }
+
+    fn format_diagnostics(&mut self, set_index: Option<u32>, detail: &str) -> String {
+        let status_desc = match self.child.try_wait() {
+            Ok(Some(status)) => format!("exited ({status})"),
+            Ok(None) => "still running".to_string(),
+            Err(e) => format!("try_wait error ({e})"),
+        };
+        let tail = self.stderr_tail(4096);
+        format!(
+            "{detail} [policy={}, set_index={set_index:?}, port={}, child_status={status_desc}, stderr_tail={tail:?}]",
+            self.policy, self.port
+        )
+    }
+
+    async fn send_and_recv(
+        &mut self,
+        stream: &mut TcpStream,
+        cmd: &[&[u8]],
+        set_index: Option<u32>,
+    ) -> Vec<u8> {
+        let wire = encode_cmd(cmd);
+        if let Err(e) = stream.write_all(&wire).await {
+            panic!(
+                "{}",
+                self.format_diagnostics(set_index, &format!("write error: {e}"))
+            );
+        }
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        loop {
+            let n = match stream.read(&mut chunk).await {
+                Ok(n) => n,
+                Err(e) => {
+                    panic!(
+                        "{}",
+                        self.format_diagnostics(set_index, &format!("read error: {e}"))
+                    );
+                }
+            };
+            if n == 0 {
+                panic!(
+                    "{}",
+                    self.format_diagnostics(set_index, "unexpected EOF while reading RESP frame")
+                );
+            }
+            buf.extend_from_slice(&chunk[..n]);
+            if let Ok(ParseStatus::Complete { consumed, .. }) = parse_frame(&buf) {
+                return buf[..consumed].to_vec();
+            }
+        }
+    }
+}
+
+impl Drop for SubprocessGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+#[test]
+fn subprocess_guard_reports_early_exit_status_and_stderr_line() {
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-guard-diag-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let stderr_path = tmp_dir.join("early_exit.stderr");
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let bad_flag = "--invalid-flag-for-subprocess-guard-test";
+
+    let mut guard = SubprocessGuard::spawn(bin, &[bad_flag], stderr_path, 12345, "everysec");
+
+    // Synchronize directly on the child exiting on the invalid flag (no sleep).
+    let status = guard.child.wait().expect("wait for early child exit");
+    assert!(
+        !status.success(),
+        "expected non-zero exit status on invalid flag"
+    );
+
+    let msg = guard.format_diagnostics(Some(7), "unexpected EOF while reading RESP frame");
+    assert!(
+        msg.contains("policy=everysec"),
+        "diagnostic missing policy: {msg}"
+    );
+    assert!(
+        msg.contains("set_index=Some(7)"),
+        "diagnostic missing set_index: {msg}"
+    );
+    assert!(msg.contains("port=12345"), "diagnostic missing port: {msg}");
+    assert!(
+        msg.contains("child_status=exited ("),
+        "diagnostic missing child exit status: {msg}"
+    );
+    assert!(
+        msg.contains(bad_flag),
+        "diagnostic missing child stderr line containing {bad_flag:?}: {msg}"
+    );
+
+    drop(guard);
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
 #[test]
 fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
     use expanse_kv_engine::{EngineConfig, EvictionPolicy};
-    use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     let tmp_dir = std::env::temp_dir().join(format!(
@@ -1654,19 +1813,22 @@ fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
 
     for fsync_str in ["always", "everysec", "no"] {
         let aof_path = tmp_dir.join(format!("sigkill_{fsync_str}.aof"));
+        let stderr_path = tmp_dir.join(format!("sigkill_{fsync_str}.stderr"));
         // Reserve an ephemeral port and release it just before spawning the server.
         let port = {
             let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             probe.local_addr().unwrap().port()
         };
 
-        let mut child = Command::new(bin)
-            .args([
+        let port_str = port.to_string();
+        let mut guard = SubprocessGuard::spawn(
+            bin,
+            &[
                 "serve",
                 "--bind",
                 "127.0.0.1",
                 "--port",
-                &port.to_string(),
+                &port_str,
                 "--maxmemory",
                 "16384",
                 "--eviction",
@@ -1675,11 +1837,11 @@ fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
                 aof_path.to_str().unwrap(),
                 "--fsync",
                 fsync_str,
-            ])
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .expect("failed to spawn expanse-kv binary");
+            ],
+            stderr_path,
+            port,
+            fsync_str,
+        );
 
         let addr = format!("127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -1690,7 +1852,13 @@ fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
                     Err(_) if Instant::now() < deadline => {
                         tokio::task::yield_now().await;
                     }
-                    Err(e) => panic!("server ({fsync_str}) did not start in time: {e}"),
+                    Err(e) => panic!(
+                        "{}",
+                        guard.format_diagnostics(
+                            None,
+                            &format!("server did not start in time: {e}")
+                        )
+                    ),
                 }
             }
         });
@@ -1702,15 +1870,21 @@ fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
         rt.block_on(async {
             for i in 0..count {
                 let k = format!("sk:{fsync_str}:{i:03}").into_bytes();
-                let r = send_and_recv(&mut client, &[b"SET", &k, &val]).await;
-                assert_eq!(r, b"+OK\r\n", "policy={fsync_str} SET {i} failed: {r:?}");
+                let r = guard
+                    .send_and_recv(&mut client, &[b"SET", &k, &val], Some(i))
+                    .await;
+                assert_eq!(
+                    r,
+                    b"+OK\r\n",
+                    "{}",
+                    guard.format_diagnostics(Some(i), &format!("unexpected reply: {r:?}"))
+                );
             }
         });
         drop(client);
 
         // Hard-kill the server process (`SIGKILL` on Unix).
-        child.kill().expect("SIGKILL failed");
-        let _ = child.wait();
+        guard.kill_and_wait();
 
         // Recover by restarting with the same AOF file (unlimited memory for
         // replay verification).
@@ -1771,44 +1945,68 @@ fn tcp_aof_no_idle_tick_survives_sigkill() {
     std::fs::create_dir_all(&tmp_dir).unwrap();
 
     let aof_path = tmp_dir.join("appendonly.aof");
+    let stderr_path = tmp_dir.join("appendonly.stderr");
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = probe.local_addr().unwrap().port();
     drop(probe);
 
-    let mut child = std::process::Command::new(bin)
-        .args([
+    let port_str = port.to_string();
+    let mut guard = SubprocessGuard::spawn(
+        bin,
+        &[
             "serve",
             "--bind",
             "127.0.0.1",
             "--port",
-            &port.to_string(),
+            &port_str,
             "--aof",
             aof_path.to_str().unwrap(),
             "--fsync",
             "no",
-        ])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .expect("spawn expanse-kv subprocess");
+        ],
+        stderr_path,
+        port,
+        "no",
+    );
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap();
     let mut client = rt.block_on(async {
+        let mut last_err = None;
         for _ in 0..100 {
-            if let Ok(s) = TcpStream::connect(("127.0.0.1", port)).await {
-                return s;
+            match TcpStream::connect(("127.0.0.1", port)).await {
+                Ok(s) => return s,
+                Err(e) => {
+                    last_err = Some(e);
+                    tokio::time::sleep(Duration::from_millis(50)).await;
+                }
             }
-            tokio::time::sleep(Duration::from_millis(50)).await;
         }
-        panic!("expanse-kv subprocess failed to listen on port {port}");
+        panic!(
+            "{}",
+            guard.format_diagnostics(
+                None,
+                &format!("expanse-kv subprocess failed to listen: {last_err:?}")
+            )
+        );
     });
 
     rt.block_on(async {
-        let r = send_and_recv(&mut client, &[b"SET", b"idle_no_key", b"idle_no_val"]).await;
-        assert_eq!(r, b"+OK\r\n");
+        let r = guard
+            .send_and_recv(
+                &mut client,
+                &[b"SET", b"idle_no_key", b"idle_no_val"],
+                Some(0),
+            )
+            .await;
+        assert_eq!(
+            r,
+            b"+OK\r\n",
+            "{}",
+            guard.format_diagnostics(Some(0), &format!("unexpected reply: {r:?}"))
+        );
     });
     drop(client);
 
@@ -1825,12 +2023,15 @@ fn tcp_aof_no_idle_tick_survives_sigkill() {
     }
     assert!(
         flushed_len > 0,
-        "idle --fsync no server did not flush buffered write within 5 s"
+        "{}",
+        guard.format_diagnostics(
+            Some(0),
+            "idle --fsync no server did not flush buffered write within 5 s"
+        )
     );
 
     // Hard-kill the server process (SIGKILL on Unix).
-    child.kill().expect("SIGKILL failed");
-    let _ = child.wait();
+    guard.kill_and_wait();
 
     // Replay the AOF and confirm the write survived SIGKILL.
     let replay_cfg = ServerConfig {
