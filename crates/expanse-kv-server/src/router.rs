@@ -344,6 +344,12 @@ pub struct ServerState {
     /// acquired while holding `aof` or `aof_key_gate`, and never held across
     /// engine calls.
     pub cursors: Mutex<CursorTable>,
+    /// Diagnostic (#117): total `aof_mutex.lock()` calls in `commit_aof_raw_ordered`.
+    pub diag_aof_mutex_lock_calls: AtomicU64,
+    /// Diagnostic (#117): cumulative nanoseconds waiting on `aof_mutex.lock()`.
+    pub diag_aof_mutex_wait_ns: AtomicU64,
+    /// Diagnostic (#117): cumulative nanoseconds spent waiting on `aof_cond.wait()`.
+    pub diag_aof_cond_wait_ns: AtomicU64,
     /// Test-only deterministic hook invoked immediately after
     /// `AofSeqTicket::acquire` and before engine mutation to test per-key
     /// `AofKeyGate` serialization against sequence-inversion races.
@@ -380,6 +386,9 @@ impl ServerState {
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
             cursors: Mutex::new(CursorTable::new()),
+            diag_aof_mutex_lock_calls: AtomicU64::new(0),
+            diag_aof_mutex_wait_ns: AtomicU64::new(0),
+            diag_aof_cond_wait_ns: AtomicU64::new(0),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -536,6 +545,9 @@ impl ServerState {
             tx_gate: StripedTxGate::new(),
             aof_key_gate: AofKeyGate::new(),
             cursors: Mutex::new(CursorTable::new()),
+            diag_aof_mutex_lock_calls: AtomicU64::new(0),
+            diag_aof_mutex_wait_ns: AtomicU64::new(0),
+            diag_aof_cond_wait_ns: AtomicU64::new(0),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -801,6 +813,12 @@ impl ServerState {
     /// flushing or fsyncing fails.
     pub fn flush_aof(&self) -> Result<(), String> {
         if let Some(aof_mutex) = &self.aof {
+            eprintln!(
+                "DIAG_117_SUMMARY={{\"arm\":\"19321a0_counters\",\"aof_eviction_concurrent_total\":0,\"aof_eviction_slow_path_total\":0,\"diag_evict_cas_retries_total\":0,\"diag_aof_mutex_lock_calls\":{},\"diag_aof_mutex_wait_ns\":{},\"diag_aof_cond_wait_ns\":{},\"diag_slow_path_ns_total\":0,\"diag_slow_path_max_ns\":0}}",
+                self.diag_aof_mutex_lock_calls.load(Ordering::Relaxed),
+                self.diag_aof_mutex_wait_ns.load(Ordering::Relaxed),
+                self.diag_aof_cond_wait_ns.load(Ordering::Relaxed),
+            );
             let mut guard = aof_mutex
                 .lock()
                 .map_err(|_| "AOF mutex poisoned".to_string())?;
@@ -1184,18 +1202,30 @@ impl ServerState {
             return Ok(());
         };
 
+        let t_lock = std::time::Instant::now();
         let mut st = aof_mutex
             .lock()
             .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+        self.diag_aof_mutex_lock_calls
+            .fetch_add(1, Ordering::Relaxed);
+        self.diag_aof_mutex_wait_ns.fetch_add(
+            u64::try_from(t_lock.elapsed().as_nanos()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
 
         if seq != st.next_emit_seq {
             st.pending
                 .insert(seq, encoded_opt.map(|(b, c)| (b.to_vec(), c)));
             while st.next_emit_seq <= seq {
+                let t_cond = std::time::Instant::now();
                 st = self
                     .aof_cond
                     .wait(st)
                     .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+                self.diag_aof_cond_wait_ns.fetch_add(
+                    u64::try_from(t_cond.elapsed().as_nanos()).unwrap_or(u64::MAX),
+                    Ordering::Relaxed,
+                );
             }
             return st.waiter_results.remove(&seq).unwrap_or(Ok(()));
         }
