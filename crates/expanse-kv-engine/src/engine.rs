@@ -932,6 +932,14 @@ impl Engine {
     /// (same slab `handle`, `lru24`, and in-place `version` for `allkeys-lru`;
     /// same `expiry_ms` for `volatile-ttl`).
     ///
+    /// Note on LRU clock resolution: `lru24` has 1-second resolution, so a
+    /// read (`GET`/`HGET`/etc.) within the same 1-second tick as the peek does
+    /// not advance `lru24` and cannot be detected here. Every write (`SET`,
+    /// `INCR`, `HSET`, `ZADD`, `SETBIT`, `EXPIRE`, `PERSIST`) either allocates
+    /// a new `handle` or increments `version` via `ValueSlab::update_entry`,
+    /// so any concurrent write between peek and delete is always detected even
+    /// within the same 1-second tick.
+    ///
     /// Lock order: acquires `candidate.key()`'s shard `mutation_lock` and
     /// releases it before returning. Caller holds `tx_gate.read()` and
     /// `aof_key_gate.lock_single(candidate.key())`, and MUST NOT hold any
@@ -1879,13 +1887,15 @@ impl Engine {
                 added += 1;
             }
         }
-        if added > 0 {
-            self.slab.update_entry(header_handle, |e| {
-                if let SlotPayload::HashHeader { len } = &mut e.payload {
-                    *len += added;
-                }
-            });
-        }
+        let now_lru = self.lru24_now();
+        self.slab.update_entry(header_handle, |e| {
+            e.lru24 = now_lru;
+            if added > 0
+                && let SlotPayload::HashHeader { len } = &mut e.payload
+            {
+                *len += added;
+            }
+        });
         Ok(added)
     }
 
@@ -2116,13 +2126,15 @@ impl Engine {
                 .map_err(|_| EngineError::InvalidScore)?;
             self.shard_for(key).data.insert(&sbuf, 1);
         }
-        if added > 0 {
-            self.slab.update_entry(header_handle, |e| {
-                if let SlotPayload::ZSetHeader { len } = &mut e.payload {
-                    *len += added;
-                }
-            });
-        }
+        let now_lru = self.lru24_now();
+        self.slab.update_entry(header_handle, |e| {
+            e.lru24 = now_lru;
+            if added > 0
+                && let SlotPayload::ZSetHeader { len } = &mut e.payload
+            {
+                *len += added;
+            }
+        });
         Ok(added)
     }
 
@@ -2455,31 +2467,26 @@ impl Engine {
             }
         };
 
+        let now_lru = self.lru24_now();
         let packed = (u64::from(bitmap_id) << 32) | u64::from(off32);
         let prev = if value {
             let inserted = self.bitmaps.insert(packed);
-            if inserted {
-                self.slab.update_entry(header_handle, |e| {
-                    if let SlotPayload::BitmapHeader { bit_count, .. } = &mut e.payload {
-                        *bit_count += 1;
-                    }
-                });
-                0
-            } else {
-                1
-            }
+            self.slab.update_entry(header_handle, |e| {
+                e.lru24 = now_lru;
+                if inserted && let SlotPayload::BitmapHeader { bit_count, .. } = &mut e.payload {
+                    *bit_count += 1;
+                }
+            });
+            u8::from(!inserted)
         } else {
             let removed = self.bitmaps.remove(packed);
-            if removed {
-                self.slab.update_entry(header_handle, |e| {
-                    if let SlotPayload::BitmapHeader { bit_count, .. } = &mut e.payload {
-                        *bit_count = bit_count.saturating_sub(1);
-                    }
-                });
-                1
-            } else {
-                0
-            }
+            self.slab.update_entry(header_handle, |e| {
+                e.lru24 = now_lru;
+                if removed && let SlotPayload::BitmapHeader { bit_count, .. } = &mut e.payload {
+                    *bit_count = bit_count.saturating_sub(1);
+                }
+            });
+            u8::from(removed)
         };
         Ok(prev)
     }
