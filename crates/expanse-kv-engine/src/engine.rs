@@ -132,6 +132,47 @@ pub enum EvictionPolicy {
     AllKeysLru,
 }
 
+/// Candidate victim selected by [`Engine::peek_eviction_candidate`] for
+/// concurrent lock-striped eviction under `tx_gate.read()`.
+///
+/// Carries the exact identity observed at peek time (`handle` + `lru24` +
+/// in-place `version` for `allkeys-lru`, or `expiry_ms` for `volatile-ttl`) so
+/// [`Engine::delete_victim_if_unchanged`] can skip deletion if a concurrent
+/// reader or writer touched, replaced, or persisted the key before its AOF
+/// stripe was acquired.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EvictionCandidate {
+    /// Candidate selected under [`EvictionPolicy::AllKeysLru`].
+    Lru {
+        /// Raw user key bytes.
+        key: Vec<u8>,
+        /// Slab handle observed at peek time.
+        handle: u64,
+        /// 24-bit approximate LRU clock timestamp observed at peek time.
+        lru24: u32,
+        /// In-place mutation version (inline SeqLock seq or overflow version)
+        /// observed at peek time.
+        version: u64,
+    },
+    /// Candidate selected under [`EvictionPolicy::VolatileTtl`].
+    VolatileTtl {
+        /// Raw user key bytes.
+        key: Vec<u8>,
+        /// Expiration timestamp in Unix milliseconds observed at peek time.
+        expiry_ms: u64,
+    },
+}
+
+impl EvictionCandidate {
+    /// Returns the raw user key bytes of this eviction candidate.
+    #[must_use]
+    pub fn key(&self) -> &[u8] {
+        match self {
+            Self::Lru { key, .. } | Self::VolatileTtl { key, .. } => key,
+        }
+    }
+}
+
 /// Configuration for [`Engine`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EngineConfig {
@@ -824,6 +865,188 @@ impl Engine {
         }
     }
 
+    /// Peeks one eviction candidate across shards starting from `start_shard`
+    /// without deleting it, for concurrent lock-striped eviction under
+    /// `tx_gate.read()`.
+    ///
+    /// Lock order: acquires each shard's `mutation_lock` in turn and releases
+    /// it before returning. Caller MUST NOT hold any `aof_key_gate` stripe or
+    /// any shard `mutation_lock`.
+    #[must_use]
+    pub fn peek_eviction_candidate(&self, start_shard: usize) -> Option<EvictionCandidate> {
+        if self.config.max_memory == 0 || self.config.eviction_policy == EvictionPolicy::NoEviction
+        {
+            return None;
+        }
+        let n = self.shards.len();
+        for offset in 0..n {
+            let sid = (start_shard + offset) & self.shard_mask;
+            let _guard = self.shards[sid]
+                .mutation_lock
+                .lock()
+                .expect("mutation lock poisoned");
+            match self.config.eviction_policy {
+                EvictionPolicy::NoEviction => return None,
+                EvictionPolicy::VolatileTtl => {
+                    let shard = &self.shards[sid];
+                    let mut kbuf = Vec::new();
+                    for _ in 0..16 {
+                        let batch = scan_prefix_batch(&shard.ttl, &[], None, 1);
+                        let Some((tk, _)) = batch.into_iter().next() else {
+                            break;
+                        };
+                        let Ok((expiry_ms, key)) = decode_ttl_key(&tk) else {
+                            shard.ttl.remove(&tk);
+                            continue;
+                        };
+                        encode_string_key(key, &mut kbuf);
+                        let matches = shard.data.reader().get(&kbuf).is_some_and(|handle| {
+                            self.slab.with_entry(handle, |e| e.expiry_ms) == Some(Some(expiry_ms))
+                        });
+                        if matches {
+                            return Some(EvictionCandidate::VolatileTtl {
+                                key: key.to_vec(),
+                                expiry_ms,
+                            });
+                        }
+                        shard.ttl.remove(&tk);
+                    }
+                }
+                EvictionPolicy::AllKeysLru => {
+                    if let Some((key, handle, lru24, version)) = self.pick_lru_victim_locked(sid) {
+                        return Some(EvictionCandidate::Lru {
+                            key,
+                            handle,
+                            lru24,
+                            version,
+                        });
+                    }
+                }
+            }
+        }
+        None
+    }
+
+    /// Atomically deletes `candidate` if and only if the key is still present
+    /// and unchanged since [`Engine::peek_eviction_candidate`] observed it
+    /// (same slab `handle`, `lru24`, and in-place `version` for `allkeys-lru`;
+    /// same `expiry_ms` for `volatile-ttl`).
+    ///
+    /// Lock order: acquires `candidate.key()`'s shard `mutation_lock` and
+    /// releases it before returning. Caller holds `tx_gate.read()` and
+    /// `aof_key_gate.lock_single(candidate.key())`, and MUST NOT hold any
+    /// shard `mutation_lock`.
+    #[must_use]
+    pub fn delete_victim_if_unchanged(&self, candidate: &EvictionCandidate) -> bool {
+        let key = candidate.key();
+        let shard = self.shard_for(key);
+        let _guard = shard.mutation_lock.lock().expect("mutation lock poisoned");
+        let mut kbuf = Vec::new();
+        encode_string_key(key, &mut kbuf);
+        let Some(cur_handle) = shard.data.reader().get(&kbuf) else {
+            return false;
+        };
+        let unchanged = match candidate {
+            EvictionCandidate::Lru {
+                handle,
+                lru24,
+                version,
+                ..
+            } => {
+                cur_handle == *handle
+                    && self.slab.entry_version(cur_handle) == Some((*lru24, *version))
+            }
+            EvictionCandidate::VolatileTtl { expiry_ms, .. } => {
+                self.slab.with_entry(cur_handle, |e| e.expiry_ms) == Some(Some(*expiry_ms))
+            }
+        };
+        if !unchanged {
+            return false;
+        }
+        self.delete_key_locked(key)
+    }
+
+    /// Selects and pops the oldest LRU candidate from `shard_idx`'s rotating
+    /// 16-entry pool without deleting it. Caller MUST hold `shard.mutation_lock`.
+    fn pick_lru_victim_locked(&self, shard_idx: usize) -> Option<(Vec<u8>, u64, u32, u64)> {
+        let shard = &self.shards[shard_idx];
+        // Advance the shard's rotating key bookmark by up to 16 keys (wrapping
+        // around at the tail) and merge into the bounded 16-entry eviction
+        // candidate pool so shared-prefix keyspaces (e.g. `user:%05d`) are
+        // swept uniformly without starving suffixes.
+        let mut lru_state = shard.lru_state.lock().expect("lru state lock poisoned");
+        let mut sample = scan_prefix_batch(
+            &shard.data,
+            &[PREFIX_STRING],
+            lru_state.cursor.as_deref(),
+            LRU_POOL_CAP,
+        );
+        let wrapped = sample.len() < LRU_POOL_CAP;
+        if wrapped {
+            let wrap = scan_prefix_batch(
+                &shard.data,
+                &[PREFIX_STRING],
+                None,
+                LRU_POOL_CAP - sample.len(),
+            );
+            sample.extend(wrap);
+        }
+        if sample.is_empty() {
+            lru_state.cursor = None;
+            lru_state.pool.clear();
+            return None;
+        }
+        lru_state.cursor = if wrapped && sample.len() < LRU_POOL_CAP {
+            None
+        } else {
+            sample.last().map(|(ek, _)| ek.clone())
+        };
+
+        // Refresh existing pool entries against live slab timestamps and prune
+        // keys that were already deleted.
+        let mut kbuf = Vec::new();
+        let reader = shard.data.reader();
+        let mut refreshed: Vec<(u32, Vec<u8>, u64, u64)> =
+            Vec::with_capacity(lru_state.pool.len() + sample.len());
+        for (_, raw_key) in lru_state.pool.drain(..) {
+            encode_string_key(&raw_key, &mut kbuf);
+            if let Some(handle) = reader.get(&kbuf)
+                && let Some((lru, ver)) = self.slab.entry_version(handle)
+            {
+                refreshed.push((lru, raw_key, handle, ver));
+            }
+        }
+        drop(reader);
+
+        // Merge newly sampled candidates, deduplicating by raw key.
+        for (ek, handle) in sample {
+            let Ok(raw_key) = decode_string_key(&ek) else {
+                continue;
+            };
+            let Some((lru, ver)) = self.slab.entry_version(handle) else {
+                continue;
+            };
+            if let Some(existing) = refreshed
+                .iter_mut()
+                .find(|(_, k, _, _)| k.as_slice() == raw_key)
+            {
+                existing.0 = lru;
+                existing.2 = handle;
+                existing.3 = ver;
+            } else {
+                refreshed.push((lru, raw_key.to_vec(), handle, ver));
+            }
+        }
+        if refreshed.is_empty() {
+            return None;
+        }
+        refreshed.sort_unstable_by_key(|a| a.0);
+        refreshed.truncate(LRU_POOL_CAP);
+        let (lru, vkey, handle, ver) = refreshed.remove(0);
+        lru_state.pool = refreshed.into_iter().map(|(l, k, _, _)| (l, k)).collect();
+        Some((vkey, handle, lru, ver))
+    }
+
     /// Evicts up to 64 keys from `shard_idx` until `mem_used() <= target_mem`.
     /// Caller MUST hold `shard.mutation_lock` for `shard_idx`.
     fn enforce_memory_limit_locked_into(
@@ -866,80 +1089,9 @@ impl Engine {
                     if self.mem_used() <= target_mem {
                         return Ok(());
                     }
-                    // Advance the shard's rotating key bookmark by up to 16 keys
-                    // (wrapping around at the tail) and merge into the bounded
-                    // 16-entry eviction candidate pool so shared-prefix keyspaces
-                    // (e.g. `user:%05d`) are swept uniformly without starving
-                    // suffixes.
-                    let mut lru_state = shard.lru_state.lock().expect("lru state lock poisoned");
-                    let mut sample = scan_prefix_batch(
-                        &shard.data,
-                        &[PREFIX_STRING],
-                        lru_state.cursor.as_deref(),
-                        LRU_POOL_CAP,
-                    );
-                    let wrapped = sample.len() < LRU_POOL_CAP;
-                    if wrapped {
-                        let wrap = scan_prefix_batch(
-                            &shard.data,
-                            &[PREFIX_STRING],
-                            None,
-                            LRU_POOL_CAP - sample.len(),
-                        );
-                        sample.extend(wrap);
-                    }
-                    if sample.is_empty() {
-                        lru_state.cursor = None;
-                        lru_state.pool.clear();
+                    let Some((vkey, _, _, _)) = self.pick_lru_victim_locked(shard_idx) else {
                         return Err(EngineError::Oom);
-                    }
-                    lru_state.cursor = if wrapped && sample.len() < LRU_POOL_CAP {
-                        None
-                    } else {
-                        sample.last().map(|(ek, _)| ek.clone())
                     };
-
-                    // Refresh existing pool entries against live slab timestamps
-                    // and prune keys that were already deleted.
-                    let mut kbuf = Vec::new();
-                    let reader = shard.data.reader();
-                    let mut refreshed: Vec<(u32, Vec<u8>)> =
-                        Vec::with_capacity(lru_state.pool.len() + sample.len());
-                    for (_, raw_key) in lru_state.pool.drain(..) {
-                        encode_string_key(&raw_key, &mut kbuf);
-                        if let Some(handle) = reader.get(&kbuf)
-                            && let Some(lru) = self.slab.with_entry(handle, |e| e.lru24)
-                        {
-                            refreshed.push((lru, raw_key));
-                        }
-                    }
-                    drop(reader);
-
-                    // Merge newly sampled candidates, deduplicating by raw key.
-                    for (ek, handle) in sample {
-                        let Ok(raw_key) = decode_string_key(&ek) else {
-                            continue;
-                        };
-                        let Some(lru) = self.slab.with_entry(handle, |e| e.lru24) else {
-                            continue;
-                        };
-                        if let Some(existing) =
-                            refreshed.iter_mut().find(|(_, k)| k.as_slice() == raw_key)
-                        {
-                            existing.0 = lru;
-                        } else {
-                            refreshed.push((lru, raw_key.to_vec()));
-                        }
-                    }
-                    if refreshed.is_empty() {
-                        return Err(EngineError::Oom);
-                    }
-                    refreshed.sort_unstable_by_key(|a| a.0);
-                    refreshed.truncate(LRU_POOL_CAP);
-                    let (_, vkey) = refreshed.remove(0);
-                    lru_state.pool = refreshed;
-                    drop(lru_state);
-
                     if self.delete_key_locked(&vkey) {
                         self.record_inline_evicted(&vkey, &mut out);
                     }

@@ -362,6 +362,32 @@ impl InlineTier {
     }
 
     #[inline]
+    fn read_version(&self, handle: u64) -> Option<(u32, u64)> {
+        let (gen_id, idx) = Self::unpack_handle(handle);
+        let slot = self.get_slot(idx)?;
+        loop {
+            let seq1 = slot.seq.load(Ordering::Acquire);
+            if seq1 & 1 != 0 {
+                std::hint::spin_loop();
+                continue;
+            }
+            let meta = slot.meta.load(Ordering::Relaxed);
+            fence(Ordering::Acquire);
+            let seq2 = slot.seq.load(Ordering::Relaxed);
+            if seq1 != seq2 {
+                continue;
+            }
+            let len = (meta & 0xFF) as usize;
+            let slot_gen = (meta >> 32) as u32;
+            if len > INLINE_MAX_LEN || slot_gen != gen_id {
+                return None;
+            }
+            let lru24 = ((meta >> 8) & 0x00FF_FFFF) as u32;
+            return Some((lru24, seq1));
+        }
+    }
+
+    #[inline]
     fn update_bytes(&self, handle: u64, value: &[u8]) -> Option<(usize, usize)> {
         if value.len() > INLINE_MAX_LEN {
             return None;
@@ -472,6 +498,7 @@ impl InlineTier {
 
 struct SlabSlot {
     generation: u32,
+    version: u32,
     entry: Option<SlotEntry>,
 }
 
@@ -705,12 +732,14 @@ impl ValueSlab {
             let next_gen = Self::next_overflow_generation(slot.generation)
                 .expect("retired slot must not be in free_list");
             slot.generation = next_gen;
+            slot.version = 0;
             slot.entry = Some(entry);
             Self::pack_overflow_handle(shard_idx, slot.generation, idx)
         } else {
             let idx = u32::try_from(guard.slots.len()).expect("slab index fits in u32");
             guard.slots.push(SlabSlot {
                 generation: 1,
+                version: 0,
                 entry: Some(entry),
             });
             Self::pack_overflow_handle(shard_idx, 1, idx)
@@ -742,6 +771,31 @@ impl ValueSlab {
             return None;
         }
         slot.entry.clone()
+    }
+
+    /// Returns `(lru24, version)` for a live `handle` without cloning the
+    /// payload, or `None` if the handle is stale/freed.
+    ///
+    /// `version` changes on every in-place mutation (inline SeqLock overwrite
+    /// or overflow `update_entry`), enabling stale-pick detection for
+    /// concurrent eviction.
+    #[inline]
+    #[must_use]
+    pub fn entry_version(&self, handle: u64) -> Option<(u32, u64)> {
+        if Self::is_inline(handle) {
+            return self.inline.read_version(handle);
+        }
+        let (shard_idx, gen_id, idx) = Self::unpack_overflow_handle(handle);
+        let guard = self.shards[shard_idx]
+            .inner
+            .read()
+            .expect("value slab lock poisoned");
+        let slot = guard.slots.get(idx)?;
+        if slot.generation != gen_id {
+            return None;
+        }
+        let entry = slot.entry.as_ref()?;
+        Some((entry.lru24, u64::from(slot.version)))
     }
 
     /// Runs `f` with a shared reference to the live [`SlotEntry`], returning `None` if stale.
@@ -793,6 +847,7 @@ impl ValueSlab {
         let before = entry.payload.byte_size();
         let res = f(entry);
         let after = entry.payload.byte_size();
+        slot.version = slot.version.wrapping_add(1);
         drop(guard);
         if after >= before {
             self.live_bytes.fetch_add(after - before, Ordering::Relaxed);

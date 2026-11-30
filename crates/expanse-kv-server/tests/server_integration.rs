@@ -1632,3 +1632,124 @@ fn tcp_aof_eviction_and_type_reuse_replays_cleanly_across_policies() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+    use std::process::{Command, Stdio};
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-sigkill-optd-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let rt = build_rt();
+
+    for fsync_str in ["always", "everysec", "no"] {
+        let aof_path = tmp_dir.join(format!("sigkill_{fsync_str}.aof"));
+        // Reserve an ephemeral port and release it just before spawning the server.
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+
+        let mut child = Command::new(bin)
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--maxmemory",
+                "16384",
+                "--eviction",
+                "allkeys-lru",
+                "--aof",
+                aof_path.to_str().unwrap(),
+                "--fsync",
+                fsync_str,
+            ])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("failed to spawn expanse-kv binary");
+
+        let addr = format!("127.0.0.1:{port}");
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let mut client = rt.block_on(async {
+            loop {
+                match TcpStream::connect(&addr).await {
+                    Ok(s) => break s,
+                    Err(_) if Instant::now() < deadline => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => panic!("server ({fsync_str}) did not start in time: {e}"),
+                }
+            }
+        });
+
+        let val = vec![b'k'; 512];
+        let count: u32 = if fsync_str == "always" { 45 } else { 80 };
+        let last_key = format!("sk:{fsync_str}:{:03}", count - 1).into_bytes();
+
+        rt.block_on(async {
+            for i in 0..count {
+                let k = format!("sk:{fsync_str}:{i:03}").into_bytes();
+                let r = send_and_recv(&mut client, &[b"SET", &k, &val]).await;
+                assert_eq!(r, b"+OK\r\n", "policy={fsync_str} SET {i} failed: {r:?}");
+            }
+        });
+        drop(client);
+
+        // Hard-kill the server process (`SIGKILL` on Unix).
+        child.kill().expect("SIGKILL failed");
+        let _ = child.wait();
+
+        // Recover by restarting with the same AOF file (unlimited memory for
+        // replay verification).
+        let replay_cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg)
+            .unwrap_or_else(|e| panic!("SIGKILL replay failed under {fsync_str}: {e}"));
+
+        if fsync_str == "always" {
+            // Under Always, the last acknowledged SET MUST survive SIGKILL.
+            assert_eq!(
+                replayed.engine.get(&last_key).unwrap().as_deref(),
+                Some(val.as_slice()),
+                "last acknowledged SET lost after SIGKILL under fsync=always"
+            );
+            // Evictions must also have been logged, keeping recovered key count
+            // strictly below the total inserted count.
+            let mut present = 0u32;
+            for i in 0..count {
+                let k = format!("sk:{fsync_str}:{i:03}").into_bytes();
+                if replayed.engine.get(&k).unwrap().is_some() {
+                    present += 1;
+                }
+            }
+            assert!(
+                present > 0 && present < count,
+                "expected evicted subset after SIGKILL under always, got {present}/{count}"
+            );
+        }
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
