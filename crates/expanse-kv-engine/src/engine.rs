@@ -349,6 +349,9 @@ pub struct Engine {
     /// server router to evict under exclusive `tx_gate` and log eviction `DEL`s
     /// in strict apply order before executing the mutation.
     defer_eviction: std::sync::atomic::AtomicBool,
+    /// Fast-path mirror of `replay_evicted.is_some()` so live AOF-off inline
+    /// evictions skip acquiring the global `replay_evicted` mutex.
+    track_evictions: std::sync::atomic::AtomicBool,
     /// Optional collector recording keys evicted inline during AOF replay
     /// (`None` during normal serving for zero overhead).
     replay_evicted: Mutex<Option<Vec<Vec<u8>>>>,
@@ -380,6 +383,7 @@ impl Engine {
             clock_override_ms: AtomicU64::new(0),
             expire_cursor: std::sync::atomic::AtomicUsize::new(0),
             defer_eviction: std::sync::atomic::AtomicBool::new(false),
+            track_evictions: std::sync::atomic::AtomicBool::new(false),
             replay_evicted: Mutex::new(None),
         }
     }
@@ -397,16 +401,18 @@ impl Engine {
             .lock()
             .expect("replay evicted lock poisoned");
         *guard = Some(Vec::new());
+        self.track_evictions.store(true, Ordering::Release);
     }
 
     /// Disables eviction tracking and returns all recorded evicted keys in order.
     #[must_use]
     pub fn take_tracked_evictions(&self) -> Vec<Vec<u8>> {
-        self.replay_evicted
+        let mut guard = self
+            .replay_evicted
             .lock()
-            .expect("replay evicted lock poisoned")
-            .take()
-            .unwrap_or_default()
+            .expect("replay evicted lock poisoned");
+        self.track_evictions.store(false, Ordering::Release);
+        guard.take().unwrap_or_default()
     }
 
     /// Configured `maxmemory` limit in bytes (`0` = unbounded).
@@ -804,6 +810,9 @@ impl Engine {
     fn record_inline_evicted(&self, key: &[u8], out: &mut Option<&mut Vec<Vec<u8>>>) {
         if let Some(vec) = out.as_deref_mut() {
             vec.push(key.to_vec());
+            return;
+        }
+        if !self.track_evictions.load(Ordering::Acquire) {
             return;
         }
         let mut guard = self
