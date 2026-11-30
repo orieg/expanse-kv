@@ -2157,11 +2157,17 @@ impl ServerState {
                     // Stale pick; keep scanning within bounded budget.
                 }
                 None => {
-                    return Ok((made_progress || self.engine.mem_used() <= limit, last_del_token));
+                    return Ok((
+                        made_progress || self.engine.mem_used() <= limit,
+                        last_del_token,
+                    ));
                 }
             }
         }
-        Ok((made_progress || self.engine.mem_used() <= limit, last_del_token))
+        Ok((
+            made_progress || self.engine.mem_used() <= limit,
+            last_del_token,
+        ))
     }
 
     fn dispatch_direct(
@@ -8714,9 +8720,12 @@ mod tests {
             let st1 = Arc::clone(&state);
             let t_evict = std::thread::spawn(move || {
                 let mut buf = Vec::new();
-                assert_eq!(
-                    st1.evict_concurrent_step(0, 0, &mut buf).unwrap(),
-                    Some(true)
+                assert!(
+                    matches!(
+                        st1.evict_concurrent_step(0, 0, &mut buf).unwrap(),
+                        Some((true, _))
+                    ),
+                    "expected concurrent eviction step to delete a victim"
                 );
             });
 
@@ -9049,7 +9058,6 @@ mod tests {
             assert_eq!(engine.getbit(b"bkey", 7).unwrap(), 1);
         }
     }
-
 
     fn exec_batch(state: &ServerState, conn: &mut ConnState, cmds: &[&[&[u8]]]) -> Vec<u8> {
         let mut reader = state.engine.reader();
@@ -9824,6 +9832,154 @@ mod tests {
             "Conn A finalizing after Conn B latched fault must receive -ERR, got {:?}",
             String::from_utf8_lossy(&out_a)
         );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn aof_combo_flush_fault_during_evicting_batch_rewrites_replies_including_noop_nx() {
+        use expanse_kv_core::resp::{ParseStatus, RespFrame, parse_frame};
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        use expanse_kv_persist::aof::FsyncPolicy;
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-combo-fault-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("combo_fault.aof");
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::EverySec,
+            engine: EngineConfig {
+                max_memory: 2048,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_flush = Arc::new(AtomicBool::new(false));
+        let flush_calls = Arc::new(AtomicU64::new(0));
+        let fail_hook = Arc::clone(&fail_flush);
+        let calls_hook = Arc::clone(&flush_calls);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _, _| {
+            if op == AofIoOp::Flush {
+                calls_hook.fetch_add(1, Ordering::Relaxed);
+                if fail_hook.load(Ordering::Acquire) {
+                    return Err("injected combo batch flush failure".to_string());
+                }
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        let mut reader = state.engine.reader();
+        let val = vec![b'c'; 512];
+
+        // Fill cache past max_memory and flush initial setup.
+        for i in 0..5u32 {
+            let k = format!("cf:{i}").into_bytes();
+            assert_eq!(exec_cmd(&state, &mut conn, &[b"SET", &k, &val]), b"+OK\r\n");
+        }
+        assert!(state.engine.mem_used() > state.engine.max_memory());
+
+        // 1. Happy path: pipelined batch of 4 evicting SETs flushes all DELs +
+        //    SETs in ONE single AofIoOp::Flush call and replays identically.
+        let flushes_before = flush_calls.load(Ordering::Relaxed);
+        let mut out_ok = Vec::new();
+        for i in 0..4u32 {
+            let k = format!("batch_ok:{i}").into_bytes();
+            state.handle_command(&[b"SET", &k, &val], &mut conn, &mut reader, &mut out_ok);
+        }
+        assert_eq!(
+            flush_calls.load(Ordering::Relaxed),
+            flushes_before,
+            "evicting SETs in batch must buffer until finalize_batch_aof"
+        );
+        state.finalize_batch_aof(&mut conn, &mut out_ok);
+        assert_eq!(
+            flush_calls.load(Ordering::Relaxed) - flushes_before,
+            1,
+            "entire evicting pipeline batch must flush in exactly 1 Flush call"
+        );
+        assert_eq!(out_ok, b"+OK\r\n+OK\r\n+OK\r\n+OK\r\n");
+
+        // 2. Fault path: batch with GET + evicting SET + no-op SET NX (which
+        //    evicts a victim) + evicting MSET. On flush fault, GET stays intact
+        //    and ALL 3 commands with buffered writes/DELs rewrite to -ERR.
+        let live_key = (0..4u32)
+            .map(|i| format!("batch_ok:{i}").into_bytes())
+            .find(|k| state.engine.get(k).unwrap().is_some())
+            .expect("at least one live key");
+        // Ensure mem_used > max_memory so the very first command in the batch evicts.
+        if state.engine.mem_used() <= state.engine.max_memory() {
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", b"cf:push", &val]),
+                b"+OK\r\n"
+            );
+        }
+        let mut out_err = Vec::new();
+        state.handle_command(&[b"GET", &live_key], &mut conn, &mut reader, &mut out_err);
+        state.handle_command(
+            &[b"SET", b"cf:ev1", &val],
+            &mut conn,
+            &mut reader,
+            &mut out_err,
+        );
+        // Re-verify live_key is still present for NX no-op (or use cf:ev1 which was just set).
+        state.handle_command(
+            &[b"SET", b"cf:ev1", &val, b"NX"],
+            &mut conn,
+            &mut reader,
+            &mut out_err,
+        );
+        state.handle_command(
+            &[b"MSET", b"cf:m1", &val, b"cf:m2", &val],
+            &mut conn,
+            &mut reader,
+            &mut out_err,
+        );
+        fail_flush.store(true, Ordering::Release);
+        state.finalize_batch_aof(&mut conn, &mut out_err);
+        assert!(state.aof_faulted.load(Ordering::Acquire));
+
+        // Parse the 4 replies in out_err:
+        let mut cursor = &out_err[..];
+        let mut frames = Vec::new();
+        while !cursor.is_empty() {
+            let ParseStatus::Complete { frame, consumed } =
+                parse_frame(cursor).expect("valid RESP frame")
+            else {
+                panic!("incomplete frame in rewritten batch");
+            };
+            frames.push(frame);
+            cursor = &cursor[consumed..];
+        }
+        assert_eq!(frames.len(), 4, "expected 4 replies, got {frames:?}");
+        assert!(
+            matches!(frames[0], RespFrame::BulkString(_)),
+            "read reply (GET) must stay intact, got {:?}",
+            frames[0]
+        );
+        for idx in [1usize, 2, 3] {
+            match &frames[idx] {
+                RespFrame::SimpleError(msg) => {
+                    assert!(
+                        msg.starts_with(b"ERR AOF append failed"),
+                        "reply[{idx}] must be rewritten to AOF append error, got {:?}",
+                        String::from_utf8_lossy(msg)
+                    );
+                }
+                other => panic!("reply[{idx}] was acknowledged past flush fault: {other:?}"),
+            }
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

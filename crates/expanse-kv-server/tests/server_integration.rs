@@ -2216,3 +2216,123 @@ fn sigkill_pipelined_batch_flush_zero_acked_write_loss_everysec_and_no() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+#[test]
+fn tcp_combo_pipelined_evicting_sets_sigkill_zero_acked_loss() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-combo-sigkill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let rt = build_rt();
+
+    for policy_flag in ["everysec", "no"] {
+        let aof_path = tmp_dir.join(format!("combo_sigkill_{policy_flag}.aof"));
+        let port = {
+            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+
+        let mut child = std::process::Command::new(bin)
+            .args([
+                "serve",
+                "--bind",
+                "127.0.0.1",
+                "--port",
+                &port.to_string(),
+                "--maxmemory",
+                "16384",
+                "--eviction",
+                "allkeys-lru",
+                "--aof",
+                aof_path.to_str().unwrap(),
+                "--fsync",
+                policy_flag,
+            ])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .expect("failed to spawn expanse-kv binary");
+
+        let val = vec![b'p'; 512];
+        let connect_result = rt.block_on(async {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            let mut client = loop {
+                match TcpStream::connect(("127.0.0.1", port)).await {
+                    Ok(s) => break s,
+                    Err(_) if std::time::Instant::now() < deadline => {
+                        tokio::task::yield_now().await;
+                    }
+                    Err(e) => return Err(format!("connect timed out for {policy_flag}: {e}")),
+                }
+            };
+
+            // Send 5 pipelined batches of P=16 evicting SETs (80 acknowledged SETs).
+            for batch in 0..5usize {
+                let mut pipe = Vec::new();
+                for j in 0..16usize {
+                    let idx = batch * 16 + j;
+                    let k = format!("cev:{idx:03}");
+                    pipe.extend_from_slice(&encode_cmd(&[b"SET", k.as_bytes(), &val]));
+                }
+                client.write_all(&pipe).await.unwrap();
+                let mut reply_buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                while reply_buf.len() < 16 * 5 {
+                    let n = client.read(&mut tmp).await.unwrap();
+                    assert!(n > 0, "server closed connection unexpectedly");
+                    reply_buf.extend_from_slice(&tmp[..n]);
+                }
+                assert_eq!(reply_buf, b"+OK\r\n".repeat(16));
+            }
+            Ok(())
+        });
+
+        // Hard-kill immediately after receiving the final pipelined batch's replies.
+        child.kill().expect("SIGKILL failed");
+        let _ = child.wait();
+        connect_result.unwrap();
+
+        let replay_cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::No,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg)
+            .unwrap_or_else(|e| panic!("combo SIGKILL replay failed ({policy_flag}): {e}"));
+
+        // Final key (cev:079) from the last acknowledged batch MUST survive SIGKILL,
+        // and eviction DELs must also have been flushed (present < 80).
+        assert_eq!(
+            replayed.engine.get(b"cev:079").unwrap().as_deref(),
+            Some(val.as_slice()),
+            "policy `{policy_flag}` lost final acknowledged pipelined evicting SET across SIGKILL"
+        );
+        let mut present = 0usize;
+        for idx in 0..80usize {
+            let k = format!("cev:{idx:03}");
+            if replayed.engine.get(k.as_bytes()).unwrap().is_some() {
+                present += 1;
+            }
+        }
+        assert!(
+            present > 0 && present < 80,
+            "policy `{policy_flag}` expected evicted subset after pipelined SIGKILL, got {present}/80"
+        );
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
