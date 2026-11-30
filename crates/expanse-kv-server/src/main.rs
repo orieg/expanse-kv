@@ -41,6 +41,9 @@ fn main() -> ExitCode {
             };
 
             rt.block_on(async move {
+                eprintln!(
+                    "WARNING [UNSHIPPABLE]: Campaign A (#84) ablation arm_a reply-path write(2) no-op build; NOT durable, DO NOT MERGE OR DEPLOY"
+                );
                 let server = match RunningServer::bind(&cfg).await {
                     Ok(s) => s,
                     Err(e) => {

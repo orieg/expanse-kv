@@ -1276,13 +1276,11 @@ impl ServerState {
         #[cfg(not(test))]
         let injected: Result<(), String> = Ok(());
 
-        let res = injected
-            .map_err(|e| format!("ERR AOF append failed: {e}"))
-            .and_then(|()| {
-                st.writer
-                    .flush_to_page_cache()
-                    .map_err(|e| format!("ERR AOF append failed: {e}"))
-            });
+        // Campaign A (#84) ablation arm_a (UNSHIPPABLE UPPER BOUND):
+        // Skip ONLY the reply-path write(2) call while keeping aof_mutex lock,
+        // flushed_seq advancement, and finalize_batch_aof/record_pending_aof intact.
+        // Does NOT affect the #118 1 s tick, EverySec sync, BGREWRITEAOF, or shutdown.
+        let res: Result<(), String> = injected.map_err(|e| format!("ERR AOF append failed: {e}"));
 
         match res {
             Ok(()) => {
