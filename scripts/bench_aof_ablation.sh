@@ -200,6 +200,12 @@ if [[ -n "$(git status --porcelain)" ]]; then
   fi
 fi
 
+if ! command -v top >/dev/null 2>&1; then
+  ABORT_REASON="required host-load tool not found on PATH: top"
+  echo "ERROR: ${ABORT_REASON}" >&2
+  exit 1
+fi
+
 if [[ -z "$AOF_DIR" ]]; then
   AOF_DIR="$ART_DIR/aof"
 fi
@@ -293,23 +299,37 @@ pin_cmd() {
 snapshot_host() {
   local label="$1"
   local ignore_pids="${2:-}"
-  local load_now free_now freq_khz gov top_out
+  local load_now free_now freq_khz gov top_tmp top_rc py_rc
   load_now="$(awk '{print $1}' /proc/loadavg)"
   free_now="$(check_free_gib)"
   freq_khz="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_cur_freq 2>/dev/null || echo 0)"
   gov="$(cat /sys/devices/system/cpu/cpu0/cpufreq/scaling_governor 2>/dev/null || echo unknown)"
-  top_out="$(top -bn2 -d 0.2 2>/dev/null || true)"
+  top_tmp="$(mktemp)"
+  top_rc=0
+  LC_ALL=C top -bn2 -d 0.2 >"$top_tmp" 2>/dev/null || top_rc=$?
+  py_rc=0
   python3 - "$label" "$load_now" "$free_now" "$MIN_FREE_GIB" "$freq_khz" "$gov" \
-    "$ignore_pids" "$$" "$ART_DIR/logs/host_snapshots.jsonl" "$top_out" <<'PY'
-import json, os, sys, time
-label, load_now, free_now, min_free, freq_khz, gov, ignore_s, self_pid_s, out_path, top_out = sys.argv[1:]
+    "$ignore_pids" "$$" "$ART_DIR/logs/host_snapshots.jsonl" "$top_tmp" "$top_rc" <<'PY' || py_rc=$?
+import json, math, os, sys, time
+label, load_now, free_now, min_free, freq_khz, gov, ignore_s, self_pid_s, out_path, top_path, top_rc_s = sys.argv[1:]
 ignore = {int(self_pid_s), os.getpid(), os.getppid()}
 for tok in ignore_s.split(","):
     tok = tok.strip()
     if tok.isdigit():
         ignore.add(int(tok))
+
+top_ok = int(top_rc_s) == 0
+try:
+    with open(top_path, encoding="utf-8", errors="replace") as f:
+        top_out = f.read()
+except OSError:
+    top_out = ""
+    top_ok = False
+
+# top -bn2 outputs two "PID USER" tables (first is since-boot, second is delta).
 sections = top_out.split("PID USER")
-rows_text = sections[-1] if len(sections) >= 2 else ""
+has_delta_section = len(sections) >= 3
+rows_text = sections[-1] if has_delta_section else ""
 
 def is_kernel_thread(pid: int, cmd: str) -> bool:
     try:
@@ -319,27 +339,49 @@ def is_kernel_thread(pid: int, cmd: str) -> bool:
         return cmd.startswith("[") and cmd.endswith("]")
 
 foreign = []
+parsed_rows = 0
+parse_error = False
 for line in rows_text.splitlines():
     parts = line.split()
-    if len(parts) < 12 or not parts[0].isdigit():
+    if not parts or not parts[0].isdigit():
+        continue
+    if len(parts) < 12:
+        parse_error = True
         continue
     pid = int(parts[0])
     try:
         cpu = float(parts[8])
     except ValueError:
+        parse_error = True
         continue
+    if not math.isfinite(cpu):
+        parse_error = True
+        continue
+    parsed_rows += 1
     cmd = parts[11]
     if pid in ignore or cmd == "top":
         continue
     if not is_kernel_thread(pid, cmd):
         foreign.append({"pid": pid, "cpu_pct": cpu, "cmd": cmd})
-foreign.sort(key=lambda x: x["cpu_pct"], reverse=True)
-max_foreign = foreign[0]["cpu_pct"] if foreign else 0.0
-dirty_reason = None
-if int(free_now) < int(min_free):
-    dirty_reason = f"free_gib={free_now}<{min_free}"
-elif max_foreign > 50.0:
-    dirty_reason = f"foreign_cpu={max_foreign:.1f}%({foreign[0]['cmd']})"
+
+cpu_available = top_ok and has_delta_section and parsed_rows > 0 and not parse_error
+if not cpu_available:
+    foreign = []
+    max_foreign = None
+    dirty_reason = (
+        f"free_gib={free_now}<{min_free}"
+        if int(free_now) < int(min_free)
+        else "foreign_cpu_unavailable"
+    )
+else:
+    foreign.sort(key=lambda x: x["cpu_pct"], reverse=True)
+    max_foreign = foreign[0]["cpu_pct"] if foreign else 0.0
+    dirty_reason = None
+    if int(free_now) < int(min_free):
+        dirty_reason = f"free_gib={free_now}<{min_free}"
+    elif max_foreign > 50.0:
+        dirty_reason = f"foreign_cpu={max_foreign:.1f}%({foreign[0]['cmd']})"
+
 rec = {
     "ts": time.time(),
     "label": label,
@@ -358,6 +400,8 @@ if dirty_reason is not None:
     sys.stderr.write(f"[campaign] SNAPSHOT DIRTY ({label}): {dirty_reason}\n")
     sys.exit(1)
 PY
+  rm -f "$top_tmp"
+  return "$py_rc"
 }
 
 stop_server() {
@@ -565,7 +609,10 @@ snap_summary = {
     "clean_count": sum(1 for s in snaps if s.get("clean")),
     "dirty_count": sum(1 for s in snaps if not s.get("clean")),
     "max_loadavg_1m": max((s["loadavg_1m"] for s in snaps), default=None),
-    "max_foreign_cpu_pct": max((s["max_foreign_cpu_pct"] for s in snaps), default=None),
+    "max_foreign_cpu_pct": max(
+        (s["max_foreign_cpu_pct"] for s in snaps if s.get("max_foreign_cpu_pct") is not None),
+        default=None,
+    ),
     "min_free_gib": min((s["free_gib"] for s in snaps), default=None),
 }
 
