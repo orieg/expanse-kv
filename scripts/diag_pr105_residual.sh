@@ -458,16 +458,18 @@ stop_perf_bounded() {
   local pid="$1"
   local label="$2"
   local perf_data="$3"
+  local int_ticks="${PERF_STOP_INT_TICKS:-100}"
+  local term_ticks="${PERF_STOP_TERM_TICKS:-20}"
   kill -INT "$pid" 2>/dev/null || true
   local waited=0
-  while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt 100 ]]; do
+  while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt "$int_ticks" ]]; do
     sleep 0.1
     waited=$((waited + 1))
   done
   if kill -0 "$pid" 2>/dev/null; then
     kill -TERM "$pid" 2>/dev/null || true
     local term_waited=0
-    while kill -0 "$pid" 2>/dev/null && [[ "$term_waited" -lt 20 ]]; do
+    while kill -0 "$pid" 2>/dev/null && [[ "$term_waited" -lt "$term_ticks" ]]; do
       sleep 0.1
       term_waited=$((term_waited + 1))
     done
