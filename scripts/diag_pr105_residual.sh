@@ -16,6 +16,10 @@
 #     --aof-dir <path>             Directory on a real block device for AOF files
 #     --n-keys <N>                 Key count (default: 50000)
 #     --evict-maxmemory <B>        maxmemory bytes for full-cache cells (default: 4194304)
+#     --replicates <R>             Replicates per cell (default: 2; must be >= 2 for bca_ci_95)
+#     --ops-nopressure-p16 <N>     Ops/repeat for evict_nopressure_p16_everysec (default: 6000000)
+#     --ops-evict-p1 <N>           Ops/repeat for evict_p1_{everysec,no} (default: 750000)
+#     --ops-evict-p16 <N>          Ops/repeat for evict_p16_{everysec,no} (default: 900000)
 #     --min-free-gib <G>           Minimum free GiB required on AOF device (default: 20)
 #     --out-prefix <path>          Output prefix for .json and _artifacts/
 #                                  (default: results/quick/pr105_residual_diag)
@@ -31,6 +35,10 @@ CLIENT_CPUS="8-15"
 AOF_DIR=""
 N_KEYS=50000
 EVICT_MAXMEMORY=4194304
+REPLICATES=2
+OPS_NOPRESSURE_P16=6000000
+OPS_EVICT_P1=750000
+OPS_EVICT_P16=900000
 MIN_FREE_GIB=20
 OUT_PREFIX="results/quick/pr105_residual_diag"
 ALLOW_DIRTY=0
@@ -49,12 +57,21 @@ while [[ $# -gt 0 ]]; do
     --aof-dir) AOF_DIR="$2"; shift 2 ;;
     --n-keys) N_KEYS="$2"; shift 2 ;;
     --evict-maxmemory) EVICT_MAXMEMORY="$2"; shift 2 ;;
+    --replicates) REPLICATES="$2"; shift 2 ;;
+    --ops-nopressure-p16) OPS_NOPRESSURE_P16="$2"; shift 2 ;;
+    --ops-evict-p1) OPS_EVICT_P1="$2"; shift 2 ;;
+    --ops-evict-p16) OPS_EVICT_P16="$2"; shift 2 ;;
     --min-free-gib) MIN_FREE_GIB="$2"; shift 2 ;;
     --out-prefix) OUT_PREFIX="$2"; shift 2 ;;
     --allow-dirty) ALLOW_DIRTY=1; shift ;;
     *) echo "Unknown argument: $1" >&2; exit 2 ;;
   esac
 done
+
+if [[ ! "$REPLICATES" =~ ^[0-9]+$ ]] || [[ "$REPLICATES" -lt 2 ]]; then
+  echo "ERROR: --replicates must be an integer >= 2 (fair_comparative_bench bca_ci_95 requires >= 2 samples; got: $REPLICATES)." >&2
+  exit 2
+fi
 
 REPO_ROOT="$(git rev-parse --show-toplevel)"
 cd "$REPO_ROOT"
@@ -90,16 +107,16 @@ PY
 
 # Target cells: cell_name|pipeline|fsync_mode|ops|maxmemory
 CTR_CELLS=(
-  "evict_nopressure_p16_everysec|16|everysec|6000000|0"
-  "evict_p1_everysec|1|everysec|750000|${EVICT_MAXMEMORY}"
-  "evict_p1_no|1|no|750000|${EVICT_MAXMEMORY}"
-  "evict_p16_everysec|16|everysec|900000|${EVICT_MAXMEMORY}"
-  "evict_p16_no|16|no|900000|${EVICT_MAXMEMORY}"
+  "evict_nopressure_p16_everysec|16|everysec|${OPS_NOPRESSURE_P16}|0"
+  "evict_p1_everysec|1|everysec|${OPS_EVICT_P1}|${EVICT_MAXMEMORY}"
+  "evict_p1_no|1|no|${OPS_EVICT_P1}|${EVICT_MAXMEMORY}"
+  "evict_p16_everysec|16|everysec|${OPS_EVICT_P16}|${EVICT_MAXMEMORY}"
+  "evict_p16_no|16|no|${OPS_EVICT_P16}|${EVICT_MAXMEMORY}"
 )
 
 PROF_CELLS=(
-  "evict_nopressure_p16_everysec|16|everysec|6000000|0"
-  "evict_p1_everysec|1|everysec|750000|${EVICT_MAXMEMORY}"
+  "evict_nopressure_p16_everysec|16|everysec|${OPS_NOPRESSURE_P16}|0"
+  "evict_p1_everysec|1|everysec|${OPS_EVICT_P1}|${EVICT_MAXMEMORY}"
 )
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -111,7 +128,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   echo "  p105       = ${P105_SHA} (RUSTFLAGS='-C force-frame-pointers=yes' for perf/strace)"
   echo "  parent_ctr = ${PARENT_CTR_SHA} (untimed DIAG_117_SUMMARY counter build)"
   echo "  p105_ctr   = ${P105_CTR_SHA} (untimed DIAG_117_SUMMARY counter build)"
-  echo "[dry-run] CPU pinning: server=${SERVER_CPUS} (${SERVER_WORKER_THREADS} worker threads), client=${CLIENT_CPUS}"
+  echo "[dry-run] CPU pinning: server=${SERVER_CPUS} (${SERVER_WORKER_THREADS} worker threads), client=${CLIENT_CPUS}, replicates=${REPLICATES}, n_keys=${N_KEYS}"
   echo "[dry-run] Output prefix: ${OUT_PREFIX}"
   echo "[dry-run] Phase 1: Hardware PMU preflight probe: perf stat -e cycles,instructions true"
   echo "[dry-run] Phase 2: Untimed perf record -e task-clock -F 999 -g --call-graph fp (parent, p105, p105_null):"
@@ -437,6 +454,39 @@ wait_ready() {
 
 PORT=16397
 
+stop_perf_bounded() {
+  local pid="$1"
+  local label="$2"
+  local perf_data="$3"
+  kill -INT "$pid" 2>/dev/null || true
+  local waited=0
+  while kill -0 "$pid" 2>/dev/null && [[ "$waited" -lt 100 ]]; do
+    sleep 0.1
+    waited=$((waited + 1))
+  done
+  if kill -0 "$pid" 2>/dev/null; then
+    kill -TERM "$pid" 2>/dev/null || true
+    local term_waited=0
+    while kill -0 "$pid" 2>/dev/null && [[ "$term_waited" -lt 20 ]]; do
+      sleep 0.1
+      term_waited=$((term_waited + 1))
+    done
+    if kill -0 "$pid" 2>/dev/null; then
+      kill -KILL "$pid" 2>/dev/null || true
+    fi
+    wait "$pid" 2>/dev/null || true
+    ABORT_REASON="perf record hung after SIGINT (${label}); escalated to TERM/KILL"
+    echo "ERROR: ${ABORT_REASON}" >&2
+    exit 1
+  fi
+  wait "$pid" 2>/dev/null || true
+  if [[ ! -s "$perf_data" ]]; then
+    ABORT_REASON="perf data file missing or empty after recording (${label}): ${perf_data}"
+    echo "ERROR: ${ABORT_REASON}" >&2
+    exit 1
+  fi
+}
+
 run_client() {
   local pipeline="$1"
   local ops="$2"
@@ -452,7 +502,7 @@ run_client() {
     --conns 32 \
     --pipeline "$pipeline" \
     --total-ops "$ops" \
-    --replicates 1 \
+    --replicates "$REPLICATES" \
     --seed-offset 0 >"$out_json" 2>"$cli_err"
 }
 
@@ -482,8 +532,7 @@ for spec in "${PROF_CELLS[@]}"; do
       "$ART_DIR/perf/cli_${run_arm}_${cell_name}.json" \
       "$ART_DIR/logs/perf_cli_${run_arm}_${cell_name}.err"
 
-    kill -INT "$perf_pid" 2>/dev/null || true
-    wait "$perf_pid" 2>/dev/null || true
+    stop_perf_bounded "$perf_pid" "${run_arm}/${cell_name}" "$perf_data"
     snapshot_host "perf_${run_arm}_${cell_name}_post" "$SERVER_PID" || true
     stop_server_graceful
     rm -f "$aof_path"
@@ -595,12 +644,16 @@ NPROC="$(nproc)"
 KERNEL_REL="$(uname -sr)"
 python3 - "$ART_DIR/diag_meta.json" "$ART_DIR/logs/host_snapshots.jsonl" \
   "$CPU_MODEL" "$NPROC" "$KERNEL_REL" "$SERVER_CPUS" "$CLIENT_CPUS" "$SERVER_WORKER_THREADS" \
+  "$N_KEYS" "$EVICT_MAXMEMORY" "$REPLICATES" \
+  "$OPS_NOPRESSURE_P16" "$OPS_EVICT_P1" "$OPS_EVICT_P16" \
   "$CLIENT_SHA" "$PARENT_SHA" "$P105_SHA" "$PARENT_CTR_SHA" "$P105_CTR_SHA" \
   "$SHA_CLIENT_BIN" "$SHA_PARENT_BIN" "$SHA_P105_BIN" "$SHA_PARENT_CTR_BIN" "$SHA_P105_CTR_BIN" <<'PY'
 import json, os, sys
 (
     out_path, snap_path,
     cpu_model, nproc_s, kernel_rel, server_cpus, client_cpus, worker_threads_s,
+    n_keys_s, evict_mm_s, replicates_s,
+    ops_nopressure_s, ops_evict_p1_s, ops_evict_p16_s,
     client_sha, parent_sha, p105_sha, parent_ctr_sha, p105_ctr_sha,
     sha_client_bin, sha_parent_bin, sha_p105_bin, sha_parent_ctr_bin, sha_p105_ctr_bin,
 ) = sys.argv[1:]
@@ -618,6 +671,12 @@ meta = {
         "kernel": kernel_rel,
     },
     "parameters": {
+        "n_keys": int(n_keys_s),
+        "evict_maxmemory": int(evict_mm_s),
+        "replicates": int(replicates_s),
+        "ops_nopressure_p16": int(ops_nopressure_s),
+        "ops_evict_p1": int(ops_evict_p1_s),
+        "ops_evict_p16": int(ops_evict_p16_s),
         "server_cpus": server_cpus,
         "client_cpus": client_cpus,
         "server_worker_threads": int(worker_threads_s),
