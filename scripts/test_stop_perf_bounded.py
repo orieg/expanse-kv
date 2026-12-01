@@ -148,6 +148,16 @@ def _run_stop_perf_case(
             got_term = os.path.isfile(marker_path)
             return proc.returncode, reason, alive, got_term, perf_data
         finally:
+            # Always read pid_file inside finally so even on TimeoutExpired
+            # (e.g. under a no-KILL mutant) the child process is killed.
+            if child_pid is None and os.path.isfile(pid_file):
+                try:
+                    with open(pid_file, encoding="utf-8") as f:
+                        raw_pid = f.read().strip()
+                    if raw_pid.isdigit():
+                        child_pid = int(raw_pid)
+                except OSError:
+                    pass
             if child_pid is not None and _pid_alive(child_pid):
                 try:
                     os.kill(child_pid, signal.SIGKILL)
@@ -193,6 +203,26 @@ class StopPerfBoundedTests(unittest.TestCase):
             self.assertEqual(rc, 1, mode)
             self.assertIn(perf_data, reason, mode)
             self.assertFalse(alive, mode)
+
+    def test_e_production_defaults_pinned_and_ambient_env_rejected(self) -> None:
+        # Pin exact production defaults: 100 ticks (10 s) for INT, 20 ticks (2 s) for TERM.
+        fn_src = _extract_stop_perf_bounded(DIAG_SCRIPT)
+        self.assertIn('int_ticks="${PERF_STOP_INT_TICKS:-100}"', fn_src)
+        self.assertIn('term_ticks="${PERF_STOP_TERM_TICKS:-20}"', fn_src)
+
+        # Refuse ambient overrides when invoking diag_pr105_residual.sh (even with --dry-run).
+        for var in ("PERF_STOP_INT_TICKS", "PERF_STOP_TERM_TICKS"):
+            env = os.environ.copy()
+            env[var] = "5"
+            proc = subprocess.run(
+                ["bash", DIAG_SCRIPT, "--dry-run"],
+                env=env,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 2, f"{var} should exit 2")
+            self.assertIn(var, proc.stderr, f"{var} should be named in stderr")
 
 
 if __name__ == "__main__":

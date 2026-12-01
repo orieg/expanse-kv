@@ -29,6 +29,13 @@ set -euo pipefail
 export HOME="${HOME:-/root}"
 export PATH="$HOME/.cargo/bin:$PATH"
 
+# Refuse ambient test-only perf-stop overrides so locked runs always use the
+# production defaults (10 s SIGINT wait, 2 s SIGTERM wait).
+if [[ -n "${PERF_STOP_INT_TICKS+x}" || -n "${PERF_STOP_TERM_TICKS+x}" ]]; then
+  echo "ERROR: PERF_STOP_INT_TICKS and PERF_STOP_TERM_TICKS are test-only overrides and must not be set when invoking diag_pr105_residual.sh." >&2
+  exit 2
+fi
+
 DRY_RUN=0
 SERVER_CPUS="0-7"
 CLIENT_CPUS="8-15"
