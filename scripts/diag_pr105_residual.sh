@@ -602,6 +602,7 @@ meta = {
         "count": len(snaps),
         "clean_count": sum(1 for s in snaps if s.get("clean")),
         "dirty_count": sum(1 for s in snaps if not s.get("clean")),
+        "labels": [s.get("label") for s in snaps],
         "max_loadavg_1m": max((s["loadavg_1m"] for s in snaps), default=None),
         "max_foreign_cpu_pct": max((s["max_foreign_cpu_pct"] for s in snaps), default=None),
         "min_free_gib": min((s["free_gib"] for s in snaps), default=None),

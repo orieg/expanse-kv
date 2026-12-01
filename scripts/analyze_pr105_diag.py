@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Fail-loud Campaign D (#117) PR #105 residual-cost diagnostic analyzer.
 
-Validates strace summaries and DIAG_117_SUMMARY counter artifacts produced by
-scripts/diag_pr105_residual.sh, evaluates automated falsifiers H1-H3 per
-results/phase4/pr105_residual_diag_prereg.md, marks H4 as MANUAL_PERF_DIFF,
-and exits non-zero on any missing/unparsed artifact (AGENTS.md §8.1).
+Validates strace summaries, DIAG_117_SUMMARY counter artifacts, and complete
+host-snapshot metadata produced by scripts/diag_pr105_residual.sh, evaluates
+automated falsifiers H1-H3 per results/phase4/pr105_residual_diag_prereg.md,
+marks H4 as MANUAL_PERF_DIFF, and exits non-zero on any missing/unparsed
+artifact or incomplete/dirty host-snapshot record (AGENTS.md §8.1, §8.11).
 """
 
 from __future__ import annotations
@@ -25,7 +26,128 @@ EVICT_CELLS: tuple[str, ...] = (
     "evict_p16_no",
 )
 ALL_CTR_CELLS: tuple[str, ...] = ("evict_nopressure_p16_everysec",) + EVICT_CELLS
+PERF_ARMS: tuple[str, ...] = ("parent", "p105", "p105_null")
+STRACE_ARMS: tuple[str, ...] = ("parent", "p105")
+CTR_ARMS: tuple[str, ...] = ("parent_ctr", "p105_ctr")
+SNAPSHOT_PHASES: tuple[str, ...] = ("pre", "post")
 H3_WAIT_SHARE_THRESHOLD: float = 0.0284  # 25% of measured +11.36% wall-time slowdown
+
+
+def expected_snapshot_labels() -> list[str]:
+    """Return all pre/post host-snapshot labels emitted by scripts/diag_pr105_residual.sh.
+
+    Phase 2 (perf record -e task-clock) runs unconditionally regardless of
+    PMU_AVAILABLE because task-clock is a software event, so perf, strace, and
+    counter snapshot labels are all required on every run.
+    """
+    labels: list[str] = []
+    for cell in PROF_CELLS:
+        for arm in PERF_ARMS:
+            for phase in SNAPSHOT_PHASES:
+                labels.append(f"perf_{arm}_{cell}_{phase}")
+    for cell in PROF_CELLS:
+        for arm in STRACE_ARMS:
+            for phase in SNAPSHOT_PHASES:
+                labels.append(f"strace_{arm}_{cell}_{phase}")
+    for cell in ALL_CTR_CELLS:
+        for arm in CTR_ARMS:
+            for phase in SNAPSHOT_PHASES:
+                labels.append(f"ctr_{arm}_{cell}_{phase}")
+    return labels
+
+
+def _is_strict_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
+def _validate_meta_and_snapshots(
+    meta: Any,
+    meta_load_error: str | None = None,
+) -> list[str]:
+    errors: list[str] = []
+    if meta_load_error is not None:
+        errors.append(meta_load_error)
+        return errors
+    if meta is None:
+        errors.append("missing diag_meta.json metadata")
+        return errors
+    if not isinstance(meta, dict):
+        errors.append("diag_meta.json metadata must be a JSON object")
+        return errors
+    if not meta:
+        errors.append("empty diag_meta.json metadata")
+        return errors
+
+    summary = meta.get("host_snapshots_summary")
+    if not isinstance(summary, dict):
+        errors.append("missing or invalid host_snapshots_summary in diag_meta.json")
+        return errors
+
+    counts: dict[str, int] = {}
+    for field in ("count", "clean_count", "dirty_count"):
+        if field not in summary:
+            errors.append(f"host_snapshots_summary missing required field '{field}'")
+            continue
+        val = summary[field]
+        if not _is_strict_int(val):
+            errors.append(
+                f"host_snapshots_summary field '{field}' must be an int (got {type(val).__name__})"
+            )
+            continue
+        if val < 0:
+            errors.append(
+                f"host_snapshots_summary field '{field}' must be >= 0 (got {val})"
+            )
+            continue
+        counts[field] = val
+
+    if len(counts) == 3:
+        if counts["clean_count"] + counts["dirty_count"] != counts["count"]:
+            errors.append(
+                "host_snapshots_summary inconsistent counts: "
+                f"clean_count({counts['clean_count']}) + dirty_count({counts['dirty_count']}) "
+                f"!= count({counts['count']})"
+            )
+        if counts["count"] == 0:
+            errors.append("host_snapshots_summary count must be > 0")
+        if counts["dirty_count"] > 0:
+            errors.append(
+                f"dirty host snapshots detected (dirty_count={counts['dirty_count']})"
+            )
+
+    if "labels" not in summary:
+        errors.append("host_snapshots_summary missing required field 'labels'")
+        return errors
+    labels = summary["labels"]
+    if not isinstance(labels, list) or not all(isinstance(x, str) for x in labels):
+        errors.append("host_snapshots_summary field 'labels' must be a list of strings")
+        return errors
+
+    seen: set[str] = set()
+    dups: list[str] = []
+    for lbl in labels:
+        if lbl in seen:
+            dups.append(lbl)
+        seen.add(lbl)
+    if dups:
+        errors.append(f"duplicate host snapshot labels: {sorted(set(dups))}")
+
+    expected = set(expected_snapshot_labels())
+    missing = sorted(expected - seen)
+    unexpected = sorted(seen - expected)
+    if missing:
+        errors.append(
+            f"missing host snapshot labels ({len(missing)}): {missing[:5]}"
+        )
+    if unexpected:
+        errors.append(
+            f"unexpected host snapshot labels ({len(unexpected)}): {unexpected[:5]}"
+        )
+    if "count" in counts and len(labels) != counts["count"]:
+        errors.append(
+            f"host_snapshots_summary labels length ({len(labels)}) != count ({counts['count']})"
+        )
+    return errors
 
 
 def evaluate_h1(slow_path_total: int) -> str:
@@ -110,13 +232,14 @@ def analyze_diag(
     art_dir: str,
     pmu_available: bool,
     arms: dict[str, str],
-    meta: dict[str, Any] | None = None,
+    meta: Any = None,
+    meta_load_error: str | None = None,
 ) -> dict[str, Any]:
     """Validate all Campaign D artifacts and compute H1-H3 verdicts."""
     errors: list[str] = []
     strace_checks: dict[str, Any] = {}
     for cell in PROF_CELLS:
-        for arm in ("parent", "p105"):
+        for arm in STRACE_ARMS:
             key = f"{arm}_{cell}"
             path = os.path.join(art_dir, "strace", f"{key}.strace.txt")
             try:
@@ -127,7 +250,7 @@ def analyze_diag(
     summaries: dict[str, dict[str, Any]] = {}
     timings: dict[str, dict[str, Any]] = {}
     for cell in ALL_CTR_CELLS:
-        for arm in ("parent_ctr", "p105_ctr"):
+        for arm in CTR_ARMS:
             key = f"{arm}_{cell}"
             log_path = os.path.join(art_dir, "counters", f"srv_{key}.log")
             timing_path = os.path.join(art_dir, "counters", f"timing_{key}.json")
@@ -146,19 +269,16 @@ def analyze_diag(
             except Exception as exc:
                 errors.append(str(exc))
 
-    dirty_count = int(
-        (meta or {}).get("host_snapshots_summary", {}).get("dirty_count", 0)
-    )
-    if dirty_count > 0:
-        errors.append(f"dirty host snapshots detected (dirty_count={dirty_count})")
+    errors.extend(_validate_meta_and_snapshots(meta, meta_load_error=meta_load_error))
 
+    safe_meta = meta if isinstance(meta, dict) else {}
     if errors:
         return {
             "status": "UNRUN",
             "errors": errors,
             "pmu_available": pmu_available,
             "arms": arms,
-            "meta": meta or {},
+            "meta": safe_meta,
             "strace_checks": strace_checks,
             "diag_117_summaries": summaries,
             "timings": timings,
@@ -209,7 +329,7 @@ def analyze_diag(
         "errors": [],
         "pmu_available": pmu_available,
         "arms": arms,
-        "meta": meta or {},
+        "meta": safe_meta,
         "strace_checks": strace_checks,
         "diag_117_summaries": summaries,
         "timings": timings,
@@ -237,17 +357,27 @@ def main() -> int:
     parser.add_argument("--meta-json", default="")
     args = parser.parse_args()
 
-    meta: dict[str, Any] = {}
-    if args.meta_json and os.path.isfile(args.meta_json):
-        with open(args.meta_json, encoding="utf-8") as f:
-            meta = json.load(f)
-    arms = meta.get("arms", {})
+    meta: Any = None
+    meta_load_error: str | None = None
+    if not args.meta_json:
+        meta_load_error = "missing --meta-json path"
+    elif not os.path.isfile(args.meta_json):
+        meta_load_error = f"meta JSON file not found: {args.meta_json}"
+    else:
+        try:
+            with open(args.meta_json, encoding="utf-8") as f:
+                meta = json.load(f)
+        except (OSError, ValueError) as exc:
+            meta_load_error = f"failed to parse meta JSON ({args.meta_json}): {exc}"
+
+    arms = meta.get("arms", {}) if isinstance(meta, dict) and isinstance(meta.get("arms"), dict) else {}
 
     report = analyze_diag(
         art_dir=args.art_dir,
         pmu_available=(args.pmu_available == "true"),
         arms=arms,
         meta=meta,
+        meta_load_error=meta_load_error,
     )
     os.makedirs(os.path.dirname(os.path.abspath(args.out_json)), exist_ok=True)
     with open(args.out_json, "w", encoding="utf-8") as f:
