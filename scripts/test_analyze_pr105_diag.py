@@ -69,6 +69,7 @@ def _valid_meta() -> dict[str, Any]:
     labels = list(PINNED_EXPECTED_LABELS)
     return {
         "arms": {"p105": "bf478ef"},
+        "parameters": dict(ad.LOCKED_DIAG_PARAMS),
         "host_snapshots_summary": {
             "count": len(labels),
             "clean_count": len(labels),
@@ -142,6 +143,96 @@ def _write_fixture(
 
 
 class AnalyzePr105DiagTests(unittest.TestCase):
+    def test_diag_runner_rejects_replicates_lt_2_and_defaults_to_2(self) -> None:
+        runner = os.path.join(
+            os.path.dirname(os.path.abspath(__file__)), "diag_pr105_residual.sh"
+        )
+        with open(runner, encoding="utf-8") as f:
+            src = f.read()
+        self.assertNotIn(
+            "--replicates 1",
+            src,
+            "diag_pr105_residual.sh must not pass --replicates 1 (bca_ci_95 requires >= 2)",
+        )
+        proc_bad = subprocess.run(
+            ["bash", runner, "--replicates", "1", "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(proc_bad.returncode, 0)
+        self.assertIn(">= 2", proc_bad.stderr)
+
+        proc_ok = subprocess.run(
+            ["bash", runner, "--dry-run"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc_ok.returncode, 0, proc_ok.stderr)
+        self.assertIn("replicates=2", proc_ok.stdout)
+
+    def test_non_locked_parameters_force_scratch_and_suppress_verdicts(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            _write_fixture(tmp)
+
+            # Missing parameters dict -> SCRATCH.
+            m_missing = _valid_meta()
+            del m_missing["parameters"]
+            rep_m = ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m_missing)
+            self.assertEqual(rep_m["status"], "SCRATCH")
+            self.assertEqual(rep_m["verdicts"]["H1"], "SCRATCH")
+            self.assertEqual(rep_m["verdicts"]["H4"], "SCRATCH")
+
+            # Each non-locked override (n_keys, ops, replicates, cpu sets) -> SCRATCH.
+            for key, bad_val in (
+                ("n_keys", 45000),
+                ("ops_evict_p1", 1000),
+                ("replicates", 3),
+                ("server_cpus", "0-3"),
+                ("client_cpus", "4-7"),
+                ("server_worker_threads", 4),
+            ):
+                m = _valid_meta()
+                m["parameters"][key] = bad_val
+                rep = ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m)
+                self.assertEqual(rep["status"], "SCRATCH", f"{key}={bad_val!r}")
+                self.assertTrue(rep["non_locked_params"], f"{key}={bad_val!r}")
+                for h in ("H1", "H2", "H3", "H4"):
+                    self.assertEqual(rep["verdicts"][h], "SCRATCH")
+
+            # CLI exits 0 on SCRATCH and writes SCRATCH JSON.
+            meta_path = os.path.join(tmp, "scratch_meta.json")
+            m_cli = _valid_meta()
+            m_cli["parameters"]["n_keys"] = 45000
+            with open(meta_path, "w", encoding="utf-8") as f:
+                json.dump(m_cli, f)
+            out_json = os.path.join(tmp, "out_scratch.json")
+            script = os.path.join(
+                os.path.dirname(os.path.abspath(__file__)), "analyze_pr105_diag.py"
+            )
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "--art-dir",
+                    tmp,
+                    "--out-json",
+                    out_json,
+                    "--pmu-available",
+                    "false",
+                    "--meta-json",
+                    meta_path,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            with open(out_json, encoding="utf-8") as f:
+                saved = json.load(f)
+            self.assertEqual(saved["status"], "SCRATCH")
+
     def test_expected_snapshot_labels_match_40_pinned_literals(self) -> None:
         got = ad.expected_snapshot_labels()
         self.assertEqual(len(PINNED_EXPECTED_LABELS), 40)
