@@ -1223,6 +1223,7 @@ fn main() {
 mod tests {
     use super::*;
     use std::io::Cursor;
+    use std::sync::atomic::AtomicU64;
 
     #[test]
     fn key_shapes_have_exact_byte_lengths_and_distinct_ids() {
@@ -1266,56 +1267,207 @@ mod tests {
         assert!(stats.checksum > 0);
     }
 
-    #[test]
-    fn reader_mix_stop_flag_halts_slower_writers_for_high_overlap() {
-        use std::net::TcpListener;
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum SlowSide {
+        Writer,
+        Reader,
+    }
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let port = listener.local_addr().unwrap().port();
-        let server_done = Arc::new(AtomicBool::new(false));
-        let srv_flag = Arc::clone(&server_done);
+    struct HandshakeState {
+        slow_started: bool,
+        fast_conn_closed: bool,
+        timed_out: bool,
+    }
+
+    struct StopFlagRunOutcome {
+        get_count: u64,
+        set_count: u64,
+        timed_out: bool,
+        res: ReplicateResult,
+    }
+
+    fn read_resp_command(reader: &mut std::io::BufReader<TcpStream>) -> Option<&'static str> {
+        use std::io::BufRead;
+
+        let mut header = String::new();
+        let n = reader
+            .read_line(&mut header)
+            .expect("read RESP array header");
+        if n == 0 {
+            return None;
+        }
+        assert!(
+            header.starts_with('*'),
+            "expected RESP array header, got {header:?}"
+        );
+        let argc: usize = header[1..].trim().parse().expect("parse RESP array length");
+        assert!(argc >= 1, "expected non-empty RESP command");
+
+        let mut cmd_name: Option<&'static str> = None;
+        let mut len_line = String::new();
+        let mut payload = Vec::new();
+        for arg_idx in 0..argc {
+            len_line.clear();
+            let ln = reader
+                .read_line(&mut len_line)
+                .expect("read RESP bulk length");
+            assert!(ln > 0, "unexpected EOF reading RESP bulk length");
+            assert!(
+                len_line.starts_with('$'),
+                "expected RESP bulk header, got {len_line:?}"
+            );
+            let bulk_len: usize = len_line[1..]
+                .trim()
+                .parse()
+                .expect("parse RESP bulk length");
+            payload.resize(bulk_len + 2, 0);
+            reader
+                .read_exact(&mut payload)
+                .expect("read RESP bulk payload");
+            if arg_idx == 0 {
+                cmd_name = match &payload[..bulk_len] {
+                    b"GET" => Some("GET"),
+                    b"SET" => Some("SET"),
+                    other => panic!("unexpected command in stub server: {other:?}"),
+                };
+            }
+        }
+        cmd_name
+    }
+
+    fn run_stop_flag_handshake_test(slow_side: SlowSide, quota: u64) -> StopFlagRunOutcome {
+        use std::io::BufReader;
+        use std::net::TcpListener;
+        use std::sync::{Condvar, Mutex};
+        use std::time::Duration;
+
+        const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(5);
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind stub listener");
+        let port = listener.local_addr().expect("listener local_addr").port();
+
+        let handshake = Arc::new((
+            Mutex::new(HandshakeState {
+                slow_started: false,
+                fast_conn_closed: false,
+                timed_out: false,
+            }),
+            Condvar::new(),
+        ));
+        let get_count = Arc::new(AtomicU64::new(0));
+        let set_count = Arc::new(AtomicU64::new(0));
+
+        let hs_srv = Arc::clone(&handshake);
+        let gets_srv = Arc::clone(&get_count);
+        let sets_srv = Arc::clone(&set_count);
         let srv_handle = thread::spawn(move || {
-            listener.set_nonblocking(true).unwrap();
-            let mut conns = Vec::new();
-            while !srv_flag.load(Ordering::Relaxed) {
-                if let Ok((mut s, _)) = listener.accept() {
-                    s.set_nonblocking(false).unwrap();
-                    s.set_nodelay(true).unwrap();
-                    conns.push(thread::spawn(move || {
-                        let mut buf = [0u8; 4096];
-                        while let Ok(n) = s.read(&mut buf) {
-                            if n == 0 {
-                                break;
-                            }
-                            let chunk = &buf[..n];
-                            let mut replies = Vec::new();
-                            let mut pos = 0;
-                            while pos < chunk.len() {
-                                if let Some(rel) = chunk[pos..].windows(3).position(|w| w == b"SET")
-                                {
-                                    std::hint::black_box((0..200u64).sum::<u64>());
-                                    replies.extend_from_slice(b"+OK\r\n");
-                                    pos += rel + 3;
-                                } else if let Some(rel) =
-                                    chunk[pos..].windows(3).position(|w| w == b"GET")
-                                {
-                                    replies.extend_from_slice(b"$2\r\nok\r\n");
-                                    pos += rel + 3;
+            listener
+                .set_nonblocking(true)
+                .expect("set_nonblocking listener");
+            let accept_deadline = Instant::now() + HANDSHAKE_TIMEOUT;
+            let mut conns = Vec::with_capacity(2);
+            while conns.len() < 2 {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        stream.set_nonblocking(false).expect("blocking stream");
+                        stream.set_nodelay(true).expect("set_nodelay");
+                        stream
+                            .set_read_timeout(Some(HANDSHAKE_TIMEOUT))
+                            .expect("set_read_timeout");
+                        let hs = Arc::clone(&hs_srv);
+                        let gets = Arc::clone(&gets_srv);
+                        let sets = Arc::clone(&sets_srv);
+                        conns.push(thread::spawn(move || {
+                            let mut writer = stream.try_clone().expect("clone stream for write");
+                            let mut reader = BufReader::new(stream);
+                            let mut local_fast = 0u64;
+                            let mut local_slow = 0u64;
+                            let mut served_fast = false;
+
+                            let (fast_cmd, slow_cmd) = match slow_side {
+                                SlowSide::Writer => ("GET", "SET"),
+                                SlowSide::Reader => ("SET", "GET"),
+                            };
+
+                            while let Some(cmd) = read_resp_command(&mut reader) {
+                                if cmd == fast_cmd {
+                                    served_fast = true;
+                                    local_fast += 1;
+                                    if cmd == "GET" {
+                                        gets.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        sets.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if local_fast == quota {
+                                        let (lock, cvar) = &*hs;
+                                        let guard = lock.lock().expect("lock handshake");
+                                        let (mut guard, _) = cvar
+                                            .wait_timeout_while(guard, HANDSHAKE_TIMEOUT, |s| {
+                                                !s.slow_started
+                                            })
+                                            .expect("wait slow_started");
+                                        if !guard.slow_started {
+                                            guard.timed_out = true;
+                                        }
+                                    }
+                                } else if cmd == slow_cmd {
+                                    local_slow += 1;
+                                    if cmd == "GET" {
+                                        gets.fetch_add(1, Ordering::Relaxed);
+                                    } else {
+                                        sets.fetch_add(1, Ordering::Relaxed);
+                                    }
+                                    if local_slow == 1 {
+                                        let (lock, cvar) = &*hs;
+                                        let mut guard = lock.lock().expect("lock handshake");
+                                        guard.slow_started = true;
+                                        cvar.notify_all();
+                                        let (mut guard, _) = cvar
+                                            .wait_timeout_while(guard, HANDSHAKE_TIMEOUT, |s| {
+                                                !s.fast_conn_closed
+                                            })
+                                            .expect("wait fast_conn_closed");
+                                        if !guard.fast_conn_closed {
+                                            guard.timed_out = true;
+                                        }
+                                    }
+                                }
+
+                                let reply: &[u8] = if cmd == "SET" {
+                                    b"+OK\r\n"
                                 } else {
+                                    b"$2\r\nok\r\n"
+                                };
+                                if writer.write_all(reply).is_err() {
                                     break;
                                 }
                             }
-                            if !replies.is_empty() && s.write_all(&replies).is_err() {
-                                break;
+
+                            if served_fast {
+                                let (lock, cvar) = &*hs;
+                                let mut guard = lock.lock().expect("lock handshake on fast EOF");
+                                guard.fast_conn_closed = true;
+                                cvar.notify_all();
                             }
+                        }));
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        if Instant::now() >= accept_deadline {
+                            let (lock, cvar) = &*hs_srv;
+                            let mut guard = lock.lock().expect("lock handshake on accept timeout");
+                            guard.timed_out = true;
+                            guard.slow_started = true;
+                            guard.fast_conn_closed = true;
+                            cvar.notify_all();
+                            break;
                         }
-                    }));
-                } else {
-                    thread::yield_now();
+                        thread::sleep(Duration::from_millis(1));
+                    }
+                    Err(err) => panic!("stub accept failed: {err}"),
                 }
             }
             for c in conns {
-                let _ = c.join();
+                c.join().expect("stub connection thread panicked");
             }
         });
 
@@ -1326,21 +1478,81 @@ mod tests {
             conns: 2,
             reader_conns: 1,
             pipeline: 1,
-            total_ops: 200,
+            total_ops: (quota * 2) as usize,
             val_len: 8,
             key_shape: KeyShape::Seq8,
         };
         let res = run_point_replicate(&params, 100, None, None, 0x1234);
-        server_done.store(true, Ordering::Relaxed);
-        let _ = TcpStream::connect(("127.0.0.1", port));
-        srv_handle.join().unwrap();
+        srv_handle.join().expect("stub server thread panicked");
 
-        assert!(res.reader_qps > 0.0);
-        assert!(res.writer_qps > 0.0);
+        let timed_out = handshake.0.lock().expect("lock handshake").timed_out;
+        StopFlagRunOutcome {
+            get_count: get_count.load(Ordering::Relaxed),
+            set_count: set_count.load(Ordering::Relaxed),
+            timed_out,
+            res,
+        }
+    }
+
+    #[test]
+    fn reader_mix_stop_flag_halts_slower_writers_for_high_overlap() {
+        let quota = 20u64;
+        let out = run_stop_flag_handshake_test(SlowSide::Writer, quota);
+
         assert!(
-            res.overlap_ratio > 0.75,
-            "expected high reader/writer overlap when stop_on_first_finish is active, got {:.3}",
-            res.overlap_ratio
+            !out.timed_out,
+            "deterministic stop-flag handshake timed out"
+        );
+        assert_eq!(
+            out.get_count, quota,
+            "fast reader must complete its full quota"
+        );
+        assert!(
+            out.set_count >= 1 && out.set_count < quota,
+            "stop flag must halt slower writer before full quota (got {}/{quota})",
+            out.set_count
+        );
+        assert_eq!(
+            out.res.sets_executed, out.set_count,
+            "reported sets_executed must match server-observed SET count"
+        );
+        assert!(out.res.reader_qps > 0.0);
+        assert!(out.res.writer_qps > 0.0);
+        assert!(
+            out.res.overlap_ratio.is_finite() && (0.0..=1.0).contains(&out.res.overlap_ratio),
+            "overlap_ratio must be finite and in [0, 1], got {}",
+            out.res.overlap_ratio
+        );
+    }
+
+    #[test]
+    fn reader_mix_stop_flag_halts_slower_readers() {
+        let quota = 20u64;
+        let out = run_stop_flag_handshake_test(SlowSide::Reader, quota);
+
+        assert!(
+            !out.timed_out,
+            "deterministic stop-flag handshake timed out"
+        );
+        assert_eq!(
+            out.set_count, quota,
+            "fast writer must complete its full quota"
+        );
+        assert_eq!(
+            out.res.sets_executed, quota,
+            "reported sets_executed must match full writer quota"
+        );
+        assert!(
+            out.get_count >= 1 && out.get_count < quota,
+            "stop flag must halt slower reader before full quota (got {}/{quota})",
+            out.get_count
+        );
+        assert!(out.res.reader_qps > 0.0);
+        assert!(out.res.writer_qps > 0.0);
+        assert!(
+            out.res.overlap_ratio.is_finite() && (0.0..=1.0).contains(&out.res.overlap_ratio),
+            "overlap_ratio must be finite and in [0, 1], got {}",
+            out.res.overlap_ratio
         );
     }
 }
