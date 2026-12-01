@@ -15,9 +15,58 @@ from typing import Any
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import analyze_pr105_diag as ad
 
+# Independently pinned literal list of all 40 pre/post host-snapshot labels
+# emitted by scripts/diag_pr105_residual.sh (avoids circularity with
+# expected_snapshot_labels()).
+PINNED_EXPECTED_LABELS: tuple[str, ...] = (
+    # Phase 2: perf (2 cells x 3 arms x 2 phases = 12)
+    "perf_parent_evict_nopressure_p16_everysec_pre",
+    "perf_parent_evict_nopressure_p16_everysec_post",
+    "perf_p105_evict_nopressure_p16_everysec_pre",
+    "perf_p105_evict_nopressure_p16_everysec_post",
+    "perf_p105_null_evict_nopressure_p16_everysec_pre",
+    "perf_p105_null_evict_nopressure_p16_everysec_post",
+    "perf_parent_evict_p1_everysec_pre",
+    "perf_parent_evict_p1_everysec_post",
+    "perf_p105_evict_p1_everysec_pre",
+    "perf_p105_evict_p1_everysec_post",
+    "perf_p105_null_evict_p1_everysec_pre",
+    "perf_p105_null_evict_p1_everysec_post",
+    # Phase 3: strace (2 cells x 2 arms x 2 phases = 8)
+    "strace_parent_evict_nopressure_p16_everysec_pre",
+    "strace_parent_evict_nopressure_p16_everysec_post",
+    "strace_p105_evict_nopressure_p16_everysec_pre",
+    "strace_p105_evict_nopressure_p16_everysec_post",
+    "strace_parent_evict_p1_everysec_pre",
+    "strace_parent_evict_p1_everysec_post",
+    "strace_p105_evict_p1_everysec_pre",
+    "strace_p105_evict_p1_everysec_post",
+    # Phase 4: counters (5 cells x 2 arms x 2 phases = 20)
+    "ctr_parent_ctr_evict_nopressure_p16_everysec_pre",
+    "ctr_parent_ctr_evict_nopressure_p16_everysec_post",
+    "ctr_p105_ctr_evict_nopressure_p16_everysec_pre",
+    "ctr_p105_ctr_evict_nopressure_p16_everysec_post",
+    "ctr_parent_ctr_evict_p1_everysec_pre",
+    "ctr_parent_ctr_evict_p1_everysec_post",
+    "ctr_p105_ctr_evict_p1_everysec_pre",
+    "ctr_p105_ctr_evict_p1_everysec_post",
+    "ctr_parent_ctr_evict_p1_no_pre",
+    "ctr_parent_ctr_evict_p1_no_post",
+    "ctr_p105_ctr_evict_p1_no_pre",
+    "ctr_p105_ctr_evict_p1_no_post",
+    "ctr_parent_ctr_evict_p16_everysec_pre",
+    "ctr_parent_ctr_evict_p16_everysec_post",
+    "ctr_p105_ctr_evict_p16_everysec_pre",
+    "ctr_p105_ctr_evict_p16_everysec_post",
+    "ctr_parent_ctr_evict_p16_no_pre",
+    "ctr_parent_ctr_evict_p16_no_post",
+    "ctr_p105_ctr_evict_p16_no_pre",
+    "ctr_p105_ctr_evict_p16_no_post",
+)
+
 
 def _valid_meta() -> dict[str, Any]:
-    labels = ad.expected_snapshot_labels()
+    labels = list(PINNED_EXPECTED_LABELS)
     return {
         "arms": {"p105": "bf478ef"},
         "host_snapshots_summary": {
@@ -93,6 +142,12 @@ def _write_fixture(
 
 
 class AnalyzePr105DiagTests(unittest.TestCase):
+    def test_expected_snapshot_labels_match_40_pinned_literals(self) -> None:
+        got = ad.expected_snapshot_labels()
+        self.assertEqual(len(PINNED_EXPECTED_LABELS), 40)
+        self.assertEqual(len(got), 40)
+        self.assertEqual(set(got), set(PINNED_EXPECTED_LABELS))
+
     def test_h1_h2_zero_count_falsifier_and_untestable_nonzero(self) -> None:
         self.assertEqual(ad.evaluate_h1(0), "FALSIFIED")
         self.assertEqual(ad.evaluate_h1(1), "UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY")
@@ -135,12 +190,22 @@ class AnalyzePr105DiagTests(unittest.TestCase):
     def test_missing_empty_or_non_object_meta_forces_unrun(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _write_fixture(tmp)
-            for bad_meta in (None, {}, [], "not-a-dict", {"arms": {"p105": "bf478ef"}}):
+            cases: list[tuple[Any, str]] = [
+                (None, "missing diag_meta.json"),
+                ({}, "empty diag_meta.json"),
+                ([], "must be a JSON object"),
+                ("not-a-dict", "must be a JSON object"),
+                ({"arms": {"p105": "bf478ef"}}, "missing or invalid host_snapshots_summary"),
+            ]
+            for bad_meta, expected_substr in cases:
                 rep = ad.analyze_diag(
                     tmp, pmu_available=False, arms={"p105": "bf478ef"}, meta=bad_meta
                 )
                 self.assertEqual(rep["status"], "UNRUN", f"expected UNRUN for {bad_meta!r}")
-                self.assertTrue(rep["errors"])
+                self.assertTrue(
+                    any(expected_substr in e for e in rep["errors"]),
+                    f"expected {expected_substr!r} in {rep['errors']!r}",
+                )
 
     def test_missing_non_int_negative_inconsistent_or_zero_snapshot_counts_force_unrun(
         self,
@@ -154,6 +219,10 @@ class AnalyzePr105DiagTests(unittest.TestCase):
                 del m["host_snapshots_summary"][field]
                 rep = ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m)
                 self.assertEqual(rep["status"], "UNRUN", f"missing {field}")
+                self.assertTrue(
+                    any(f"missing required field '{field}'" in e for e in rep["errors"]),
+                    rep["errors"],
+                )
 
             # Non-int values (including bool, which is a subclass of int in Python).
             for field in ("count", "clean_count", "dirty_count"):
@@ -164,32 +233,56 @@ class AnalyzePr105DiagTests(unittest.TestCase):
                     self.assertEqual(
                         rep["status"], "UNRUN", f"{field}={bad_val!r} should be UNRUN"
                     )
+                    self.assertTrue(
+                        any(f"field '{field}' must be an int" in e for e in rep["errors"]),
+                        rep["errors"],
+                    )
 
-            # Negative count.
+            # Non-list / non-string labels type check.
+            for bad_labels in ("not-a-list", 40, [123, "ok"]):
+                m_lbl = _valid_meta()
+                m_lbl["host_snapshots_summary"]["labels"] = bad_labels
+                rep = ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m_lbl)
+                self.assertEqual(rep["status"], "UNRUN")
+                self.assertTrue(
+                    any("must be a list of strings" in e for e in rep["errors"]),
+                    rep["errors"],
+                )
+
+            # Negative count with consistent sum (clean=41, dirty=-1, count=40)
+            # so removing the val < 0 check cannot hide behind consistency.
             m_neg = _valid_meta()
+            m_neg["host_snapshots_summary"]["clean_count"] = 41
             m_neg["host_snapshots_summary"]["dirty_count"] = -1
-            self.assertEqual(
-                ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m_neg)["status"],
-                "UNRUN",
+            m_neg["host_snapshots_summary"]["count"] = 40
+            rep_neg = ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m_neg)
+            self.assertEqual(rep_neg["status"], "UNRUN")
+            self.assertTrue(
+                any("field 'dirty_count' must be >= 0" in e for e in rep_neg["errors"]),
+                rep_neg["errors"],
             )
 
             # Inconsistent clean + dirty != count.
             m_inc = _valid_meta()
             m_inc["host_snapshots_summary"]["clean_count"] -= 1
-            self.assertEqual(
-                ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m_inc)["status"],
-                "UNRUN",
+            rep_inc = ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m_inc)
+            self.assertEqual(rep_inc["status"], "UNRUN")
+            self.assertTrue(
+                any("inconsistent counts" in e for e in rep_inc["errors"]),
+                rep_inc["errors"],
             )
 
-            # count == 0.
+            # count == 0 (assert specific count == 0 error).
             m_zero = _valid_meta()
             m_zero["host_snapshots_summary"]["count"] = 0
             m_zero["host_snapshots_summary"]["clean_count"] = 0
             m_zero["host_snapshots_summary"]["dirty_count"] = 0
             m_zero["host_snapshots_summary"]["labels"] = []
-            self.assertEqual(
-                ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m_zero)["status"],
-                "UNRUN",
+            rep_zero = ad.analyze_diag(tmp, pmu_available=False, arms={}, meta=m_zero)
+            self.assertEqual(rep_zero["status"], "UNRUN")
+            self.assertTrue(
+                any("count must be > 0" in e for e in rep_zero["errors"]),
+                rep_zero["errors"],
             )
 
     def test_snapshot_label_coverage_missing_duplicate_and_unexpected_force_unrun(
@@ -242,7 +335,7 @@ class AnalyzePr105DiagTests(unittest.TestCase):
             self.assertEqual(rep["status"], "UNRUN")
             self.assertTrue(any("dirty host snapshots" in e for e in rep["errors"]))
 
-    def test_cli_nonexistent_and_malformed_meta_write_unrun_report_and_exit_1(
+    def test_cli_missing_nonexistent_malformed_and_non_utf8_meta_write_unrun(
         self,
     ) -> None:
         script = os.path.join(
@@ -251,9 +344,36 @@ class AnalyzePr105DiagTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _write_fixture(tmp)
 
-            # Nonexistent --meta-json path.
+            # 1. Omitted --meta-json.
+            out_omitted = os.path.join(tmp, "out_omitted.json")
+            proc0 = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "--art-dir",
+                    tmp,
+                    "--out-json",
+                    out_omitted,
+                    "--pmu-available",
+                    "false",
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc0.returncode, 1)
+            self.assertNotIn("Traceback", proc0.stderr)
+            with open(out_omitted, encoding="utf-8") as f:
+                saved0 = json.load(f)
+            self.assertEqual(saved0["status"], "UNRUN")
+            self.assertTrue(
+                any("missing --meta-json path" in e for e in saved0["errors"]),
+                saved0["errors"],
+            )
+
+            # 2. Nonexistent --meta-json path.
             out_missing = os.path.join(tmp, "out_missing.json")
-            proc = subprocess.run(
+            proc1 = subprocess.run(
                 [
                     sys.executable,
                     script,
@@ -270,13 +390,17 @@ class AnalyzePr105DiagTests(unittest.TestCase):
                 text=True,
                 check=False,
             )
-            self.assertEqual(proc.returncode, 1)
-            self.assertNotIn("Traceback", proc.stderr)
+            self.assertEqual(proc1.returncode, 1)
+            self.assertNotIn("Traceback", proc1.stderr)
             with open(out_missing, encoding="utf-8") as f:
-                saved = json.load(f)
-            self.assertEqual(saved["status"], "UNRUN")
+                saved1 = json.load(f)
+            self.assertEqual(saved1["status"], "UNRUN")
+            self.assertTrue(
+                any("meta JSON file not found" in e for e in saved1["errors"]),
+                saved1["errors"],
+            )
 
-            # Malformed meta JSON file.
+            # 3. Malformed meta JSON file.
             bad_meta_path = os.path.join(tmp, "malformed.json")
             with open(bad_meta_path, "w", encoding="utf-8") as f:
                 f.write("{not valid json")
@@ -303,6 +427,42 @@ class AnalyzePr105DiagTests(unittest.TestCase):
             with open(out_bad, encoding="utf-8") as f:
                 saved2 = json.load(f)
             self.assertEqual(saved2["status"], "UNRUN")
+            self.assertTrue(
+                any("failed to parse meta JSON" in e for e in saved2["errors"]),
+                saved2["errors"],
+            )
+
+            # 4. Non-UTF-8 binary meta file (UnicodeDecodeError must be caught).
+            non_utf8_path = os.path.join(tmp, "non_utf8.json")
+            with open(non_utf8_path, "wb") as f:
+                f.write(b"\xff\xfe\x80\x81")
+            out_bin = os.path.join(tmp, "out_bin.json")
+            proc3 = subprocess.run(
+                [
+                    sys.executable,
+                    script,
+                    "--art-dir",
+                    tmp,
+                    "--out-json",
+                    out_bin,
+                    "--pmu-available",
+                    "false",
+                    "--meta-json",
+                    non_utf8_path,
+                ],
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc3.returncode, 1)
+            self.assertNotIn("Traceback", proc3.stderr)
+            with open(out_bin, encoding="utf-8") as f:
+                saved3 = json.load(f)
+            self.assertEqual(saved3["status"], "UNRUN")
+            self.assertTrue(
+                any("failed to parse meta JSON" in e for e in saved3["errors"]),
+                saved3["errors"],
+            )
 
     def test_missing_strace_fails_loud_unrun(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

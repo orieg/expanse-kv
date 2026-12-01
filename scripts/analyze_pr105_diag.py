@@ -367,7 +367,7 @@ def main() -> int:
         try:
             with open(args.meta_json, encoding="utf-8") as f:
                 meta = json.load(f)
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, ValueError) as exc:
             meta_load_error = f"failed to parse meta JSON ({args.meta_json}): {exc}"
 
     arms = meta.get("arms", {}) if isinstance(meta, dict) and isinstance(meta.get("arms"), dict) else {}
