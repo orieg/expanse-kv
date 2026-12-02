@@ -1,3 +1,5 @@
+# Fixture cut from locked Run 1 diff_p105_null_evict_nopressure_p16_everysec.txt
+# with the server Shared Object name `expanse_p105` renamed to `expanse-kv`.
 # Event 'task-clock'
 #
 # Baseline  Delta Abs  Shared Object      Symbol

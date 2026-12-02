@@ -179,6 +179,64 @@ REPORT_WRITTEN=1
             "p105_null perf diff must invoke verify_perf_diff_paired",
         )
 
+    def test_extracted_server_bin_for_arm_maps_each_arm_and_rejects_unknown(self) -> None:
+        runner_text = RUNNER_PATH.read_text(encoding="utf-8")
+        arm_fn = _extract_shell_function(runner_text, "server_bin_for_arm")
+        bin_defs = "\n".join(
+            line
+            for line in runner_text.splitlines()
+            if re.match(r'^BIN_(PARENT|P105|PARENT_CTR|P105_CTR)="[^"]+"$', line)
+        )
+        self.assertEqual(len(bin_defs.splitlines()), 4, "expected 4 BIN_* definitions")
+
+        with tempfile.TemporaryDirectory() as td:
+            harness = f"""#!/usr/bin/env bash
+set -euo pipefail
+ART_DIR="/tmp/art_test"
+ABORT_REASON=""
+{bin_defs}
+{arm_fn}
+server_bin_for_arm "$1"
+"""
+            harness_path = Path(td) / "arm_harness.sh"
+            harness_path.write_text(harness, encoding="utf-8")
+            os.chmod(harness_path, 0o755)
+
+            def resolve(arm: str) -> subprocess.CompletedProcess[str]:
+                return subprocess.run(
+                    ["bash", str(harness_path), arm],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+
+            paths: dict[str, str] = {}
+            for arm in ("parent", "p105", "p105_null", "parent_ctr", "p105_ctr"):
+                res = resolve(arm)
+                self.assertEqual(res.returncode, 0, f"arm {arm} failed: {res.stderr}")
+                paths[arm] = res.stdout.strip()
+
+            self.assertNotEqual(paths["parent"], paths["p105"])
+            self.assertEqual(os.path.basename(paths["parent"]), "expanse-kv")
+            self.assertEqual(os.path.basename(paths["p105"]), "expanse-kv")
+            self.assertEqual(
+                paths["p105_null"],
+                paths["p105"],
+                "p105_null must resolve to the exact p105 binary path",
+            )
+            self.assertNotEqual(paths["p105_null"], paths["parent"])
+            self.assertEqual(
+                len({paths["parent"], paths["p105"], paths["parent_ctr"], paths["p105_ctr"]}),
+                4,
+                "parent, p105, parent_ctr, and p105_ctr must resolve to 4 distinct paths",
+            )
+            self.assertEqual(os.path.basename(paths["parent_ctr"]), "expanse_parent_ctr")
+            self.assertEqual(os.path.basename(paths["p105_ctr"]), "expanse_p105_ctr")
+
+            unknown = resolve("bogus_arm")
+            self.assertNotEqual(unknown.returncode, 0, "unknown arm must exit non-zero")
+            self.assertIn("unknown diagnostic server arm", unknown.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()
