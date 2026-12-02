@@ -1,0 +1,310 @@
+{
+  "status": "COMPLETE",
+  "errors": [],
+  "non_locked_params": [],
+  "pmu_available": true,
+  "arms": {
+    "client": "8beaa165018716ca15106654d5fe3cebed58bac0",
+    "parent": "19321a0419079754aa5bec50a611375fdd1fbb29",
+    "p105": "bf478ef0183cd18286e7e1cabfeae0431a803f88",
+    "parent_ctr": "99685a9707a91b9a5df9838692e5dde6a0212939",
+    "p105_ctr": "c116b7d1dc1f05f1d35bc2b3bd3f059329c65a87"
+  },
+  "meta": {
+    "hardware": {
+      "cpu_model": "AMD EPYC 9R14",
+      "logical_cpus": 16,
+      "kernel": "Linux 6.18.62-127.181.amzn2023.x86_64"
+    },
+    "parameters": {
+      "n_keys": 50000,
+      "evict_maxmemory": 4194304,
+      "replicates": 2,
+      "ops_nopressure_p16": 6000000,
+      "ops_evict_p1": 750000,
+      "ops_evict_p16": 900000,
+      "server_cpus": "0-7",
+      "client_cpus": "8-15",
+      "server_worker_threads": 8
+    },
+    "arms": {
+      "client": "8beaa165018716ca15106654d5fe3cebed58bac0",
+      "parent": "19321a0419079754aa5bec50a611375fdd1fbb29",
+      "p105": "bf478ef0183cd18286e7e1cabfeae0431a803f88",
+      "parent_ctr": "99685a9707a91b9a5df9838692e5dde6a0212939",
+      "p105_ctr": "c116b7d1dc1f05f1d35bc2b3bd3f059329c65a87"
+    },
+    "binary_sha256": {
+      "client": "fee2d6e9adaf9f2b5cf24a12169d45a0a431154399672ac518c3fc7ac59a3973",
+      "parent": "fccca33eb93acee05fcaff0b3721c148e1bb2e01284341a86017b9c8aa12ea78",
+      "p105": "499420e08efe16b018be1b5954e04b53b15a6d742aa3bd7cd3ae085f7ec87da1",
+      "parent_ctr": "022b6dfd7e14e322a3e14e58454fdbb0e2406a766300c8ea7bae1471e96e6bb9",
+      "p105_ctr": "2fcda98c0e4bdd66b50b669bd85618d6eb0986cc93b7477631b27c02b9d6cf01"
+    },
+    "host_snapshots_summary": {
+      "count": 40,
+      "clean_count": 40,
+      "dirty_count": 0,
+      "labels": [
+        "perf_parent_evict_nopressure_p16_everysec_pre",
+        "perf_parent_evict_nopressure_p16_everysec_post",
+        "perf_p105_evict_nopressure_p16_everysec_pre",
+        "perf_p105_evict_nopressure_p16_everysec_post",
+        "perf_p105_null_evict_nopressure_p16_everysec_pre",
+        "perf_p105_null_evict_nopressure_p16_everysec_post",
+        "perf_parent_evict_p1_everysec_pre",
+        "perf_parent_evict_p1_everysec_post",
+        "perf_p105_evict_p1_everysec_pre",
+        "perf_p105_evict_p1_everysec_post",
+        "perf_p105_null_evict_p1_everysec_pre",
+        "perf_p105_null_evict_p1_everysec_post",
+        "strace_parent_evict_nopressure_p16_everysec_pre",
+        "strace_parent_evict_nopressure_p16_everysec_post",
+        "strace_p105_evict_nopressure_p16_everysec_pre",
+        "strace_p105_evict_nopressure_p16_everysec_post",
+        "strace_parent_evict_p1_everysec_pre",
+        "strace_parent_evict_p1_everysec_post",
+        "strace_p105_evict_p1_everysec_pre",
+        "strace_p105_evict_p1_everysec_post",
+        "ctr_parent_ctr_evict_nopressure_p16_everysec_pre",
+        "ctr_parent_ctr_evict_nopressure_p16_everysec_post",
+        "ctr_p105_ctr_evict_nopressure_p16_everysec_pre",
+        "ctr_p105_ctr_evict_nopressure_p16_everysec_post",
+        "ctr_parent_ctr_evict_p1_everysec_pre",
+        "ctr_parent_ctr_evict_p1_everysec_post",
+        "ctr_p105_ctr_evict_p1_everysec_pre",
+        "ctr_p105_ctr_evict_p1_everysec_post",
+        "ctr_parent_ctr_evict_p1_no_pre",
+        "ctr_parent_ctr_evict_p1_no_post",
+        "ctr_p105_ctr_evict_p1_no_pre",
+        "ctr_p105_ctr_evict_p1_no_post",
+        "ctr_parent_ctr_evict_p16_everysec_pre",
+        "ctr_parent_ctr_evict_p16_everysec_post",
+        "ctr_p105_ctr_evict_p16_everysec_pre",
+        "ctr_p105_ctr_evict_p16_everysec_post",
+        "ctr_parent_ctr_evict_p16_no_pre",
+        "ctr_parent_ctr_evict_p16_no_post",
+        "ctr_p105_ctr_evict_p16_no_pre",
+        "ctr_p105_ctr_evict_p16_no_post"
+      ],
+      "max_loadavg_1m": 5.4,
+      "max_foreign_cpu_pct": 0.0,
+      "min_free_gib": 73
+    }
+  },
+  "strace_checks": {
+    "parent_evict_nopressure_p16_everysec": {
+      "path": "parent_evict_nopressure_p16_everysec.strace.txt",
+      "line_count": 7,
+      "valid": true
+    },
+    "p105_evict_nopressure_p16_everysec": {
+      "path": "p105_evict_nopressure_p16_everysec.strace.txt",
+      "line_count": 7,
+      "valid": true
+    },
+    "parent_evict_p1_everysec": {
+      "path": "parent_evict_p1_everysec.strace.txt",
+      "line_count": 7,
+      "valid": true
+    },
+    "p105_evict_p1_everysec": {
+      "path": "p105_evict_p1_everysec.strace.txt",
+      "line_count": 7,
+      "valid": true
+    }
+  },
+  "diag_117_summaries": {
+    "parent_ctr_evict_nopressure_p16_everysec": {
+      "arm": "19321a0_counters",
+      "aof_eviction_concurrent_total": 0,
+      "aof_eviction_slow_path_total": 0,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 18048848,
+      "diag_aof_mutex_wait_ns": 46844075504,
+      "diag_aof_cond_wait_ns": 124669250188,
+      "diag_slow_path_ns_total": 0,
+      "diag_slow_path_max_ns": 0
+    },
+    "p105_ctr_evict_nopressure_p16_everysec": {
+      "arm": "bf478ef_counters",
+      "aof_eviction_concurrent_total": 0,
+      "aof_eviction_slow_path_total": 0,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 18048848,
+      "diag_aof_mutex_wait_ns": 69122356884,
+      "diag_aof_cond_wait_ns": 142498633470,
+      "diag_slow_path_ns_total": 0,
+      "diag_slow_path_max_ns": 0
+    },
+    "parent_ctr_evict_p1_everysec": {
+      "arm": "19321a0_counters",
+      "aof_eviction_concurrent_total": 0,
+      "aof_eviction_slow_path_total": 0,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 2299952,
+      "diag_aof_mutex_wait_ns": 2705489798,
+      "diag_aof_cond_wait_ns": 30157746344,
+      "diag_slow_path_ns_total": 0,
+      "diag_slow_path_max_ns": 0
+    },
+    "p105_ctr_evict_p1_everysec": {
+      "arm": "bf478ef_counters",
+      "aof_eviction_concurrent_total": 1775037,
+      "aof_eviction_slow_path_total": 1830,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 5745063,
+      "diag_aof_mutex_wait_ns": 8038932507,
+      "diag_aof_cond_wait_ns": 27411757158,
+      "diag_slow_path_ns_total": 4897782645,
+      "diag_slow_path_max_ns": 34377200
+    },
+    "parent_ctr_evict_p1_no": {
+      "arm": "19321a0_counters",
+      "aof_eviction_concurrent_total": 0,
+      "aof_eviction_slow_path_total": 0,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 2299952,
+      "diag_aof_mutex_wait_ns": 1449974322,
+      "diag_aof_cond_wait_ns": 29667485208,
+      "diag_slow_path_ns_total": 0,
+      "diag_slow_path_max_ns": 0
+    },
+    "p105_ctr_evict_p1_no": {
+      "arm": "bf478ef_counters",
+      "aof_eviction_concurrent_total": 1777451,
+      "aof_eviction_slow_path_total": 1842,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 5750189,
+      "diag_aof_mutex_wait_ns": 5878454309,
+      "diag_aof_cond_wait_ns": 26193775465,
+      "diag_slow_path_ns_total": 4873935055,
+      "diag_slow_path_max_ns": 10831330
+    },
+    "parent_ctr_evict_p16_everysec": {
+      "arm": "19321a0_counters",
+      "aof_eviction_concurrent_total": 0,
+      "aof_eviction_slow_path_total": 0,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 2748752,
+      "diag_aof_mutex_wait_ns": 3231275313,
+      "diag_aof_cond_wait_ns": 36086045311,
+      "diag_slow_path_ns_total": 0,
+      "diag_slow_path_max_ns": 0
+    },
+    "p105_ctr_evict_p16_everysec": {
+      "arm": "bf478ef_counters",
+      "aof_eviction_concurrent_total": 1900884,
+      "aof_eviction_slow_path_total": 3443,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 6328879,
+      "diag_aof_mutex_wait_ns": 9858944404,
+      "diag_aof_cond_wait_ns": 34002111482,
+      "diag_slow_path_ns_total": 8533237589,
+      "diag_slow_path_max_ns": 10745513
+    },
+    "parent_ctr_evict_p16_no": {
+      "arm": "19321a0_counters",
+      "aof_eviction_concurrent_total": 0,
+      "aof_eviction_slow_path_total": 0,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 2748752,
+      "diag_aof_mutex_wait_ns": 1659829098,
+      "diag_aof_cond_wait_ns": 35725454480,
+      "diag_slow_path_ns_total": 0,
+      "diag_slow_path_max_ns": 0
+    },
+    "p105_ctr_evict_p16_no": {
+      "arm": "bf478ef_counters",
+      "aof_eviction_concurrent_total": 1913040,
+      "aof_eviction_slow_path_total": 3612,
+      "diag_evict_cas_retries_total": 0,
+      "diag_aof_mutex_lock_calls": 6354964,
+      "diag_aof_mutex_wait_ns": 8183128507,
+      "diag_aof_cond_wait_ns": 33649242832,
+      "diag_slow_path_ns_total": 8319782224,
+      "diag_slow_path_max_ns": 5959179
+    }
+  },
+  "timings": {
+    "parent_ctr_evict_nopressure_p16_everysec": {
+      "elapsed_ns": 35389295172,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "p105_ctr_evict_nopressure_p16_everysec": {
+      "elapsed_ns": 40905377794,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "parent_ctr_evict_p1_everysec": {
+      "elapsed_ns": 16120135075,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "p105_ctr_evict_p1_everysec": {
+      "elapsed_ns": 19972704784,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "parent_ctr_evict_p1_no": {
+      "elapsed_ns": 15906347878,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "p105_ctr_evict_p1_no": {
+      "elapsed_ns": 19465335187,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "parent_ctr_evict_p16_everysec": {
+      "elapsed_ns": 16359497428,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "p105_ctr_evict_p16_everysec": {
+      "elapsed_ns": 23047700439,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "parent_ctr_evict_p16_no": {
+      "elapsed_ns": 16199499578,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    },
+    "p105_ctr_evict_p16_no": {
+      "elapsed_ns": 22648747037,
+      "server_worker_threads": 8,
+      "proc_status_threads": 9
+    }
+  },
+  "verdicts": {
+    "H1": {
+      "overall": "UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY",
+      "by_cell": {
+        "evict_p1_everysec": "UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY",
+        "evict_p1_no": "UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY",
+        "evict_p16_everysec": "UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY",
+        "evict_p16_no": "UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY"
+      }
+    },
+    "H2": {
+      "overall": "FALSIFIED",
+      "by_cell": {
+        "evict_p1_everysec": "FALSIFIED",
+        "evict_p1_no": "FALSIFIED",
+        "evict_p16_everysec": "FALSIFIED",
+        "evict_p16_no": "FALSIFIED"
+      }
+    },
+    "H3": {
+      "verdict": "CONSISTENT_WITH_H3",
+      "wait_delta_share_of_worker_wall": 0.141665948936916,
+      "threshold": 0.0284
+    },
+    "H4": {
+      "verdict": "MANUAL_PERF_DIFF",
+      "note": "Compare perf/diff_parent_vs_p105_*.txt against perf/diff_p105_null_*.txt"
+    }
+  }
+}

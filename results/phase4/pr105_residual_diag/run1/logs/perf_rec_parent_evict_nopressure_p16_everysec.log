@@ -1,0 +1,2 @@
+[ perf record: Woken up 113 times to write data ]
+[ perf record: Captured and wrote 28.205 MB /work/expanse-kv/results/quick/pr105_residual_diag_artifacts/perf/parent_evict_nopressure_p16_everysec.perf.data (168830 samples) ]

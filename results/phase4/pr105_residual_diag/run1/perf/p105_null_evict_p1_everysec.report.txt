@@ -1,0 +1,644 @@
+# To display the perf.data header info, please use --header/--header-only options.
+#
+#
+# Total Lost Samples: 0
+#
+# Samples: 99K of event 'task-clock'
+# Event count (approx.): 99392392293
+#
+# Overhead  Command       Shared Object      Symbol                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
+# ........  ............  .................  ...................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+    18.36%  expanse_p105  expanse_p105       [.] <expanse_kv_engine::engine::Engine>::set_with_reader
+            |
+            ---<expanse_kv_engine::engine::Engine>::set_with_reader
+               |          
+                --18.36%--<expanse_kv::router::ServerState>::handle_set
+                          |          
+                           --18.35%--<expanse_kv::router::ServerState>::dispatch_set_once
+                                     <expanse_kv::router::ServerState>::handle_command
+                                     expanse_kv::server::process_accum_batch
+                                     <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                                     tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                                     <tokio::task::local::LocalSet>::tick
+                                     <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                                     std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                                     <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                                     <std::sys::thread::unix::Thread>::new::thread_start
+                                     start_thread
+
+     8.69%  expanse_p105  expanse_p105       [.] <expanse_kv::router::ServerState>::evict_concurrent_round
+            |
+            ---<expanse_kv::router::ServerState>::evict_concurrent_round
+               <expanse_kv::router::ServerState>::handle_command
+               expanse_kv::server::process_accum_batch
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     6.52%  expanse_p105  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+            |
+            ---_raw_spin_unlock_irqrestore
+               |          
+               |--4.22%--try_to_wake_up
+               |          wake_up_q
+               |          futex_wake
+               |          do_futex
+               |          __x64_sys_futex
+               |          do_syscall_64
+               |          entry_SYSCALL_64_after_hwframe
+               |          |          
+               |           --4.20%--syscall
+               |                     |          
+               |                     |--1.93%--<expanse_kv::router::AofSeqTicket>::commit
+               |                     |          <expanse_kv::router::ServerState>::dispatch_set_once
+               |                     |          <expanse_kv::router::ServerState>::handle_command
+               |                     |          expanse_kv::server::process_accum_batch
+               |                     |          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               |                     |          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               |                     |          <tokio::task::local::LocalSet>::tick
+               |                     |          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               |                     |          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               |                     |          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               |                     |          <std::sys::thread::unix::Thread>::new::thread_start
+               |                     |          start_thread
+               |                     |          
+               |                     |--1.05%--<expanse_kv::router::ServerState>::dispatch_set_once
+               |                     |          <expanse_kv::router::ServerState>::handle_command
+               |                     |          expanse_kv::server::process_accum_batch
+               |                     |          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               |                     |          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               |                     |          <tokio::task::local::LocalSet>::tick
+               |                     |          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               |                     |          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               |                     |          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               |                     |          <std::sys::thread::unix::Thread>::new::thread_start
+               |                     |          start_thread
+               |                     |          
+               |                      --0.77%--<expanse_kv::router::ServerState>::evict_concurrent_round
+               |                                <expanse_kv::router::ServerState>::handle_command
+               |                                expanse_kv::server::process_accum_batch
+               |                                <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               |                                tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               |                                <tokio::task::local::LocalSet>::tick
+               |                                <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               |                                std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               |                                <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               |                                <std::sys::thread::unix::Thread>::new::thread_start
+               |                                start_thread
+               |          
+                --2.27%--sock_def_readable
+                          tcp_rcv_established
+                          tcp_v4_do_rcv
+                          tcp_v4_rcv
+                          ip_protocol_deliver_rcu
+                          ip_local_deliver_finish
+                          __netif_receive_skb_one_core
+                          process_backlog
+                          __napi_poll
+                          net_rx_action
+                          handle_softirqs
+                          do_softirq
+                          __local_bh_enable_ip
+                          __dev_queue_xmit
+                          ip_finish_output2
+                          ip_output
+                          __ip_queue_xmit
+                          __tcp_transmit_skb
+                          tcp_write_xmit
+                          __tcp_push_pending_frames
+                          tcp_sendmsg_locked
+                          tcp_sendmsg
+                          __sys_sendto
+                          __x64_sys_sendto
+                          do_syscall_64
+                          entry_SYSCALL_64_after_hwframe
+                          __send
+                          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          <tokio::task::local::LocalSet>::tick
+                          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          <std::sys::thread::unix::Thread>::new::thread_start
+                          start_thread
+
+     6.40%  expanse_p105  expanse_p105       [.] <expanse_trie::sync::StrReader>::get
+            |
+            ---<expanse_trie::sync::StrReader>::get
+               |          
+                --6.10%--<expanse_trie::sync::OrderedBytesReader>::get
+                          |          
+                          |--5.22%--<expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+                          |          |          
+                          |          |--4.29%--<expanse_kv_engine::engine::Engine>::peek_eviction_candidate
+                          |          |          <expanse_kv::router::ServerState>::evict_concurrent_round
+                          |          |          <expanse_kv::router::ServerState>::handle_command
+                          |          |          expanse_kv::server::process_accum_batch
+                          |          |          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          |          |          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          |          |          <tokio::task::local::LocalSet>::tick
+                          |          |          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          |          |          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          |          |          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          |          |          <std::sys::thread::unix::Thread>::new::thread_start
+                          |          |          start_thread
+                          |          |          
+                          |           --0.94%--<expanse_kv_engine::engine::Engine>::enforce_memory_limit_locked_into
+                          |                     <expanse_kv_engine::engine::Engine>::evict_to_headroom
+                          |                     <expanse_kv::router::ServerState>::evict_before_tx_cmd
+                          |                     <expanse_kv::router::ServerState>::dispatch_with_eviction_slow_path
+                          |                     <expanse_kv::router::ServerState>::handle_command
+                          |                     expanse_kv::server::process_accum_batch
+                          |                     <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          |                     tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          |                     <tokio::task::local::LocalSet>::tick
+                          |                     <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          |                     std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          |                     <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          |                     <std::sys::thread::unix::Thread>::new::thread_start
+                          |                     start_thread
+                          |          
+                           --0.72%--<expanse_kv_engine::engine::Engine>::expire_if_needed_locked
+                                     <expanse_kv_engine::engine::Engine>::set_with_reader
+                                     <expanse_kv::router::ServerState>::handle_set
+                                     <expanse_kv::router::ServerState>::dispatch_set_once
+                                     <expanse_kv::router::ServerState>::handle_command
+                                     expanse_kv::server::process_accum_batch
+                                     <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                                     tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                                     <tokio::task::local::LocalSet>::tick
+                                     <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                                     std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                                     <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                                     <std::sys::thread::unix::Thread>::new::thread_start
+                                     start_thread
+
+     2.60%  expanse_p105  expanse_p105       [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended
+            |
+            ---<std::sys::sync::mutex::futex::Mutex>::lock_contended
+               |          
+                --1.22%--<expanse_kv::router::ServerState>::commit_aof_raw_ordered
+                          |          
+                           --0.53%--<expanse_kv::router::AofSeqTicket>::commit
+                                     <expanse_kv::router::ServerState>::dispatch_set_once
+                                     <expanse_kv::router::ServerState>::handle_command
+                                     expanse_kv::server::process_accum_batch
+                                     <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                                     tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                                     <tokio::task::local::LocalSet>::tick
+                                     <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                                     std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                                     <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                                     <std::sys::thread::unix::Thread>::new::thread_start
+                                     start_thread
+
+     2.25%  expanse_p105  expanse_p105       [.] <expanse_kv_engine::slab::ValueSlab>::entry_version
+            |
+            ---<expanse_kv_engine::slab::ValueSlab>::entry_version
+               |          
+                --2.24%--<expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+                          |          
+                          |--1.64%--<expanse_kv_engine::engine::Engine>::peek_eviction_candidate
+                          |          <expanse_kv::router::ServerState>::evict_concurrent_round
+                          |          <expanse_kv::router::ServerState>::handle_command
+                          |          expanse_kv::server::process_accum_batch
+                          |          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          |          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          |          <tokio::task::local::LocalSet>::tick
+                          |          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          |          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          |          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          |          <std::sys::thread::unix::Thread>::new::thread_start
+                          |          start_thread
+                          |          
+                           --0.60%--<expanse_kv_engine::engine::Engine>::enforce_memory_limit_locked_into
+                                     <expanse_kv_engine::engine::Engine>::evict_to_headroom
+                                     <expanse_kv::router::ServerState>::evict_before_tx_cmd
+                                     <expanse_kv::router::ServerState>::dispatch_with_eviction_slow_path
+                                     <expanse_kv::router::ServerState>::handle_command
+                                     expanse_kv::server::process_accum_batch
+                                     <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                                     tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                                     <tokio::task::local::LocalSet>::tick
+                                     <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                                     std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                                     <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                                     <std::sys::thread::unix::Thread>::new::thread_start
+                                     start_thread
+
+     2.10%  expanse_p105  libc.so.6          [.] __memcmp_evex_movbe
+            |
+            ---__memcmp_evex_movbe
+               |          
+               |--0.97%--<expanse_kv_engine::engine::Engine>::peek_eviction_candidate
+               |          <expanse_kv::router::ServerState>::evict_concurrent_round
+               |          <expanse_kv::router::ServerState>::handle_command
+               |          expanse_kv::server::process_accum_batch
+               |          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               |          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               |          <tokio::task::local::LocalSet>::tick
+               |          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               |          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               |          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               |          <std::sys::thread::unix::Thread>::new::thread_start
+               |          start_thread
+               |          
+                --0.58%--<expanse_kv_engine::engine::Engine>::enforce_memory_limit_locked_into
+                          <expanse_kv_engine::engine::Engine>::evict_to_headroom
+                          <expanse_kv::router::ServerState>::evict_before_tx_cmd
+                          <expanse_kv::router::ServerState>::dispatch_with_eviction_slow_path
+                          <expanse_kv::router::ServerState>::handle_command
+                          expanse_kv::server::process_accum_batch
+                          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          <tokio::task::local::LocalSet>::tick
+                          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          <std::sys::thread::unix::Thread>::new::thread_start
+                          start_thread
+
+     1.95%  expanse_p105  expanse_p105       [.] <expanse_kv_engine::engine::Engine>::enforce_memory_limit_locked_into
+            |
+            ---<expanse_kv_engine::engine::Engine>::enforce_memory_limit_locked_into
+               <expanse_kv_engine::engine::Engine>::evict_to_headroom
+               <expanse_kv::router::ServerState>::evict_before_tx_cmd
+               <expanse_kv::router::ServerState>::dispatch_with_eviction_slow_path
+               <expanse_kv::router::ServerState>::handle_command
+               expanse_kv::server::process_accum_batch
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     1.86%  expanse_p105  expanse_p105       [.] <expanse_trie::sync_str_cursor::SyncStrMapCursor>::refill
+            |
+            ---<expanse_trie::sync_str_cursor::SyncStrMapCursor>::refill
+               |          
+                --1.85%--<expanse_trie::sync_str_cursor::SyncStrMapCursor>::advance_to
+                          expanse_kv_engine::cursor::scan_prefix_batch
+                          <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+                          |          
+                          |--1.28%--<expanse_kv_engine::engine::Engine>::peek_eviction_candidate
+                          |          <expanse_kv::router::ServerState>::evict_concurrent_round
+                          |          <expanse_kv::router::ServerState>::handle_command
+                          |          expanse_kv::server::process_accum_batch
+                          |          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          |          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          |          <tokio::task::local::LocalSet>::tick
+                          |          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          |          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          |          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          |          <std::sys::thread::unix::Thread>::new::thread_start
+                          |          start_thread
+                          |          
+                           --0.57%--<expanse_kv_engine::engine::Engine>::enforce_memory_limit_locked_into
+                                     <expanse_kv_engine::engine::Engine>::evict_to_headroom
+                                     <expanse_kv::router::ServerState>::evict_before_tx_cmd
+                                     <expanse_kv::router::ServerState>::dispatch_with_eviction_slow_path
+                                     <expanse_kv::router::ServerState>::handle_command
+                                     expanse_kv::server::process_accum_batch
+                                     <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                                     tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                                     <tokio::task::local::LocalSet>::tick
+                                     <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                                     std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                                     <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                                     <std::sys::thread::unix::Thread>::new::thread_start
+                                     start_thread
+
+     1.76%  expanse_p105  [kernel.kallsyms]  [k] do_syscall_64
+            |
+            ---do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               |          
+                --0.97%--syscall
+
+     1.69%  expanse_p105  expanse_p105       [.] expanse_trie::domain::escape_encode
+            |
+            ---expanse_trie::domain::escape_encode
+               |          
+                --1.54%--<expanse_trie::sync::OrderedBytesReader>::get
+                          |          
+                           --1.42%--<expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+                                     |          
+                                      --1.02%--<expanse_kv_engine::engine::Engine>::peek_eviction_candidate
+                                                <expanse_kv::router::ServerState>::evict_concurrent_round
+                                                <expanse_kv::router::ServerState>::handle_command
+                                                expanse_kv::server::process_accum_batch
+                                                <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                                                tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                                                <tokio::task::local::LocalSet>::tick
+                                                <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                                                std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                                                <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                                                <std::sys::thread::unix::Thread>::new::thread_start
+                                                start_thread
+
+     1.56%  expanse_p105  libc.so.6          [.] syscall
+            |
+            ---syscall
+
+     1.53%  expanse_p105  expanse_p105       [.] expanse_trie::sync_str_cursor::drain_in::<128, <expanse_trie::strmap::ExpanseStrMap>::scan_validated<128>::{closure#3}>
+            |
+            ---expanse_trie::sync_str_cursor::drain_in::<128, <expanse_trie::strmap::ExpanseStrMap>::scan_validated<128>::{closure#3}>
+               |          
+                --1.27%--expanse_trie::sync_str_cursor::drain_in::<128, <expanse_trie::strmap::ExpanseStrMap>::scan_validated<128>::{closure#3}>
+                          |          
+                          |--0.77%--expanse_trie::sync_str_cursor::drain_in::<128, <expanse_trie::strmap::ExpanseStrMap>::scan_validated<128>::{closure#3}>
+                          |          |          
+                          |           --0.76%--<expanse_trie::sync_str_cursor::SyncStrMapCursor>::refill
+                          |                     |          
+                          |                      --0.76%--<expanse_trie::sync_str_cursor::SyncStrMapCursor>::advance_to
+                          |                                expanse_kv_engine::cursor::scan_prefix_batch
+                          |                                <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+                          |                                |          
+                          |                                 --0.54%--<expanse_kv_engine::engine::Engine>::peek_eviction_candidate
+                          |                                           <expanse_kv::router::ServerState>::evict_concurrent_round
+                          |                                           <expanse_kv::router::ServerState>::handle_command
+                          |                                           expanse_kv::server::process_accum_batch
+                          |                                           <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          |                                           tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          |                                           <tokio::task::local::LocalSet>::tick
+                          |                                           <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          |                                           std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          |                                           <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          |                                           <std::sys::thread::unix::Thread>::new::thread_start
+                          |                                           start_thread
+                          |          
+                           --0.51%--<expanse_trie::sync_str_cursor::SyncStrMapCursor>::refill
+                                     |          
+                                      --0.50%--<expanse_trie::sync_str_cursor::SyncStrMapCursor>::advance_to
+                                                expanse_kv_engine::cursor::scan_prefix_batch
+                                                <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+
+     1.19%  expanse_p105  libc.so.6          [.] __memmove_avx512_unaligned_erms
+            |
+            ---__memmove_avx512_unaligned_erms
+               |          
+                --0.55%--expanse_kv_engine::cursor::scan_prefix_batch
+                          |          
+                           --0.55%--<expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+
+     1.17%  expanse_p105  expanse_p105       [.] <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+            |
+            ---<expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+               |          
+                --0.77%--<expanse_kv_engine::engine::Engine>::peek_eviction_candidate
+                          <expanse_kv::router::ServerState>::evict_concurrent_round
+                          <expanse_kv::router::ServerState>::handle_command
+                          expanse_kv::server::process_accum_batch
+                          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          <tokio::task::local::LocalSet>::tick
+                          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          <std::sys::thread::unix::Thread>::new::thread_start
+                          start_thread
+
+     1.07%  expanse_p105  expanse_p105       [.] <expanse_kv::router::ServerState>::commit_aof_raw_ordered
+            |
+            ---<expanse_kv::router::ServerState>::commit_aof_raw_ordered
+               |          
+                --0.57%--<expanse_kv::router::AofSeqTicket>::commit
+                          <expanse_kv::router::ServerState>::dispatch_set_once
+                          <expanse_kv::router::ServerState>::handle_command
+                          expanse_kv::server::process_accum_batch
+                          <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                          tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                          <tokio::task::local::LocalSet>::tick
+                          <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                          std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                          <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                          <std::sys::thread::unix::Thread>::new::thread_start
+                          start_thread
+
+     1.06%  expanse_p105  libc.so.6          [.] _int_free
+            |
+            ---_int_free
+
+     1.02%  expanse_p105  libc.so.6          [.] malloc
+            |
+            ---malloc
+
+     1.01%  expanse_p105  expanse_p105       [.] <expanse_trie::sync::SyncExpanseSet>::mem_used
+            |
+            ---<expanse_trie::sync::SyncExpanseSet>::mem_used
+               |          
+                --0.73%--<expanse_kv_engine::engine::Engine>::set_with_reader
+                          <expanse_kv::router::ServerState>::handle_set
+                          |          
+                           --0.73%--<expanse_kv::router::ServerState>::dispatch_set_once
+                                     <expanse_kv::router::ServerState>::handle_command
+                                     expanse_kv::server::process_accum_batch
+                                     <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                                     tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                                     <tokio::task::local::LocalSet>::tick
+                                     <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                                     std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                                     <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                                     <std::sys::thread::unix::Thread>::new::thread_start
+                                     start_thread
+
+     0.91%  expanse_p105  libc.so.6          [.] _int_malloc
+            |
+            ---_int_malloc
+
+     0.78%  expanse_p105  expanse_p105       [.] expanse_trie::domain::escape_decode
+            |
+            ---expanse_trie::domain::escape_decode
+               |          
+                --0.78%--expanse_kv_engine::cursor::scan_prefix_batch
+                          <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+
+     0.74%  expanse_p105  libc.so.6          [.] malloc_consolidate
+            |
+            ---malloc_consolidate
+
+     0.67%  expanse_p105  libc.so.6          [.] __libc_recv
+            |
+            ---__libc_recv
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     0.64%  expanse_p105  [kernel.kallsyms]  [k] tcp_rcv_established
+            |
+            ---tcp_rcv_established
+               tcp_v4_do_rcv
+               tcp_v4_rcv
+               ip_protocol_deliver_rcu
+               ip_local_deliver_finish
+               __netif_receive_skb_one_core
+               process_backlog
+               __napi_poll
+               net_rx_action
+               handle_softirqs
+               do_softirq
+               __local_bh_enable_ip
+               __dev_queue_xmit
+               ip_finish_output2
+               ip_output
+               __ip_queue_xmit
+               __tcp_transmit_skb
+               tcp_write_xmit
+               __tcp_push_pending_frames
+               tcp_sendmsg_locked
+               tcp_sendmsg
+               __sys_sendto
+               __x64_sys_sendto
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               __send
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     0.63%  expanse_p105  libc.so.6          [.] cfree@GLIBC_2.2.5
+            |
+            ---cfree@GLIBC_2.2.5
+
+     0.60%  expanse_p105  [kernel.kallsyms]  [k] __tcp_transmit_skb
+            |
+            ---__tcp_transmit_skb
+               tcp_write_xmit
+               __tcp_push_pending_frames
+               tcp_sendmsg_locked
+               tcp_sendmsg
+               __sys_sendto
+               __x64_sys_sendto
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               __send
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     0.60%  expanse_p105  libc.so.6          [.] __send
+            |
+            ---__send
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     0.60%  expanse_p105  [kernel.kallsyms]  [k] tcp_sendmsg_locked
+            |
+            ---tcp_sendmsg_locked
+               tcp_sendmsg
+               __sys_sendto
+               __x64_sys_sendto
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               __send
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     0.58%  expanse_p105  [kernel.kallsyms]  [k] __alloc_skb
+            |
+            ---__alloc_skb
+               tcp_stream_alloc_skb
+               tcp_sendmsg_locked
+               tcp_sendmsg
+               __sys_sendto
+               __x64_sys_sendto
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               __send
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     0.57%  expanse_p105  [kernel.kallsyms]  [k] tcp_recvmsg_locked
+            |
+            ---tcp_recvmsg_locked
+               tcp_recvmsg
+               sock_recvmsg
+               __sys_recvfrom
+               __x64_sys_recvfrom
+               do_syscall_64
+               entry_SYSCALL_64_after_hwframe
+               __libc_recv
+               <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+               tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+               <tokio::task::local::LocalSet>::tick
+               <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+               std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+               <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+               <std::sys::thread::unix::Thread>::new::thread_start
+               start_thread
+
+     0.53%  expanse_p105  expanse_p105       [.] <expanse_trie::strmap::ExpanseStrMap>::olc_insert
+            |
+            ---<expanse_trie::strmap::ExpanseStrMap>::olc_insert
+               |          
+                --0.53%--<expanse_trie::sync::SyncExpanseStrMap>::insert
+                          <expanse_trie::sync::SyncExpanseOrderedBytesMap>::insert
+                          <expanse_kv_engine::engine::Engine>::set_with_reader
+                          <expanse_kv::router::ServerState>::handle_set
+                          |          
+                           --0.52%--<expanse_kv::router::ServerState>::dispatch_set_once
+                                     <expanse_kv::router::ServerState>::handle_command
+                                     expanse_kv::server::process_accum_batch
+                                     <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+                                     tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+                                     <tokio::task::local::LocalSet>::tick
+                                     <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+                                     std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+                                     <std::thread::lifecycle::spawn_unchecked<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>::{closure#1} as core::ops::function::FnOnce<()>>::call_once::{shim:vtable#0}
+                                     <std::sys::thread::unix::Thread>::new::thread_start
+                                     start_thread
+
+     0.51%  expanse_p105  expanse_p105       [.] <expanse_trie::sync::SyncExpanseStrMap>::remove
+            |
+            ---<expanse_trie::sync::SyncExpanseStrMap>::remove
+               |          
+                --0.50%--<expanse_trie::sync::SyncExpanseOrderedBytesMap>::remove
+                          <expanse_kv_engine::engine::Engine>::delete_key_locked
+
+
+
+#
+# (Tip: Limit to show entries above 5% only: perf report --percent-limit 5)
+#

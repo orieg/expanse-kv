@@ -1,0 +1,202 @@
+[diag] Building client (fair_comparative_bench @ 8beaa16)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded signal-hook-registry v1.4.8
+  Downloaded getrandom v0.2.17
+  Downloaded find-msvc-tools v0.1.16
+  Downloaded subtle v2.6.1
+  Downloaded errno v0.3.15
+  Downloaded pin-project-lite v0.2.18
+  Downloaded cfg-if v1.0.5
+  Downloaded shlex v2.0.1
+  Downloaded zeroize v1.9.2
+  Downloaded untrusted v0.9.0
+  Downloaded tokio-rustls v0.26.6
+  Downloaded once_cell v1.21.4
+  Downloaded rustls-pki-types v1.16.0
+  Downloaded socket2 v0.6.5
+  Downloaded rustls-webpki v0.103.17
+  Downloaded bytes v1.12.2
+  Downloaded cc v1.12.0
+  Downloaded mio v1.2.5
+  Downloaded rustls v0.23.46
+  Downloaded libc v0.2.191
+  Downloaded tokio v1.54.1
+  Downloaded ring v0.17.14
+  Downloaded expanse-trie v0.19.0
+   Compiling expanse-trie v0.19.0
+   Compiling expanse-kv-bench v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_client/crates/expanse-kv-bench)
+    Finished `release` profile [optimized] target(s) in 19.55s
+[diag] Building parent (expanse-kv @ 19321a0)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling rustls v0.23.46
+   Compiling expanse-kv-core v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_parent/crates/expanse-kv-core)
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.18
+   Compiling subtle v2.6.1
+   Compiling once_cell v1.21.4
+   Compiling expanse-trie v0.19.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_parent/crates/expanse-kv-persist)
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_parent/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_parent/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 23.72s
+[diag] Building p105 (expanse-kv @ bf478ef)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling rustls v0.23.46
+   Compiling expanse-kv-core v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_p105/crates/expanse-kv-core)
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.18
+   Compiling once_cell v1.21.4
+   Compiling subtle v2.6.1
+   Compiling expanse-trie v0.19.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_p105/crates/expanse-kv-persist)
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_p105/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_p105/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 23.82s
+[diag] Building parent_ctr (expanse-kv @ 99685a9)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling rustls v0.23.46
+   Compiling expanse-kv-core v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_parent_ctr/crates/expanse-kv-core)
+   Compiling pin-project-lite v0.2.18
+   Compiling subtle v2.6.1
+   Compiling bytes v1.12.2
+   Compiling once_cell v1.21.4
+   Compiling expanse-trie v0.19.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_parent_ctr/crates/expanse-kv-persist)
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_parent_ctr/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_parent_ctr/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 23.83s
+[diag] Building p105_ctr (expanse-kv @ c116b7d)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling rustls v0.23.46
+   Compiling bytes v1.12.2
+   Compiling expanse-kv-core v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_p105_ctr/crates/expanse-kv-core)
+   Compiling pin-project-lite v0.2.18
+   Compiling subtle v2.6.1
+   Compiling once_cell v1.21.4
+   Compiling expanse-trie v0.19.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_p105_ctr/crates/expanse-kv-persist)
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling ring v0.17.14
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_p105_ctr/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (/work/expanse-kv/results/quick/pr105_residual_diag_artifacts/wt_p105_ctr/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 23.79s
+[diag] Hardware PMU probe: PMU_AVAILABLE=true
+[analyze_pr105_diag] status=COMPLETE H1={'overall': 'UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY', 'by_cell': {'evict_p1_everysec': 'UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY', 'evict_p1_no': 'UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY', 'evict_p16_everysec': 'UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY', 'evict_p16_no': 'UNTESTABLE_NEEDS_PER_BATCH_TELEMETRY'}} H2={'overall': 'FALSIFIED', 'by_cell': {'evict_p1_everysec': 'FALSIFIED', 'evict_p1_no': 'FALSIFIED', 'evict_p16_everysec': 'FALSIFIED', 'evict_p16_no': 'FALSIFIED'}} H3={'verdict': 'CONSISTENT_WITH_H3', 'wait_delta_share_of_worker_wall': 0.09094967104349932, 'threshold': 0.0284} H4={'verdict': 'MANUAL_PERF_DIFF', 'note': 'Compare perf/diff_parent_vs_p105_*.txt against perf/diff_p105_null_*.txt'}

@@ -1,0 +1,528 @@
+# Event 'task-clock'
+#
+# Baseline  Delta Abs  Shared Object      Symbol                                                                                                                                                                                                                                                                                                                                                                                                                                                                             
+# ........  .........  .................  ...................................................................................................................................................................................................................................................................................................................................................................................................................................................................................
+#
+     8.68%     +0.19%  expanse-kv         [.] <expanse_kv::router::ServerState>::evict_concurrent_round
+    18.01%     +0.17%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::set_with_reader
+     2.05%     -0.15%  expanse-kv         [.] expanse_trie::domain::escape_encode
+     2.19%     +0.15%  expanse-kv         [.] <expanse_kv_engine::slab::ValueSlab>::entry_version
+     1.51%     -0.15%  expanse-kv         [.] expanse_trie::sync_str_cursor::drain_in::<128, <expanse_trie::strmap::ExpanseStrMap>::scan_validated<128>::{closure#3}>
+     2.04%     +0.12%  libc.so.6          [.] __memcmp_evex_movbe
+     0.63%     +0.11%  [kernel.kallsyms]  [k] __alloc_skb
+     6.94%     -0.10%  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+     6.35%     -0.09%  expanse-kv         [.] <expanse_trie::sync::StrReader>::get
+     0.50%     -0.08%  [kernel.kallsyms]  [k] skb_defer_free_flush
+     0.65%     +0.07%  libc.so.6          [.] cfree@GLIBC_2.2.5
+     0.43%     +0.07%  [kernel.kallsyms]  [k] tcp_current_mss
+     1.45%     -0.07%  libc.so.6          [.] syscall
+     0.38%     -0.06%  [kernel.kallsyms]  [k] try_charge_memcg
+     1.13%     -0.06%  libc.so.6          [.] __memmove_avx512_unaligned_erms
+     0.27%     +0.06%  expanse-kv         [.] expanse_trie::sync::olc_insert_map::<expanse_trie::strmap::olc::StrHost, true>
+     0.34%     -0.06%  [kernel.kallsyms]  [k] tcp_ack
+     1.13%     +0.06%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked
+     1.01%     +0.06%  libc.so.6          [.] _int_free
+     2.00%     +0.05%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::enforce_memory_limit_locked_into
+     0.24%     -0.05%  [kernel.kallsyms]  [k] futex_wake_mark
+     0.17%     -0.05%  [kernel.kallsyms]  [k] tcp_skb_entail
+     0.96%     +0.05%  expanse-kv         [.] <expanse_kv::router::ServerState>::commit_aof_raw_ordered
+     0.09%     +0.05%  [kernel.kallsyms]  [k] __x64_sys_recvfrom
+     0.33%     -0.04%  [kernel.kallsyms]  [k] check_heap_object
+     0.53%     -0.04%  expanse-kv         [.] <expanse_trie::strmap::ExpanseStrMap>::olc_insert
+     0.72%     -0.04%  libc.so.6          [.] __libc_recv
+     0.31%     -0.04%  expanse-kv         [.] <expanse_trie::sync::SyncExpanseStrMap>::insert
+     0.47%     +0.04%  expanse-kv         [.] <expanse_trie::sync::SyncExpanseStrMap>::remove
+     0.45%     -0.04%  [kernel.kallsyms]  [k] skb_page_frag_refill
+     0.78%     -0.04%  expanse-kv         [.] expanse_trie::domain::escape_decode
+     0.21%     -0.03%  expanse-kv         [.] expanse_trie::strmap::new_suffix
+     0.24%     -0.03%  expanse-kv         [.] <expanse_kv_engine::slab::InlineTier>::insert
+     0.12%     -0.03%  expanse-kv         [.] expanse_trie::strmap::dispose_suffix
+     0.08%     -0.03%  [kernel.kallsyms]  [k] tcp_stream_alloc_skb
+     0.28%     +0.03%  [kernel.kallsyms]  [k] tcp_v4_rcv
+     0.07%     +0.03%  [kernel.kallsyms]  [k] futex_private_hash_put
+     0.09%     -0.03%  [kernel.kallsyms]  [k] loopback_xmit
+     0.09%     -0.03%  expanse-kv         [.] <expanse_trie::sync_str_cursor::SyncStrMapCursor>::current
+     0.08%     -0.03%  [kernel.kallsyms]  [k] fput
+     0.46%     +0.03%  [kernel.kallsyms]  [k] __inet_lookup_established
+     0.32%     +0.03%  [kernel.kallsyms]  [k] ip_send_check
+     0.36%     +0.03%  libc.so.6          [.] __memmove_avx512_unaligned
+     1.71%     +0.03%  [kernel.kallsyms]  [k] do_syscall_64
+     0.24%     -0.03%  [kernel.kallsyms]  [k] _raw_spin_unlock_irq
+     0.44%     -0.03%  [kernel.kallsyms]  [k] rep_movs_alternative
+     0.13%     -0.03%  expanse-kv         [.] tokio::runtime::task::raw::poll::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}, alloc::sync::Arc<tokio::task::local::Shared>>
+     0.07%     +0.03%  [kernel.kallsyms]  [k] release_sock
+     0.11%     -0.03%  expanse-kv         [.] <tokio::runtime::io::registration::Registration>::poll_ready
+     0.74%     -0.03%  libc.so.6          [.] malloc_consolidate
+     0.10%     -0.02%  [kernel.kallsyms]  [k] ip_rcv_finish_core
+     0.02%     +0.02%  [kernel.kallsyms]  [k] ip_rcv
+     1.82%     +0.02%  expanse-kv         [.] <expanse_trie::sync_str_cursor::SyncStrMapCursor>::refill
+     0.29%     +0.02%  libc.so.6          [.] __memset_avx512_unaligned_erms
+     0.07%     +0.02%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::delete_key_locked
+     0.12%     +0.02%  expanse-kv         [.] core::slice::sort::shared::smallsort::small_sort_general::<(u32, alloc::vec::Vec<u8>, u64, u64), <[(u32, alloc::vec::Vec<u8>, u64, u64)]>::sort_unstable_by_key<u32, <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked::{closure#2}>::{closure#0}>
+     0.31%     -0.02%  libc.so.6          [.] unlink_chunk.constprop.0
+     0.18%     +0.02%  [kernel.kallsyms]  [k] sock_rfree
+     0.04%     -0.02%  expanse-kv         [.] <tokio::sync::task::atomic_waker::AtomicWaker>::register_by_ref
+     0.03%     +0.02%  [kernel.kallsyms]  [k] cubictcp_cong_avoid
+     0.05%     +0.02%  [kernel.kallsyms]  [k] __tcp_cleanup_rbuf
+     0.07%     -0.02%  [kernel.kallsyms]  [k] sock_recvmsg
+     0.05%     -0.02%  expanse-kv         [.] tokio::runtime::task::waker::wake_by_val
+     1.05%     +0.02%  libc.so.6          [.] malloc
+     0.06%     -0.02%  [kernel.kallsyms]  [k] sk_forced_mem_schedule
+     0.23%     +0.02%  expanse-kv         [.] expanse_kv_engine::cursor::scan_prefix_batch
+     0.40%     -0.02%  [kernel.kallsyms]  [k] __skb_datagram_iter
+     0.16%     -0.02%  [kernel.kallsyms]  [k] ip_finish_output2
+     0.12%     -0.02%  [kernel.kallsyms]  [k] process_backlog
+     0.56%     +0.02%  [kernel.kallsyms]  [k] tcp_recvmsg_locked
+     0.03%     -0.02%  expanse-kv         [.] <tokio::runtime::scheduler::current_thread::Context>::park_internal
+     0.21%     -0.02%  expanse-kv         [.] expanse_trie::sync::olc_remove_map::<expanse_trie::strmap::olc::StrHost>
+     0.02%     +0.02%  [kernel.kallsyms]  [k] tcp_newly_delivered
+     0.02%     +0.02%  [kernel.kallsyms]  [k] security_socket_recvmsg
+     0.03%     +0.02%  [kernel.kallsyms]  [k] __x64_sys_sendto
+     0.07%     -0.02%  [kernel.kallsyms]  [k] tcp_ack_update_rtt
+     0.02%     +0.02%  [kernel.kallsyms]  [k] ktime_get_with_offset
+     0.02%     +0.02%  [kernel.kallsyms]  [k] ipv4_dst_check
+     0.35%     -0.02%  [kernel.kallsyms]  [k] skb_release_data
+     0.07%     -0.02%  expanse-kv         [.] <tokio::task::local::LocalSet>::run_until::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}>::{closure#0}
+     0.00%     +0.02%  [kernel.kallsyms]  [k] tcp_rack_advance
+     0.02%     +0.02%  [kernel.kallsyms]  [k] __futex_queue
+     0.31%     +0.02%  [kernel.kallsyms]  [k] sock_poll
+     0.10%     -0.02%  [kernel.kallsyms]  [k] futex_hash
+     2.52%     -0.02%  expanse-kv         [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended
+     0.30%     -0.02%  [kernel.kallsyms]  [k] __list_del_entry_valid_or_report
+     0.06%     -0.02%  expanse-kv         [.] expanse_kv_persist::aof::encode_aof_command
+     0.06%     -0.02%  [kernel.kallsyms]  [k] sock_def_readable
+     0.04%     +0.02%  [kernel.kallsyms]  [k] ktime_get
+     0.13%     -0.02%  [kernel.kallsyms]  [k] sk_filter_trim_cap
+     0.08%     -0.02%  [kernel.kallsyms]  [k] __pv_queued_spin_lock_slowpath
+     0.08%     -0.02%  [kernel.kallsyms]  [k] tcp_chrono_stop
+     0.05%     -0.02%  libc.so.6          [.] clock_gettime@@GLIBC_2.17
+     0.05%     -0.02%  [kernel.kallsyms]  [k] sk_reset_timer
+     0.18%     +0.02%  [kernel.kallsyms]  [k] kmem_cache_alloc_node_noprof
+     0.02%     -0.02%  expanse-kv         [.] tokio::util::wake::clone_arc_raw::<tokio::runtime::scheduler::current_thread::Handle>
+     0.02%     +0.02%  expanse-kv         [.] <tokio::runtime::time::handle::Handle>::process_at_time
+     0.03%     +0.02%  expanse-kv         [.] <tokio::runtime::scheduler::current_thread::Context>::park
+     0.04%     +0.01%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::delete_victim_if_unchanged
+     0.11%     -0.01%  expanse-kv         [.] <tokio::net::tcp::stream::TcpStream>::poll_read_priv
+     0.13%     +0.01%  [kernel.kallsyms]  [k] _raw_spin_lock
+     0.07%     -0.01%  [kernel.kallsyms]  [k] tcp_recvmsg
+     0.15%     +0.01%  expanse-kv         [.] <expanse_trie::sync::OrderedBytesReader>::get
+     0.03%     -0.01%  [kernel.kallsyms]  [k] selinux_ip_postroute
+     0.02%     +0.01%  expanse-kv         [.] <core::option::Option<&&[u8]>>::map_or::<usize, <expanse_kv::router::ServerState>::handle_command::{closure#1}>
+     0.03%     +0.01%  expanse-kv         [.] expanse_trie::leaf::shared_keys::map_insert_at
+     0.03%     +0.01%  [kernel.kallsyms]  [k] ip_finish_output
+     0.04%     +0.01%  [kernel.kallsyms]  [k] futex_wait
+     0.04%     +0.01%  expanse-kv         [.] std::sys::backtrace::__rust_begin_short_backtrace::<<expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}, ()>
+     0.04%     +0.01%  expanse-kv         [.] <expanse_trie::sync::Shared<expanse_trie::strmap::ExpanseStrMap>>::enter_writer_slow
+     0.05%     +0.01%  expanse-kv         [.] <expanse_kv::router::ServerState>::handle_command
+     0.08%     +0.01%  [kernel.kallsyms]  [k] wake_up_q
+     0.08%     +0.01%  [kernel.kallsyms]  [k] __rcu_read_lock
+     0.13%     -0.01%  [kernel.kallsyms]  [k] tcp_delack_max
+     0.30%     -0.01%  libc.so.6          [.] epoll_wait
+     0.94%     -0.01%  libc.so.6          [.] _int_malloc
+     0.03%     -0.01%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::expire_if_needed_locked
+     0.21%     -0.01%  [vdso]             [.] 0x0000000000000bba
+     0.62%     -0.01%  libc.so.6          [.] __send
+     0.04%     +0.01%  [kernel.kallsyms]  [k] __put_user_nocheck_4
+     0.13%     -0.01%  [kernel.kallsyms]  [k] __local_bh_enable_ip
+     0.50%     -0.01%  [kernel.kallsyms]  [k] tcp_clean_rtx_queue
+     0.17%     +0.01%  [kernel.kallsyms]  [k] _raw_spin_lock_bh
+     0.03%     -0.01%  [kernel.kallsyms]  [k] tcp_update_pacing_rate
+     0.03%     +0.01%  [kernel.kallsyms]  [k] tcp_tso_segs
+     0.04%     +0.01%  expanse-kv         [.] core::ptr::drop_glue::<expanse_trie::occ::Reader>
+     0.10%     +0.01%  [kernel.kallsyms]  [k] ip_protocol_deliver_rcu
+     0.12%     +0.01%  [kernel.kallsyms]  [k] __sys_sendto
+     0.29%     -0.01%  expanse-kv         [.] <expanse_kv::server::RunningServer>::serve::{closure#0}::{closure#3}::{closure#0}::{closure#0}
+     0.07%     -0.01%  libc.so.6          [.] __GI___pthread_enable_asynccancel
+     0.05%     -0.01%  [kernel.kallsyms]  [k] eth_type_trans
+     0.03%     -0.01%  [kernel.kallsyms]  [k] ip_queue_xmit
+     0.24%     -0.01%  [kernel.kallsyms]  [k] read_tsc
+     0.21%     -0.01%  [kernel.kallsyms]  [k] avc_lookup
+     0.01%     +0.01%  libc.so.6          [.] __memset_avx512_unaligned
+     0.04%     +0.01%  expanse-kv         [.] <alloc::raw_vec::RawVecInner<_>>::reserve::do_reserve_and_handle::<alloc::alloc::Global>
+     0.05%     +0.01%  expanse-kv         [.] <tokio::runtime::time::Driver>::park_internal
+     0.12%     -0.01%  [kernel.kallsyms]  [k] kfree_skbmem
+     0.05%     -0.01%  libc.so.6          [.] _int_realloc
+     0.25%     -0.01%  [kernel.kallsyms]  [k] __slab_free
+     0.03%     -0.01%  [kernel.kallsyms]  [k] __x64_sys_epoll_wait
+     0.01%     +0.01%  [kernel.kallsyms]  [k] raw_local_deliver
+     0.02%     +0.01%  [kernel.kallsyms]  [k] tcp_rearm_rto
+     0.06%     +0.01%  [kernel.kallsyms]  [k] skb_clone
+     0.07%     +0.01%  [kernel.kallsyms]  [k] __netif_receive_skb_one_core
+     0.98%     -0.01%  expanse-kv         [.] <expanse_trie::sync::SyncExpanseSet>::mem_used
+     0.12%     +0.01%  [kernel.kallsyms]  [k] bpf_lsm_socket_sendmsg
+     0.13%     +0.01%  [kernel.kallsyms]  [k] mod_memcg_state
+     0.13%     +0.01%  expanse-kv         [.] <expanse_trie::occ::Collector>::try_advance
+     0.04%     -0.01%  expanse-kv         [.] core::slice::sort::unstable::ipnsort::<(u32, alloc::vec::Vec<u8>, u64, u64), <[(u32, alloc::vec::Vec<u8>, u64, u64)]>::sort_unstable_by_key<u32, <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked::{closure#2}>::{closure#0}>
+     0.04%     -0.01%  [kernel.kallsyms]  [k] ip_skb_dst_mtu
+     0.03%     -0.01%  [kernel.kallsyms]  [k] __ip_finish_output
+     0.02%     +0.01%  [kernel.kallsyms]  [k] do_epoll_wait
+     0.02%     +0.01%  [kernel.kallsyms]  [k] lock_sock_nested
+     0.03%     +0.01%  [kernel.kallsyms]  [k] x64_sys_call
+     0.03%     +0.01%  [kernel.kallsyms]  [k] _raw_spin_lock_irqsave
+     0.03%     +0.01%  expanse-kv         [.] <expanse_trie::strmap::ExpanseStrMap>::olc_remove::{closure#1}
+     0.05%     +0.01%  [kernel.kallsyms]  [k] validate_xmit_skb
+     0.05%     +0.01%  expanse-kv         [.] expanse_trie::leaf::shared_keys::remove_at
+     0.05%     +0.01%  [kernel.kallsyms]  [k] ep_item_poll.isra.0
+     0.09%     +0.01%  [kernel.kallsyms]  [k] __futex_wait
+     0.31%     -0.01%  [kernel.kallsyms]  [k] fdget
+     0.14%     +0.01%  [kernel.kallsyms]  [k] wake_q_add_safe
+     0.07%     -0.01%  libc.so.6          [.] __GI___pthread_disable_asynccancel
+     0.05%     -0.01%  [kernel.kallsyms]  [k] _copy_to_iter
+     0.04%     -0.01%  [kernel.kallsyms]  [k] _raw_spin_unlock
+     0.03%     -0.01%  [kernel.kallsyms]  [k] mutex_lock
+     0.03%     -0.01%  libc.so.6          [.] __lll_lock_wake_private
+     0.03%     -0.01%  [kernel.kallsyms]  [k] tcp_rate_skb_delivered
+     0.02%     -0.01%  [kernel.kallsyms]  [k] netif_rx_internal
+     0.02%     -0.01%  expanse-kv         [.] __rustc::__rust_alloc
+     0.02%     -0.01%  [kernel.kallsyms]  [k] __inet_lookup_skb
+     0.01%     +0.01%  [kernel.kallsyms]  [k] ip_local_deliver
+     0.01%     +0.01%  [kernel.kallsyms]  [k] mutex_unlock
+     0.04%     +0.01%  [kernel.kallsyms]  [k] _copy_from_iter
+     0.04%     +0.01%  [kernel.kallsyms]  [k] do_futex
+     0.05%     +0.01%  [kernel.kallsyms]  [k] do_softirq
+     0.05%     +0.01%  expanse-kv         [.] <expanse_kv_engine::engine::EngineReader>::get_string_handle
+     0.10%     +0.01%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::peek_eviction_candidate
+     0.14%     +0.01%  expanse-kv         [.] <expanse_trie::occ::Reader as core::ops::drop::Drop>::drop
+     0.06%     -0.01%  [kernel.kallsyms]  [k] selinux_socket_recvmsg
+     0.05%     -0.01%  [kernel.kallsyms]  [k] __napi_poll
+     0.19%     +0.01%  [kernel.kallsyms]  [k] futex_wait_setup
+     0.03%     -0.01%  [kernel.kallsyms]  [k] skb_clone_tx_timestamp
+     0.03%     -0.01%  [kernel.kallsyms]  [k] cubictcp_acked
+     0.02%     -0.01%  [kernel.kallsyms]  [k] __list_add_valid_or_report
+     0.01%     +0.01%  [kernel.kallsyms]  [k] __wake_up_sync_key
+     0.01%     +0.01%  expanse-kv         [.] core::ptr::drop_glue::<expanse_trie::sync_str_cursor::SyncStrMapCursor>
+     0.01%     +0.01%  [kernel.kallsyms]  [k] sk_free
+     0.01%     +0.01%  expanse-kv         [.] <core::iter::adapters::take::Take<core::iter::adapters::enumerate::Enumerate<core::slice::iter::Iter<u8>>> as core::iter::traits::iterator::Iterator>::nth
+     0.02%     +0.01%  [kernel.kallsyms]  [k] tcp_event_data_recv
+     0.20%     -0.01%  [kernel.kallsyms]  [k] __dev_queue_xmit
+     0.03%     +0.01%  [kernel.kallsyms]  [k] _find_first_bit
+     0.03%     +0.01%  [kernel.kallsyms]  [k] inet_recvmsg
+     0.05%     +0.01%  expanse-kv         [.] <tokio::task::local::Shared>::schedule
+     0.05%     +0.01%  [kernel.kallsyms]  [k] _find_next_bit
+     0.15%     -0.01%  expanse-kv         [.] <expanse_trie::sync_str_cursor::StrBatch>::push
+     0.08%     +0.01%  expanse-kv         [.] <alloc::raw_vec::RawVecInner>::finish_grow
+     0.08%     +0.01%  [kernel.kallsyms]  [k] __sys_recvfrom
+     0.12%     -0.01%  [kernel.kallsyms]  [k] tcp_schedule_loss_probe.part.0
+     0.11%     -0.01%  [kernel.kallsyms]  [k] try_to_wake_up
+     0.17%     +0.01%  [kernel.kallsyms]  [k] __ip_queue_xmit
+     0.05%     -0.01%  expanse-kv         [.] <expanse_trie::sync_str_cursor::SyncStrMapCursor>::advance_to
+     0.04%     -0.01%  [kernel.kallsyms]  [k] schedule
+     0.03%     -0.01%  [kernel.kallsyms]  [k] __copy_skb_header
+     0.03%     -0.01%  expanse-kv         [.] <std::sys::pal::unix::time::Timespec>::sub_timespec
+     0.02%     -0.01%  expanse-kv         [.] <alloc::sync::Arc<core::sync::atomic::Atomic<usize>>>::drop_slow
+     0.01%     -0.01%  [kernel.kallsyms]  [k] __check_object_size.part.0
+     0.01%     -0.01%  expanse-kv         [.] expanse_trie::nav::next::<true>
+     0.01%     +0.01%  expanse-kv         [.] tokio::runtime::task::waker::clone_waker
+     0.02%     +0.01%  [kernel.kallsyms]  [k] __netif_rx
+     0.02%     +0.01%  [kernel.kallsyms]  [k] nf_hook_slow
+     0.02%     +0.01%  [kernel.kallsyms]  [k] tcp_mtu_probe
+     0.02%     +0.01%  [kernel.kallsyms]  [k] __tcp_push_pending_frames
+     0.17%     -0.01%  [kernel.kallsyms]  [k] skb_attempt_defer_free
+     0.17%     -0.01%  [kernel.kallsyms]  [k] net_rx_action
+     0.35%     +0.01%  [kernel.kallsyms]  [k] futex_wake
+     0.08%     -0.01%  [kernel.kallsyms]  [k] __x64_sys_futex
+     0.07%     -0.01%  [kernel.kallsyms]  [k] ip_output
+     0.04%     -0.01%  [kernel.kallsyms]  [k] tcp_send_delayed_ack
+     0.18%     +0.01%  [kernel.kallsyms]  [k] ep_send_events
+     0.03%     -0.01%  [kernel.kallsyms]  [k] tcp_rate_skb_sent
+     0.03%     -0.01%  [kernel.kallsyms]  [k] tcp_recv_timestamp
+     0.02%     -0.01%  [kernel.kallsyms]  [k] skb_do_copy_data_nocache
+     0.02%     -0.01%  [kernel.kallsyms]  [k] skb_copy_datagram_iter
+     0.02%     -0.01%  expanse-kv         [.] expanse_trie::sync::edge_tag_out_of_line
+     0.01%     -0.01%  [kernel.kallsyms]  [k] tcp_update_recv_tstamps
+     0.01%     -0.01%  [kernel.kallsyms]  [k] __tcp_ack_snd_check
+     0.01%     -0.01%  expanse-kv         [.] <expanse_kv_persist::aof::AofWriter>::apply_fsync_policy
+     0.01%     -0.01%  [kernel.kallsyms]  [k] hook_socket_sendmsg
+     0.00%     +0.01%  expanse-kv         [.] <tokio::runtime::scheduler::current_thread::Handle as tokio::util::wake::Wake>::wake_by_ref
+     0.01%     +0.00%  [kernel.kallsyms]  [k] sock_put
+     0.02%     +0.00%  [kernel.kallsyms]  [k] tcp_rack_update_reo_wnd
+     0.02%     +0.00%  expanse-kv         [.] <expanse_trie::sync_str_cursor::SyncStrMapCursor>::prefix
+     0.03%     +0.00%  expanse-kv         [.] <expanse_kv::router::ServerState>::commit_aof_raw_ordered::{closure#2}
+     0.03%     +0.00%  expanse-kv         [.] <tokio::runtime::io::scheduled_io::ScheduledIo>::wake
+     0.05%     +0.00%  [kernel.kallsyms]  [k] raw_v4_input
+     0.07%     +0.00%  expanse-kv         [.] <expanse_kv::router::AofSeqTicket>::commit
+     0.14%     -0.00%  [kernel.kallsyms]  [k] futex_q_lock
+     0.09%     -0.00%  [kernel.kallsyms]  [k] tcp_event_new_data_sent
+     0.14%     +0.00%  [kernel.kallsyms]  [k] tcp_queue_rcv
+     0.16%     +0.00%  [kernel.kallsyms]  [k] __futex_hash
+     0.03%     -0.00%  [kernel.kallsyms]  [k] inet_sendmsg
+     0.03%     -0.00%  [kernel.kallsyms]  [k] __ip_local_out
+     0.01%     -0.00%  [kernel.kallsyms]  [k] tcp_stream_memory_free
+     0.01%     -0.00%  [kernel.kallsyms]  [k] tcp_inbound_hash
+     0.01%     -0.00%  [kernel.kallsyms]  [k] __sk_mem_reduce_allocated
+     0.00%     +0.00%  expanse-kv         [.] <tokio::runtime::driver::Driver>::park
+     0.01%     +0.00%  [kernel.kallsyms]  [k] __tcp_select_window
+     0.01%     +0.00%  [kernel.kallsyms]  [k] __usecs_to_jiffies
+     0.01%     +0.00%  expanse-kv         [.] <std::sys::pal::unix::time::Timespec>::now
+     0.02%     +0.00%  expanse-kv         [.] <expanse_kv::router::ServerState>::evict_before_tx_cmd
+     0.02%     +0.00%  libc.so.6          [.] __libc_calloc
+     0.03%     +0.00%  [kernel.kallsyms]  [k] tcp_send_mss
+     0.03%     +0.00%  [kernel.kallsyms]  [k] __mod_timer
+     0.37%     -0.00%  expanse-kv         [.] <expanse_trie::occ::Collector>::register
+     0.15%     -0.00%  [kernel.kallsyms]  [k] enqueue_to_backlog
+     0.11%     -0.00%  [kernel.kallsyms]  [k] __schedule
+     0.13%     +0.00%  [kernel.kallsyms]  [k] ep_poll
+     0.05%     -0.00%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::evict_to_headroom
+     0.04%     -0.00%  [kernel.kallsyms]  [k] put_netmem
+     0.03%     -0.00%  [kernel.kallsyms]  [k] ipv4_mtu
+     0.03%     -0.00%  [kernel.kallsyms]  [k] tcp_rtt_estimator
+     0.02%     -0.00%  expanse-kv         [.] expanse_trie::leaf::shared_keys::map_remove_at
+     0.02%     -0.00%  [kernel.kallsyms]  [k] validate_xmit_xfrm
+     0.02%     -0.00%  [kernel.kallsyms]  [k] inet_send_prepare
+     0.01%     -0.00%  [kernel.kallsyms]  [k] __build_skb_around
+     0.01%     -0.00%  [kernel.kallsyms]  [k] avc_has_perm
+     0.01%     -0.00%  [kernel.kallsyms]  [k] plist_del
+     0.01%     -0.00%  [kernel.kallsyms]  [k] netif_skb_features
+     0.01%     -0.00%  [kernel.kallsyms]  [k] security_sock_rcv_skb
+     0.01%     -0.00%  [kernel.kallsyms]  [k] skb_network_protocol
+     0.01%     -0.00%  expanse-kv         [.] <alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, u64, core::result::Result<(), alloc::string::String>, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::KV>>::remove_leaf_kv::<<alloc::collections::btree::map::entry::OccupiedEntry<u64, core::result::Result<(), alloc::string::String>>>::remove_kv::{closure#0}, alloc::alloc::Global>
+     0.00%     -0.00%  [kernel.kallsyms]  [k] neigh_hh_output
+     0.00%     -0.00%  [kernel.kallsyms]  [k] tcp_do_parse_auth_options
+     0.00%     -0.00%  [kernel.kallsyms]  [k] tcp_wmem_schedule
+     0.22%     +0.00%  expanse-kv         [.] <expanse_trie::occ::Collector>::pop_freelist
+     0.00%     +0.00%  [kernel.kallsyms]  [k] fault_in_readable
+     0.00%     +0.00%  [kernel.kallsyms]  [k] tcp_rbtree_insert
+     0.00%     +0.00%  expanse-kv         [.] expanse_trie::leaf::map_realloc_remove
+     0.65%     -0.00%  [kernel.kallsyms]  [k] tcp_rcv_established
+     0.01%     +0.00%  expanse-kv         [.] expanse_kv::router::rewrite_relative_ttl_for_aof
+     0.21%     -0.00%  expanse-kv         [.] expanse_kv::server::process_accum_batch
+     0.01%     +0.00%  libc.so.6          [.] __lll_lock_wait_private
+     0.01%     +0.00%  [kernel.kallsyms]  [k] finish_task_switch.isra.0
+     0.02%     +0.00%  [kernel.kallsyms]  [k] tcp_options_write.constprop.0
+     0.02%     +0.00%  [kernel.kallsyms]  [k] futex_do_wait
+     0.02%     +0.00%  [kernel.kallsyms]  [k] tcp_data_ready
+     0.24%     +0.00%  [kernel.kallsyms]  [k] tcp_write_xmit
+     0.04%     +0.00%  [kernel.kallsyms]  [k] kmem_cache_free
+     0.04%     +0.00%  [kernel.kallsyms]  [k] tcp_update_skb_after_send
+     0.05%     +0.00%  [kernel.kallsyms]  [k] __put_user_nocheck_8
+     0.09%     -0.00%  [kernel.kallsyms]  [k] __raw_callee_save___pv_queued_spin_unlock
+     0.09%     -0.00%  expanse-kv         [.] <std::sys::sync::rwlock::futex::RwLock>::write_contended
+     0.06%     -0.00%  [kernel.kallsyms]  [k] kfree
+     0.04%     -0.00%  [kernel.kallsyms]  [k] __sk_dst_check
+     0.04%     -0.00%  [kernel.kallsyms]  [k] napi_consume_skb
+     0.03%     -0.00%  [kernel.kallsyms]  [k] tcp_wfree
+     0.03%     -0.00%  [kernel.kallsyms]  [k] tcp_release_cb
+     0.02%     -0.00%  [kernel.kallsyms]  [k] sk_page_frag_refill
+     0.02%     -0.00%  [kernel.kallsyms]  [k] dst_release
+     0.02%     -0.00%  [kernel.kallsyms]  [k] tcp_in_ack_event
+     0.02%     -0.00%  expanse-kv         [.] <tokio::runtime::signal::Driver>::process
+     0.02%     -0.00%  [kernel.kallsyms]  [k] tcp_v4_send_check
+     0.01%     -0.00%  [kernel.kallsyms]  [k] __kfree_skb
+     0.01%     -0.00%  expanse-kv         [.] tokio::runtime::task::raw::schedule::<alloc::sync::Arc<tokio::task::local::Shared>>
+     0.01%     -0.00%  [kernel.kallsyms]  [k] bpf_lsm_socket_recvmsg
+     0.01%     -0.00%  [kernel.kallsyms]  [k] import_ubuf
+     0.01%     -0.00%  [kernel.kallsyms]  [k] ns_to_timespec64
+     0.00%     -0.00%  [kernel.kallsyms]  [k] futex_q_unlock
+     0.00%     -0.00%  libc.so.6          [.] alloc_perturb
+     0.00%     -0.00%  [kernel.kallsyms]  [k] iomap_write_iter
+     0.00%     -0.00%  [kernel.kallsyms]  [k] tcp_push
+               +0.00%  [kernel.kallsyms]  [k] filemap_get_folios_tag
+               +0.00%  [kernel.kallsyms]  [k] memset_orig
+               +0.00%  [kernel.kallsyms]  [k] xfs_bmbt_to_iomap
+               +0.00%  expanse-kv         [.] <expanse_trie::strmap::ExpanseStrMap>::remove_deferred
+               +0.00%  expanse-kv         [.] expanse_trie::get::get_map_popcnt
+               +0.00%  expanse-kv         [.] expanse_trie::leaf::search
+     0.00%     +0.00%  [kernel.kallsyms]  [k] __xfrm_policy_check2.constprop.0
+     0.00%     +0.00%  [kernel.kallsyms]  [k] lock_timer_base
+     0.00%     +0.00%  [kernel.kallsyms]  [k] simple_copy_to_iter
+     0.00%     +0.00%  expanse-kv         [.] expanse_trie::leaf::shared_keys::map_entries
+     0.00%     +0.00%  [kernel.kallsyms]  [k] mod_timer
+     0.00%     +0.00%  [kernel.kallsyms]  [k] tcp_measure_rcv_mss
+     0.00%     +0.00%  libc.so.6          [.] 0x00000000000296d4
+     0.00%     +0.00%  [kernel.kallsyms]  [k] ip_local_out
+     0.01%     +0.00%  expanse-kv         [.] expanse_trie::mutate::decode_value
+     0.01%     +0.00%  [kernel.kallsyms]  [k] rb_next
+     0.01%     +0.00%  expanse-kv         [.] expanse_kv_core::resp::push_usize_ascii
+     0.01%     +0.00%  expanse-kv         [.] expanse_trie::mutate_map::map_insert_with_path_occ::<false, true, true>
+     0.01%     +0.00%  expanse-kv         [.] tokio::util::wake::wake_arc_raw::<tokio::runtime::scheduler::current_thread::Handle>
+     0.01%     +0.00%  [kernel.kallsyms]  [k] selinux_socket_sock_rcv_skb
+     0.01%     +0.00%  [kernel.kallsyms]  [k] __netif_receive_skb
+     0.01%     +0.00%  [kernel.kallsyms]  [k] avc_has_perm_noaudit
+     0.01%     +0.00%  expanse-kv         [.] <expanse_trie::sync::SyncExpanseOrderedBytesMap>::insert
+     0.02%     +0.00%  [kernel.kallsyms]  [k] srso_alias_return_thunk
+     0.02%     +0.00%  [kernel.kallsyms]  [k] inet_ehashfn
+     0.02%     +0.00%  expanse-kv         [.] <tokio::sync::mpsc::list::Rx<(std::net::tcp::TcpStream, u64)>>::pop
+     0.03%     +0.00%  [kernel.kallsyms]  [k] cubictcp_cwnd_event
+     0.03%     +0.00%  [kernel.kallsyms]  [k] __virt_addr_valid
+     0.04%     +0.00%  [kernel.kallsyms]  [k] security_socket_sendmsg
+     0.05%     +0.00%  expanse-kv         [.] <tokio::runtime::io::driver::Driver>::turn
+     0.05%     +0.00%  expanse-kv         [.] <tokio::net::tcp::stream::TcpStream>::try_write
+     0.09%     +0.00%  [kernel.kallsyms]  [k] tcp_poll
+     0.10%     +0.00%  libc.so.6          [.] realloc
+     0.32%     -0.00%  [kernel.kallsyms]  [k] tcp_rcv_space_adjust
+     0.10%     -0.00%  expanse-kv         [.] <expanse_trie::occ::Collector>::retire
+     0.07%     -0.00%  [kernel.kallsyms]  [k] ip_local_deliver_finish
+     0.06%     -0.00%  [kernel.kallsyms]  [k] tcp_check_space
+     0.05%     -0.00%  [kernel.kallsyms]  [k] tcp_sendmsg
+     0.04%     -0.00%  [kernel.kallsyms]  [k] ip_rcv_core
+     0.04%     -0.00%  [kernel.kallsyms]  [k] tcp_mstamp_refresh
+     0.04%     -0.00%  [kernel.kallsyms]  [k] kmalloc_reserve
+     0.03%     -0.00%  [kernel.kallsyms]  [k] dev_hard_start_xmit
+     0.03%     -0.00%  [kernel.kallsyms]  [k] selinux_socket_sendmsg
+     0.03%     -0.00%  [kernel.kallsyms]  [k] tcp_established_options
+     0.03%     -0.00%  expanse-kv         [.] <expanse_kv::router::ServerState>::handle_set
+     0.02%     -0.00%  expanse-kv         [.] <alloc::collections::btree::node::Handle<alloc::collections::btree::node::NodeRef<alloc::collections::btree::node::marker::Mut, u64, core::option::Option<(alloc::vec::Vec<u8>, u64, bool)>, alloc::collections::btree::node::marker::Leaf>, alloc::collections::btree::node::marker::KV>>::remove_leaf_kv::<<alloc::collections::btree::map::entry::OccupiedEntry<u64, core::option::Option<(alloc::vec::Vec<u8>, u64, bool)>>>::remove_kv::{closure#0}, alloc::alloc::Global>
+     0.02%     -0.00%  [kernel.kallsyms]  [k] __futex_unqueue
+     0.02%     -0.00%  [kernel.kallsyms]  [k] mem_cgroup_sk_charge
+     0.01%     -0.00%  [kernel.kallsyms]  [k] tcp_v4_do_rcv
+     0.01%     -0.00%  expanse-kv         [.] <expanse_trie::sync::SyncExpanseOrderedBytesMap>::remove
+     0.01%     -0.00%  expanse-kv         [.] <alloc::raw_vec::RawVec<expanse_trie::strmap::ScanLevel>>::grow_one
+     0.01%     -0.00%  expanse-kv         [.] <expanse_trie::sync_str_cursor::SyncStrMapCursor>::set_floor
+     0.01%     -0.00%  expanse-kv         [.] <tokio::runtime::scheduler::current_thread::Core>::next_task
+     0.01%     -0.00%  [kernel.kallsyms]  [k] skb_free_head
+     0.01%     -0.00%  [kernel.kallsyms]  [k] skb_push
+     0.00%     -0.00%  [kernel.kallsyms]  [k] tcp_ack_tstamp
+     0.00%     -0.00%  expanse-kv         [.] <alloc::raw_vec::RawVec<(*const expanse_trie::strmap::StrNode, u64, usize)>>::grow_one
+     0.00%     -0.00%  [kernel.kallsyms]  [k] ep_done_scan
+     0.00%     -0.00%  [kernel.kallsyms]  [k] skb_csum_hwoffload_help
+     0.00%     -0.00%  expanse-kv         [.] <tokio::runtime::scheduler::inject::Inject<alloc::sync::Arc<tokio::runtime::scheduler::current_thread::Handle>>>::pop
+     0.00%     -0.00%  [kernel.kallsyms]  [k] _raw_spin_lock_irq
+     0.00%     -0.00%  [kernel.kallsyms]  [k] clear_page_rep
+     0.00%     -0.00%  [kernel.kallsyms]  [k] do_user_addr_fault
+     0.00%     -0.00%  [kernel.kallsyms]  [k] mem_cgroup_sk_uncharge
+     0.00%     -0.00%  expanse-kv         [.] expanse_trie::leaf::shared_keys::tail_load
+               +0.00%  [kernel.kallsyms]  [k] __folio_batch_add_and_move
+               +0.00%  [kernel.kallsyms]  [k] __iomap_write_begin
+               +0.00%  [kernel.kallsyms]  [k] __mark_inode_dirty
+               +0.00%  [kernel.kallsyms]  [k] __radix_tree_lookup
+               +0.00%  [kernel.kallsyms]  [k] __wait_for_common
+               +0.00%  [kernel.kallsyms]  [k] alloc_pages_mpol
+               +0.00%  [kernel.kallsyms]  [k] allocate_slab
+               +0.00%  [kernel.kallsyms]  [k] down_write
+               +0.00%  [kernel.kallsyms]  [k] folio_clear_dirty_for_io
+               +0.00%  [kernel.kallsyms]  [k] futex_unqueue
+               +0.00%  [kernel.kallsyms]  [k] get_mem_cgroup_from_mm
+               +0.00%  [kernel.kallsyms]  [k] handle_mm_fault
+               +0.00%  [kernel.kallsyms]  [k] handle_pte_fault
+               +0.00%  [kernel.kallsyms]  [k] inode_to_bdi
+               +0.00%  [kernel.kallsyms]  [k] iomap_adjust_read_range
+               +0.00%  [kernel.kallsyms]  [k] iomap_file_buffered_write
+               +0.00%  [kernel.kallsyms]  [k] is_vmalloc_addr
+               +0.00%  [kernel.kallsyms]  [k] lock_vma_under_rcu
+               +0.00%  [kernel.kallsyms]  [k] perf_iterate_ctx
+               +0.00%  [kernel.kallsyms]  [k] sched_balance_update_blocked_averages
+               +0.00%  [kernel.kallsyms]  [k] skb_condense
+               +0.00%  [kernel.kallsyms]  [k] tcp_data_ecn_check
+               +0.00%  [kernel.kallsyms]  [k] vfs_write
+               +0.00%  [kernel.kallsyms]  [k] xas_load
+               +0.00%  [kernel.kallsyms]  [k] xfs_file_write_iter
+               +0.00%  [kernel.kallsyms]  [k] xfs_is_always_cow_inode
+               +0.00%  [kernel.kallsyms]  [k] xfs_trans_unreserve_and_mod_sb
+               +0.00%  expanse-kv         [.] <expanse_kv::router::ServerState>::dispatch_with_eviction_slow_path
+               +0.00%  expanse-kv         [.] <expanse_kv::router::StripedTxGate>::write
+               +0.00%  expanse-kv         [.] <tokio::time::sleep::Sleep as core::future::future::Future>::poll
+               +0.00%  expanse-kv         [.] expanse_kv::main
+               +0.00%  expanse-kv         [.] expanse_trie::sync::subtree_vacant
+     0.00%     +0.00%  [kernel.kallsyms]  [k] ktime_get_seconds
+     0.00%     +0.00%  [kernel.kallsyms]  [k] memcg1_commit_charge
+     0.00%     +0.00%  expanse-kv         [.] <expanse_trie::node::Edge>::tag
+     0.00%     +0.00%  expanse-kv         [.] expanse_kv::router::encode_eviction_dels
+     0.00%     +0.00%  expanse-kv         [.] expanse_trie::mutate::free_subtree::<true, true>
+     0.00%     +0.00%  expanse-kv         [.] expanse_trie::sync::subtree_pop_capped
+     0.00%     +0.00%  [kernel.kallsyms]  [k] netlbl_enabled
+     0.00%     +0.00%  [kernel.kallsyms]  [k] skb_release_head_state
+     0.00%     +0.00%  [kernel.kallsyms]  [k] bpf_lsm_socket_sock_rcv_skb
+     0.00%     +0.00%  [kernel.kallsyms]  [k] rb_insert_color
+     0.01%     +0.00%  libc.so.6          [.] __errno_location
+     0.01%     +0.00%  [kernel.kallsyms]  [k] hystart_update
+     0.01%     +0.00%  [kernel.kallsyms]  [k] refill_stock
+     0.01%     +0.00%  expanse-kv         [.] <alloc::raw_vec::RawVec<&[u8]>>::grow_one
+     0.01%     +0.00%  expanse-kv         [.] expanse_trie::mutate_map::map_insert_with_path_occ::<true, true, false>
+     0.01%     +0.00%  [kernel.kallsyms]  [k] bpf_skops_write_hdr_opt.isra.0
+     0.01%     +0.00%  [kernel.kallsyms]  [k] tcp_schedule_loss_probe
+     0.01%     +0.00%  [kernel.kallsyms]  [k] tcp_cleanup_rbuf
+     0.01%     +0.00%  [kernel.kallsyms]  [k] tcp_small_queue_check.isra.0
+     0.01%     +0.00%  expanse-kv         [.] <expanse_trie::set::ExpanseSet as expanse_trie::sync::SharedTree>::clear_path
+     0.02%     +0.00%  [kernel.kallsyms]  [k] tcp_rate_check_app_limited
+     0.02%     +0.00%  expanse-kv         [.] <std::sys::sync::rwlock::futex::RwLock>::read_contended
+     0.20%     -0.00%  [kernel.kallsyms]  [k] rb_first
+     0.47%     +0.00%  expanse-kv         [.] <expanse_kv::router::ServerState>::dispatch_set_once
+     0.04%     +0.00%  [kernel.kallsyms]  [k] get_futex_key
+     0.18%     -0.00%  expanse-kv         [.] <expanse_kv_engine::slab::ValueSlab>::remove
+     0.05%     +0.00%  [kernel.kallsyms]  [k] _raw_spin_unlock_bh
+     0.16%     -0.00%  expanse-kv         [.] <tokio::task::local::LocalSet>::tick
+     0.07%     +0.00%  [kernel.kallsyms]  [k] handle_softirqs
+     0.07%     +0.00%  [kernel.kallsyms]  [k] futex_ref_get
+     0.07%     +0.00%  [kernel.kallsyms]  [k] plist_add
+     0.09%     +0.00%  expanse-kv         [.] expanse_trie::leaf::shared_keys::insert_at
+     0.56%     +0.00%  [kernel.kallsyms]  [k] tcp_sendmsg_locked
+     0.13%     +0.00%  [kernel.kallsyms]  [k] __rcu_read_unlock
+     0.08%     -0.00%  [kernel.kallsyms]  [k] __netif_receive_skb_core.constprop.0
+     0.07%     -0.00%  expanse-kv         [.] <expanse_trie::sync::Shared<expanse_trie::strmap::ExpanseStrMap>>::enter_writer_blocking_outlined
+     0.05%     -0.00%  [kernel.kallsyms]  [k] sock_has_perm
+     0.61%     +0.00%  [kernel.kallsyms]  [k] __tcp_transmit_skb
+     0.03%     -0.00%  [kernel.kallsyms]  [k] tcp_v4_fill_cb
+     0.02%     -0.00%  [kernel.kallsyms]  [k] tcp_rate_gen
+     0.01%     -0.00%  [kernel.kallsyms]  [k] __css_rstat_updated
+     0.01%     -0.00%  expanse-kv         [.] <expanse_trie::strmap::ExpanseStrMap>::prune_locked
+     0.00%     -0.00%  [kernel.kallsyms]  [k] ___slab_alloc
+     0.00%     -0.00%  [kernel.kallsyms]  [k] rb_erase
+     0.00%     -0.00%  [kernel.kallsyms]  [k] tcp_xmit_recovery
+     0.00%     -0.00%  expanse-kv         [.] <alloc::raw_vec::RawVec<(u64, bool, core::result::Result<(), alloc::string::String>)>>::grow_one
+     0.00%     -0.00%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::record_inline_evicted
+     0.00%     -0.00%  expanse-kv         [.] __rustc::__rust_alloc_zeroed
+     0.00%     -0.00%  expanse-kv         [.] expanse_trie::mutate_map::map_remove_occ::<true, true>
+     0.00%     -0.00%  expanse-kv         [.] tokio::util::wake::drop_arc_raw::<tokio::runtime::scheduler::current_thread::Handle>
+     0.00%     -0.00%  [kernel.kallsyms]  [k] __alloc_frozen_pages_noprof
+     0.00%     -0.00%  [kernel.kallsyms]  [k] check_stack_object
+     0.00%     -0.00%  [kernel.kallsyms]  [k] copy_folio_from_iter_atomic
+     0.00%     -0.00%  [kernel.kallsyms]  [k] folios_put_refs
+     0.00%     -0.00%  [kernel.kallsyms]  [k] inode_maybe_inc_iversion
+     0.00%     -0.00%  [kernel.kallsyms]  [k] iomap_write_begin
+     0.00%     -0.00%  [kernel.kallsyms]  [k] jiffies_to_usecs
+     0.00%     -0.00%  [kernel.kallsyms]  [k] netdev_core_pick_tx
+     0.00%     -0.00%  [kernel.kallsyms]  [k] selinux_file_permission
+     0.00%     -0.00%  [kernel.kallsyms]  [k] vma_modify_flags
+     0.00%     -0.00%  [kernel.kallsyms]  [k] xfs_buffered_write_iomap_begin
+     0.00%     -0.00%  [kernel.kallsyms]  [k] xfs_iomap_valid
+     0.00%     -0.00%  expanse-kv         [.] core::ptr::drop_glue::<expanse_trie::strmap::olc::CoverLock>
+     0.00%     -0.00%  expanse-kv         [.] expanse_trie::mutate_map::build_map_leaf::<true>
+     0.00%     -0.00%  expanse-kv         [.] expanse_trie::sync::fold_branch_pop0
+     0.00%     -0.00%  libc.so.6          [.] __GI___libc_write
+     0.00%             [vdso]             [.] __vdso_clock_gettime
+     0.00%             expanse-kv         [.] <std::sys::sync::rwlock::futex::RwLock>::wake_writer_or_readers
+     0.00%             [kernel.kallsyms]  [k] ifs_alloc.isra.0
+     0.00%             [kernel.kallsyms]  [k] kmem_cache_alloc_noprof
+     0.00%             [kernel.kallsyms]  [k] ktime_get_coarse_real_ts64_mg
+     0.00%             [kernel.kallsyms]  [k] mas_walk
+     0.00%             expanse-kv         [.] <expanse_kv::router::TxWriteGuard as core::ops::drop::Drop>::drop
+     0.00%             expanse-kv         [.] core::slice::sort::unstable::quicksort::quicksort::<(u32, alloc::vec::Vec<u8>, u64, u64), <[(u32, alloc::vec::Vec<u8>, u64, u64)]>::sort_unstable_by_key<u32, <expanse_kv_engine::engine::Engine>::pick_lru_victim_locked::{closure#2}>::{closure#0}>
+     0.00%             [kernel.kallsyms]  [k] __filemap_add_folio
+     0.00%             [kernel.kallsyms]  [k] __folio_start_writeback
+     0.00%             [kernel.kallsyms]  [k] __kmalloc_noprof
+     0.00%             [kernel.kallsyms]  [k] __rmqueue_pcplist
+     0.00%             [kernel.kallsyms]  [k] __rseq_handle_notify_resume
+     0.00%             [kernel.kallsyms]  [k] __x64_sys_write
+     0.00%             [kernel.kallsyms]  [k] alloc_anon_folio
+     0.00%             [kernel.kallsyms]  [k] alloc_frozen_pages_noprof
+     0.00%             [kernel.kallsyms]  [k] bio_associate_blkg_from_css
+     0.00%             [kernel.kallsyms]  [k] blk_mq_submit_bio
+     0.00%             [kernel.kallsyms]  [k] ep_check_params
+     0.00%             [kernel.kallsyms]  [k] ep_start_scan
+     0.00%             [kernel.kallsyms]  [k] file_update_time_flags
+     0.00%             [kernel.kallsyms]  [k] filemap_add_folio
+     0.00%             [kernel.kallsyms]  [k] filemap_get_entry
+     0.00%             [kernel.kallsyms]  [k] folio_wait_stable
+     0.00%             [kernel.kallsyms]  [k] from_kuid
+     0.00%             [kernel.kallsyms]  [k] get_page_from_freelist
+     0.00%             [kernel.kallsyms]  [k] ksys_write
+     0.00%             [kernel.kallsyms]  [k] mod_memcg_lruvec_state
+     0.00%             [kernel.kallsyms]  [k] percpu_counter_add_batch
+     0.00%             [kernel.kallsyms]  [k] perf_event_mmap
+     0.00%             [kernel.kallsyms]  [k] queue_work_on
+     0.00%             [kernel.kallsyms]  [k] rseq_update_cpu_node_id
+     0.00%             [kernel.kallsyms]  [k] sched_balance_domains
+     0.00%             [kernel.kallsyms]  [k] selinux_ip_output
+     0.00%             [kernel.kallsyms]  [k] strnlen
+     0.00%             [kernel.kallsyms]  [k] up_write
+     0.00%             [kernel.kallsyms]  [k] xas_start
+     0.00%             [kernel.kallsyms]  [k] xfs_buffered_write_iomap_end
+     0.00%             [kernel.kallsyms]  [k] xfs_cil_prepare_item
+     0.00%             [kernel.kallsyms]  [k] xfs_get_extsz_hint
+     0.00%             [kernel.kallsyms]  [k] xfs_inode_item_format_data_fork
+     0.00%             [kernel.kallsyms]  [k] xfs_iread_extents
+     0.00%             expanse-kv         [.] <alloc::vec::Vec<(u64, u64)>>::insert_mut
+     0.00%             expanse-kv         [.] <expanse_trie::strmap::ExpanseStrMap>::insert_deferred
+     0.00%             expanse-kv         [.] core::ptr::drop_glue::<expanse_kv::router::TxWriteGuard>
+     0.00%             expanse-kv         [.] expanse_trie::leaf::locate
+     0.00%             libc.so.6          [.] _mid_memalign.constprop.0
