@@ -1,0 +1,17 @@
+# Event 'task-clock'
+#
+# Baseline  Delta Abs  Shared Object      Symbol
+# ........  .........  .................  .............................................................................
+#
+     5.49%     +0.27%  libc.so.6          [.] syscall
+     1.01%     -0.11%  libc.so.6          [.] _int_free
+     0.61%     +0.09%  expanse-kv         [.] <expanse_trie::occ::Collector>::register
+    24.68%     -0.06%  expanse-kv         [.] <expanse_trie::sync::StrReader>::get
+     0.87%     -0.06%  libc.so.6          [.] __memmove_avx512_unaligned_erms
+     1.64%     +0.06%  expanse-kv         [.] <expanse_kv_engine::engine::Engine>::set_with_reader
+     1.07%     -0.06%  libc.so.6          [.] _int_malloc
+     0.29%     +0.05%  expanse-kv         [.] expanse_trie::sync::olc_insert_map::<expanse_trie::strmap::olc::StrHost, true>
+     3.18%     -0.05%  expanse-kv         [.] <expanse_kv::router::ServerState>::commit_aof_raw_ordered
+     1.12%     -0.05%  [kernel.kallsyms]  [k] futex_wake
+     0.22%     -0.05%  expanse-kv         [.] <expanse_kv::router::ServerState>::handle_command
+     0.68%     +0.04%  expanse-kv         [.] expanse_kv::server::process_accum_batch

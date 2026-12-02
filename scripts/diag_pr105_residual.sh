@@ -254,23 +254,43 @@ build_bin() {
     CARGO_TARGET_DIR="$target_dir" RUSTFLAGS="$extra_rustflags" \
       cargo build --release --locked --bin "$bin_name" >/dev/null
   )
+  mkdir -p "$(dirname "$out_path")"
   cp "$target_dir/release/$bin_name" "$out_path"
   rm -rf "$target_dir"
   git worktree remove --force "$wt"
 }
 
 BIN_BENCH="$ART_DIR/bins/fair_comparative_bench"
+BIN_PARENT="$ART_DIR/bins/parent/expanse-kv"
+BIN_P105="$ART_DIR/bins/p105/expanse-kv"
+BIN_PARENT_CTR="$ART_DIR/bins/expanse_parent_ctr"
+BIN_P105_CTR="$ART_DIR/bins/expanse_p105_ctr"
+
+server_bin_for_arm() {
+  case "$1" in
+    parent) echo "$BIN_PARENT" ;;
+    p105|p105_null) echo "$BIN_P105" ;;
+    parent_ctr) echo "$BIN_PARENT_CTR" ;;
+    p105_ctr) echo "$BIN_P105_CTR" ;;
+    *)
+      ABORT_REASON="unknown diagnostic server arm: $1"
+      echo "ERROR: ${ABORT_REASON}" >&2
+      exit 1
+      ;;
+  esac
+}
+
 build_bin "client" "$CLIENT_SHA" "fair_comparative_bench" "$BIN_BENCH" ""
-build_bin "parent" "$PARENT_SHA" "expanse-kv" "$ART_DIR/bins/expanse_parent" "-C force-frame-pointers=yes"
-build_bin "p105" "$P105_SHA" "expanse-kv" "$ART_DIR/bins/expanse_p105" "-C force-frame-pointers=yes"
-build_bin "parent_ctr" "$PARENT_CTR_SHA" "expanse-kv" "$ART_DIR/bins/expanse_parent_ctr" ""
-build_bin "p105_ctr" "$P105_CTR_SHA" "expanse-kv" "$ART_DIR/bins/expanse_p105_ctr" ""
+build_bin "parent" "$PARENT_SHA" "expanse-kv" "$BIN_PARENT" "-C force-frame-pointers=yes"
+build_bin "p105" "$P105_SHA" "expanse-kv" "$BIN_P105" "-C force-frame-pointers=yes"
+build_bin "parent_ctr" "$PARENT_CTR_SHA" "expanse-kv" "$BIN_PARENT_CTR" ""
+build_bin "p105_ctr" "$P105_CTR_SHA" "expanse-kv" "$BIN_P105_CTR" ""
 
 SHA_CLIENT_BIN="$(sha256sum "$BIN_BENCH" | awk '{print $1}')"
-SHA_PARENT_BIN="$(sha256sum "$ART_DIR/bins/expanse_parent" | awk '{print $1}')"
-SHA_P105_BIN="$(sha256sum "$ART_DIR/bins/expanse_p105" | awk '{print $1}')"
-SHA_PARENT_CTR_BIN="$(sha256sum "$ART_DIR/bins/expanse_parent_ctr" | awk '{print $1}')"
-SHA_P105_CTR_BIN="$(sha256sum "$ART_DIR/bins/expanse_p105_ctr" | awk '{print $1}')"
+SHA_PARENT_BIN="$(sha256sum "$BIN_PARENT" | awk '{print $1}')"
+SHA_P105_BIN="$(sha256sum "$BIN_P105" | awk '{print $1}')"
+SHA_PARENT_CTR_BIN="$(sha256sum "$BIN_PARENT_CTR" | awk '{print $1}')"
+SHA_P105_CTR_BIN="$(sha256sum "$BIN_P105_CTR" | awk '{print $1}')"
 
 # Verify pairwise-distinct SHA-256 across all 4 server binaries.
 python3 - "$SHA_PARENT_BIN" "$SHA_P105_BIN" "$SHA_PARENT_CTR_BIN" "$SHA_P105_CTR_BIN" <<'PY'
@@ -496,6 +516,18 @@ stop_perf_bounded() {
   fi
 }
 
+verify_perf_diff_paired() {
+  local diff_file="$1"
+  local bin_name="$2"
+  local label="$3"
+  if ! python3 "$REPO_ROOT/scripts/check_perf_diff_pairing.py" \
+    --diff-file "$diff_file" --binary-name "$bin_name" >/dev/null; then
+    ABORT_REASON="perf diff paired 0 user-space symbols for ${bin_name} (${label}): ${diff_file}"
+    echo "ERROR: ${ABORT_REASON}" >&2
+    exit 1
+  fi
+}
+
 run_client() {
   local pipeline="$1"
   local ops="$2"
@@ -526,7 +558,7 @@ for spec in "${PROF_CELLS[@]}"; do
     srv_args=(serve --bind 127.0.0.1 --port "$PORT" --aof "$aof_path" --fsync "$fsync_mode")
     [[ "$maxmemory" != "0" ]] && srv_args+=(--maxmemory "$maxmemory" --eviction allkeys-lru)
 
-    taskset -c "$SERVER_CPUS" "$ART_DIR/bins/expanse_${bin_arm}" "${srv_args[@]}" \
+    taskset -c "$SERVER_CPUS" "$(server_bin_for_arm "$bin_arm")" "${srv_args[@]}" \
       >"$ART_DIR/logs/perf_srv_${run_arm}_${cell_name}.log" 2>&1 &
     SERVER_PID=$!
     wait_ready "$PORT" "$SERVER_PID"
@@ -549,10 +581,15 @@ for spec in "${PROF_CELLS[@]}"; do
     perf report -i "$perf_data" --stdio --no-children --percent-limit 0.5 \
       >"$ART_DIR/perf/${run_arm}_${cell_name}.report.txt"
   done
+  diff_pvp="$ART_DIR/perf/diff_parent_vs_p105_${cell_name}.txt"
   perf diff "$ART_DIR/perf/parent_${cell_name}.perf.data" "$ART_DIR/perf/p105_${cell_name}.perf.data" \
-    >"$ART_DIR/perf/diff_parent_vs_p105_${cell_name}.txt"
+    >"$diff_pvp"
+  verify_perf_diff_paired "$diff_pvp" "expanse-kv" "parent_vs_p105/${cell_name}"
+
+  diff_null="$ART_DIR/perf/diff_p105_null_${cell_name}.txt"
   perf diff "$ART_DIR/perf/p105_${cell_name}.perf.data" "$ART_DIR/perf/p105_null_${cell_name}.perf.data" \
-    >"$ART_DIR/perf/diff_p105_null_${cell_name}.txt"
+    >"$diff_null"
+  verify_perf_diff_paired "$diff_null" "expanse-kv" "p105_null/${cell_name}"
 done
 
 # Phase 3: Untimed strace futex/write/fdatasync summary (signals child PID; fails loud on missing summary).
@@ -566,7 +603,7 @@ for spec in "${PROF_CELLS[@]}"; do
     [[ "$maxmemory" != "0" ]] && srv_args+=(--maxmemory "$maxmemory" --eviction allkeys-lru)
 
     taskset -c "$SERVER_CPUS" strace -f -c -e futex,write,fdatasync -o "$strace_out" \
-      "$ART_DIR/bins/expanse_${run_arm}" "${srv_args[@]}" \
+      "$(server_bin_for_arm "$run_arm")" "${srv_args[@]}" \
       >"$ART_DIR/logs/strace_srv_${run_arm}_${cell_name}.log" 2>&1 &
     STRACE_PID=$!
     wait_ready "$PORT" "$STRACE_PID"
@@ -604,7 +641,7 @@ for spec in "${CTR_CELLS[@]}"; do
     srv_log="$ART_DIR/counters/srv_${run_arm}_${cell_name}.log"
     # Server sizes its Tokio worker pool via std::thread::available_parallelism()
     # under taskset -c "$SERVER_CPUS" (8 workers on 0-7).
-    taskset -c "$SERVER_CPUS" "$ART_DIR/bins/expanse_${run_arm}" "${srv_args[@]}" \
+    taskset -c "$SERVER_CPUS" "$(server_bin_for_arm "$run_arm")" "${srv_args[@]}" \
       >"$srv_log" 2>&1 &
     SERVER_PID=$!
     wait_ready "$PORT" "$SERVER_PID"

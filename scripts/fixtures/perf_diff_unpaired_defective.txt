@@ -1,0 +1,17 @@
+# Event 'task-clock'
+#
+# Baseline  Delta Abs  Shared Object      Symbol
+# ........  .........  .................  .............................................................................
+#
+              +24.68%  expanse_p105       [.] <expanse_trie::sync::StrReader>::get
+               +9.25%  expanse_p105       [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended
+               +3.18%  expanse_p105       [.] <expanse_kv::router::ServerState>::commit_aof_raw_ordered
+    10.89%     +2.92%  [kernel.kallsyms]  [k] _raw_spin_unlock_irqrestore
+               +2.33%  expanse_p105       [.] <expanse_trie::strmap::ExpanseStrMap>::olc_insert
+     3.06%     +0.44%  [kernel.kallsyms]  [k] do_syscall_64
+     0.85%     +0.27%  [kernel.kallsyms]  [k] futex_wake
+     0.72%     +0.16%  libc.so.6          [.] __memmove_avx512_unaligned_erms
+    28.04%             expanse_parent     [.] <expanse_trie::sync::StrReader>::get
+     9.80%             expanse_parent     [.] <std::sys::sync::mutex::futex::Mutex>::lock_contended
+     2.57%             expanse_parent     [.] <expanse_kv::router::ServerState>::commit_aof_raw_ordered
+     2.53%             expanse_parent     [.] <expanse_trie::strmap::ExpanseStrMap>::olc_insert
