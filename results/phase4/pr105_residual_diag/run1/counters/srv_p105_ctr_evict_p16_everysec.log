@@ -1,0 +1,2 @@
+expanse-kv listening on 127.0.0.1:16397
+DIAG_117_SUMMARY={"arm":"bf478ef_counters","aof_eviction_concurrent_total":1900884,"aof_eviction_slow_path_total":3443,"diag_evict_cas_retries_total":0,"diag_aof_mutex_lock_calls":6328879,"diag_aof_mutex_wait_ns":9858944404,"diag_aof_cond_wait_ns":34002111482,"diag_slow_path_ns_total":8533237589,"diag_slow_path_max_ns":10745513}

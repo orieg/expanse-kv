@@ -1,0 +1,12 @@
+d6db50ea1543a16c4998645a4c4ce6722eec541799ddb15e3ac4d5c5935f5e11  results/quick/pr105_residual_diag_artifacts/perf/p105_evict_nopressure_p16_everysec.perf.data
+3f871dd4f69e845183627d16588cbdf1d0185756644391adf1af22b4fece1dbd  results/quick/pr105_residual_diag_artifacts/perf/p105_evict_p1_everysec.perf.data
+317da6fcd4948a9230aeb1c5abb8e35355ee2493420e814940085a6caadc616d  results/quick/pr105_residual_diag_artifacts/perf/p105_null_evict_nopressure_p16_everysec.perf.data
+96e8ffcac0f5b2836341d9761a58bc3cab90f898c65597d27deaa0efe93e8199  results/quick/pr105_residual_diag_artifacts/perf/p105_null_evict_p1_everysec.perf.data
+69d6b886da3626fc60b87aa549810b5a44e55d6dd00071123e304c23cffffef0  results/quick/pr105_residual_diag_artifacts/perf/parent_evict_nopressure_p16_everysec.perf.data
+257808119069cd1e92515154e1268d7c00d88576a362153423b799c981756cf6  results/quick/pr105_residual_diag_artifacts/perf/parent_evict_p1_everysec.perf.data
+-rw-------. 1 root root 34M Dec  2 05:57 results/quick/pr105_residual_diag_artifacts/perf/p105_evict_nopressure_p16_everysec.perf.data
+-rw-------. 1 root root 18M Dec  2 05:59 results/quick/pr105_residual_diag_artifacts/perf/p105_evict_p1_everysec.perf.data
+-rw-------. 1 root root 34M Dec  2 05:58 results/quick/pr105_residual_diag_artifacts/perf/p105_null_evict_nopressure_p16_everysec.perf.data
+-rw-------. 1 root root 18M Dec  2 05:59 results/quick/pr105_residual_diag_artifacts/perf/p105_null_evict_p1_everysec.perf.data
+-rw-------. 1 root root 29M Dec  2 05:56 results/quick/pr105_residual_diag_artifacts/perf/parent_evict_nopressure_p16_everysec.perf.data
+-rw-------. 1 root root 16M Dec  2 05:58 results/quick/pr105_residual_diag_artifacts/perf/parent_evict_p1_everysec.perf.data

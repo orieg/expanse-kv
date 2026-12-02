@@ -1,0 +1,82 @@
+{
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R14",
+    "logical_cpus": 16,
+    "kernel": "Linux 6.18.62-127.181.amzn2023.x86_64"
+  },
+  "parameters": {
+    "n_keys": 50000,
+    "evict_maxmemory": 4194304,
+    "replicates": 2,
+    "ops_nopressure_p16": 6000000,
+    "ops_evict_p1": 750000,
+    "ops_evict_p16": 900000,
+    "server_cpus": "0-7",
+    "client_cpus": "8-15",
+    "server_worker_threads": 8
+  },
+  "arms": {
+    "client": "8beaa165018716ca15106654d5fe3cebed58bac0",
+    "parent": "19321a0419079754aa5bec50a611375fdd1fbb29",
+    "p105": "bf478ef0183cd18286e7e1cabfeae0431a803f88",
+    "parent_ctr": "99685a9707a91b9a5df9838692e5dde6a0212939",
+    "p105_ctr": "c116b7d1dc1f05f1d35bc2b3bd3f059329c65a87"
+  },
+  "binary_sha256": {
+    "client": "fee2d6e9adaf9f2b5cf24a12169d45a0a431154399672ac518c3fc7ac59a3973",
+    "parent": "fccca33eb93acee05fcaff0b3721c148e1bb2e01284341a86017b9c8aa12ea78",
+    "p105": "499420e08efe16b018be1b5954e04b53b15a6d742aa3bd7cd3ae085f7ec87da1",
+    "parent_ctr": "022b6dfd7e14e322a3e14e58454fdbb0e2406a766300c8ea7bae1471e96e6bb9",
+    "p105_ctr": "2fcda98c0e4bdd66b50b669bd85618d6eb0986cc93b7477631b27c02b9d6cf01"
+  },
+  "host_snapshots_summary": {
+    "count": 40,
+    "clean_count": 40,
+    "dirty_count": 0,
+    "labels": [
+      "perf_parent_evict_nopressure_p16_everysec_pre",
+      "perf_parent_evict_nopressure_p16_everysec_post",
+      "perf_p105_evict_nopressure_p16_everysec_pre",
+      "perf_p105_evict_nopressure_p16_everysec_post",
+      "perf_p105_null_evict_nopressure_p16_everysec_pre",
+      "perf_p105_null_evict_nopressure_p16_everysec_post",
+      "perf_parent_evict_p1_everysec_pre",
+      "perf_parent_evict_p1_everysec_post",
+      "perf_p105_evict_p1_everysec_pre",
+      "perf_p105_evict_p1_everysec_post",
+      "perf_p105_null_evict_p1_everysec_pre",
+      "perf_p105_null_evict_p1_everysec_post",
+      "strace_parent_evict_nopressure_p16_everysec_pre",
+      "strace_parent_evict_nopressure_p16_everysec_post",
+      "strace_p105_evict_nopressure_p16_everysec_pre",
+      "strace_p105_evict_nopressure_p16_everysec_post",
+      "strace_parent_evict_p1_everysec_pre",
+      "strace_parent_evict_p1_everysec_post",
+      "strace_p105_evict_p1_everysec_pre",
+      "strace_p105_evict_p1_everysec_post",
+      "ctr_parent_ctr_evict_nopressure_p16_everysec_pre",
+      "ctr_parent_ctr_evict_nopressure_p16_everysec_post",
+      "ctr_p105_ctr_evict_nopressure_p16_everysec_pre",
+      "ctr_p105_ctr_evict_nopressure_p16_everysec_post",
+      "ctr_parent_ctr_evict_p1_everysec_pre",
+      "ctr_parent_ctr_evict_p1_everysec_post",
+      "ctr_p105_ctr_evict_p1_everysec_pre",
+      "ctr_p105_ctr_evict_p1_everysec_post",
+      "ctr_parent_ctr_evict_p1_no_pre",
+      "ctr_parent_ctr_evict_p1_no_post",
+      "ctr_p105_ctr_evict_p1_no_pre",
+      "ctr_p105_ctr_evict_p1_no_post",
+      "ctr_parent_ctr_evict_p16_everysec_pre",
+      "ctr_parent_ctr_evict_p16_everysec_post",
+      "ctr_p105_ctr_evict_p16_everysec_pre",
+      "ctr_p105_ctr_evict_p16_everysec_post",
+      "ctr_parent_ctr_evict_p16_no_pre",
+      "ctr_parent_ctr_evict_p16_no_post",
+      "ctr_p105_ctr_evict_p16_no_pre",
+      "ctr_p105_ctr_evict_p16_no_post"
+    ],
+    "max_loadavg_1m": 6.45,
+    "max_foreign_cpu_pct": 0.0,
+    "min_free_gib": 73
+  }
+}
