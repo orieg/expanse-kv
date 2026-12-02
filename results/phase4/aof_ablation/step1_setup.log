@@ -1,0 +1,111 @@
+=== REPO ===
+HEAD=af78014
+GIT_STATUS=0
+origin/exp/aof-ablation-arm-a-unshippable 8cb03b5
+origin/exp/aof-ablation-arm-b 56a0efa
+origin/exp/aof-ablation-arm-c 3371adc
+origin/exp/diag-117-19321a0-counters 99685a9
+origin/exp/diag-117-bf478ef-counters c116b7d
+=== HOST & AOF FS ===
+CPU(s):                                  16
+Model name:                              AMD EPYC 9R14
+BIOS Model name:                         AMD EPYC 9R14
+Thread(s) per core:                      1
+Core(s) per socket:                      16
+Socket(s):                               1
+NUMA node0 CPU(s):                       0-15
+               total        used        free      shared  buff/cache   available
+Mem:            30Gi       911Mi        28Gi       0.0Ki       1.3Gi        29Gi
+Swap:             0B          0B          0B
+6.18.62-127.181.amzn2023.x86_64
+TARGET SOURCE         FSTYPE OPTIONS
+/      /dev/nvme0n1p1 xfs    rw,noatime,seclabel,inode64,logbufs=8,logbsize=32k,sunit=1024,swidth=1024,noquota
+Filesystem     Type  Size  Used Avail Use% Mounted on
+/dev/nvme0n1p1 xfs    80G  3.1G   77G   4% /
+RUSTC_VERSION=rustc 1.100.1 (20ddd0171 2026-11-25)
+PYTHON_VERSION=Python 3.9.25
+=== UNIT TESTS ===
+test_case_0_invalid_null_on_governing_cell (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_case_0_unrun_on_missing_error_key_truncated_reps_and_checksum (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_case_1_candidate_pr_arm_c_and_bca_and_provenance (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_case_2_stop_d_both_arm_a_below_target (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_case_3_proceed_d_via_rw_and_via_d_mix_015 (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_case_4_stop_d_small_headroom_both_workloads (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_case_5_intermediate_when_one_workload_arm_a_is_f (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_cli_exits_nonzero_on_unrun (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_missing_partial_or_mismatched_meta_forces_scratch (test_analyze_aof_ablation.AnalyzeAofAblationTests) ... ok
+test_cli_missing_nonexistent_malformed_and_non_utf8_meta_write_unrun (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_complete_report_pmu_false_and_true (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_diag_runner_rejects_replicates_lt_2_and_defaults_to_2 (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_dirty_host_snapshot_forces_unrun (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_expected_snapshot_labels_match_40_pinned_literals (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_h1_h2_zero_count_falsifier_and_untestable_nonzero (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_h3_denominator_and_threshold (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_missing_empty_or_non_object_meta_forces_unrun (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_missing_non_int_negative_inconsistent_or_zero_snapshot_counts_force_unrun (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_missing_strace_fails_loud_unrun (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_non_locked_parameters_force_scratch_and_suppress_verdicts (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_snapshot_label_coverage_missing_duplicate_and_unexpected_force_unrun (test_analyze_pr105_diag.AnalyzePr105DiagTests) ... ok
+test_defective_unpaired_fixture_fails_even_with_paired_kernel_and_libc (test_perf_diff_pairing.PerfDiffPairingTests) ... ok
+test_extracted_runner_verify_perf_diff_paired_writes_unrun_on_defective_and_passes_on_paired (test_perf_diff_pairing.PerfDiffPairingTests) ... ok
+test_extracted_server_bin_for_arm_maps_each_arm_and_rejects_unknown (test_perf_diff_pairing.PerfDiffPairingTests) ... ok
+test_paired_valid_fixture_passes (test_perf_diff_pairing.PerfDiffPairingTests) ... ok
+test_runner_uses_identical_basename_for_parent_and_p105_and_checks_both_diffs (test_perf_diff_pairing.PerfDiffPairingTests) ... ok
+test_block_t_ci95_pinned_to_committed_pr105_optd_combo_artifact (test_prereg_bounds.PreregBoundsTests) ... ok
+test_check_null_equivalence_band (test_prereg_bounds.PreregBoundsTests) ... ok
+test_classify_lower_bound_strict_unrounded (test_prereg_bounds.PreregBoundsTests) ... ok
+test_decide_aof_ablation_case_0_unrun_and_invalid_null (test_prereg_bounds.PreregBoundsTests) ... ok
+test_decide_aof_ablation_exhaustive_729_state_enumeration (test_prereg_bounds.PreregBoundsTests) ... ok
+test_invalid_inputs_raise_value_error (test_prereg_bounds.PreregBoundsTests) ... ok
+test_mde_paired_t_central_pinned (test_prereg_bounds.PreregBoundsTests) ... ok
+test_paired_diff_ci95_constant_offset_with_tolerance (test_prereg_bounds.PreregBoundsTests) ... ok
+test_sim_null_invalid_rate_pinned_exact_values (test_prereg_bounds.PreregBoundsTests) ... ok
+test_busy_foreign_process_marks_dirty_with_existing_reason (test_snapshot_host.SnapshotHostTests) ... ok
+test_empty_and_garbage_top_output_mark_unavailable (test_snapshot_host.SnapshotHostTests) ... ok
+test_good_row_plus_bad_row_parse_errors_each_mark_unavailable (test_snapshot_host.SnapshotHostTests) ... ok
+test_headers_without_rows_and_single_section_mark_unavailable (test_snapshot_host.SnapshotHostTests) ... ok
+test_idle_two_section_and_ignored_pids_are_clean (test_snapshot_host.SnapshotHostTests) ... ok
+test_low_disk_reason_with_cpu_available_and_unavailable (test_snapshot_host.SnapshotHostTests) ... ok
+test_meta_builders_handle_null_and_numeric_max_foreign_cpu_pct (test_snapshot_host.SnapshotHostTests) ... ok
+test_missing_top_preflight_aborts_unrun_before_build_in_both_runners (test_snapshot_host.SnapshotHostTests) ... ok
+test_top_nonzero_rc_with_empty_and_valid_idle_output_marks_unavailable (test_snapshot_host.SnapshotHostTests) ... ok
+test_a_perf_exits_on_sigint_with_nonempty_data_succeeds (test_stop_perf_bounded.StopPerfBoundedTests) ... ok
+test_b_perf_ignores_sigint_exits_on_sigterm_fails_loud (test_stop_perf_bounded.StopPerfBoundedTests) ... ok
+test_c_perf_ignores_sigint_and_sigterm_escalates_to_sigkill (test_stop_perf_bounded.StopPerfBoundedTests) ... ok
+test_d_perf_exits_on_sigint_with_missing_or_empty_data_fails_loud (test_stop_perf_bounded.StopPerfBoundedTests) ... ok
+test_e_production_defaults_pinned_and_ambient_env_rejected (test_stop_perf_bounded.StopPerfBoundedTests) ... ok
+
+----------------------------------------------------------------------
+Ran 49 tests in 3.884s
+
+OK
+=== LOCKED DRY RUN 84 ===
+[dry-run] Campaign A (#84) AOF page-cache flush ablation
+[dry-run] Pre-registration: results/phase4/aof_ablation_prereg.md
+[dry-run] Pinned commits (all verified locally):
+  client    = 8beaa165018716ca15106654d5fe3cebed58bac0
+  main      = 6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb
+  main_null = 6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb (reuses main binary)
+  arm_a     = 8cb03b50a5fca27950d24df04f5a3d22ed4fd826 (UNSHIPPABLE reply-path write(2) no-op)
+  arm_b     = 56a0efafe26527c8d3dd295ee43740b1ef5af042 (minus Option B)
+  arm_c     = 3371adc7fdf69e0b545831e91f56043c974a883f (minus Option B + target=max_seq)
+[dry-run] CPU pinning: server=0-7, client=8-15
+[dry-run] Blocks=4, reps/block=5, n_keys=50000, min_free_gib=20, max_discards=2
+[dry-run] Volume info: encrypted gp3, 3000 IOPS, 125 MiB/s
+[dry-run] Output prefix: /work/expanse-kv/results/quick/aof_ablation_bench
+[dry-run] Cells (6):
+  - rw50_p16_everysec|rw50|16|everysec|7500000|0|0
+  - rw50_p16_no|rw50|16|no|7500000|0|0
+  - rw50_p1_everysec|rw50|1|everysec|3500000|0|0
+  - rw50_p1_no|rw50|1|no|3500000|0|0
+  - rw50_mix16_p16_everysec|rw50|16|everysec|30000000|0|16
+  - evict_p16_everysec|evict_steady|16|everysec|900000|4194304|0
+[dry-run] Block arm rotation:
+  block_0 (seed_offset=0): main main_null arm_a arm_b arm_c
+  block_1 (seed_offset=5): arm_c arm_a main_null arm_b main
+  block_2 (seed_offset=10): arm_b arm_a main arm_c main_null
+  block_3 (seed_offset=15): arm_b main_null arm_c main arm_a
+[dry-run] Post-run analyzer:
+  python3 scripts/analyze_aof_ablation.py --raw-dir /work/expanse-kv/results/quick/aof_ablation_bench_artifacts/raw --blocks 4 --out-json /work/expanse-kv/results/quick/aof_ablation_bench.json
+[dry-run] No binaries built, no servers started, no benchmarks executed.
+DRY_RUN_84_RC=0
