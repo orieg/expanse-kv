@@ -294,6 +294,21 @@ class AnalyzeAofAblationTests(unittest.TestCase):
                 saved = json.load(f)
             self.assertEqual(saved["status"], "UNRUN")
 
+    def test_v1_reproducibility_on_committed_artifacts(self) -> None:
+        repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        aof_dir = os.path.join(repo_root, "results", "phase4", "aof_ablation")
+        raw_dir = os.path.join(aof_dir, "raw")
+        meta_path = os.path.join(aof_dir, "campaign_meta.json")
+        expected_path = os.path.join(aof_dir, "aof_ablation_bench.json")
+        with open(meta_path, encoding="utf-8") as f:
+            meta = json.load(f)
+        with open(expected_path, encoding="utf-8") as f:
+            expected = json.load(f)
+        actual = aa.analyze_campaign(
+            raw_dir, blocks=4, reps_per_block=5, meta=meta
+        )
+        self.assertEqual(actual, expected)
+
 
 if __name__ == "__main__":
     unittest.main()
