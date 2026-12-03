@@ -1,0 +1,46 @@
+{
+  "hardware": {
+    "cpu_model": "AMD EPYC 9R14",
+    "logical_cpus": 16,
+    "kernel": "Linux 6.18.62-127.181.amzn2023.x86_64",
+    "volume_info": "encrypted gp3, 3000 IOPS, 125 MiB/s"
+  },
+  "arms": {
+    "client": "8beaa165018716ca15106654d5fe3cebed58bac0",
+    "main": "6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb",
+    "main_null": "6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb",
+    "arm_a": "8cb03b50a5fca27950d24df04f5a3d22ed4fd826",
+    "arm_b": "56a0efafe26527c8d3dd295ee43740b1ef5af042",
+    "arm_c": "3371adc7fdf69e0b545831e91f56043c974a883f"
+  },
+  "binary_sha256": {
+    "client": "fee2d6e9adaf9f2b5cf24a12169d45a0a431154399672ac518c3fc7ac59a3973",
+    "main": "2bc5e2baa07be23c3d6c592233e45875deebf8c0f32f9419a9bb8fd980eed3f5",
+    "main_null": "2bc5e2baa07be23c3d6c592233e45875deebf8c0f32f9419a9bb8fd980eed3f5",
+    "arm_a": "b78d34e60ca08d54b448a588001439456a0879fdc05514ccd690f5857efc4e21",
+    "arm_b": "c0b22211584bf10430eab9170e96d7a3d01aa136e6f3ccdde82d5ff302f8659a",
+    "arm_c": "8c152042f6ed8b86895ecc06ebc66d643083ab6158739bcc1a3a9f0be49d46f2"
+  },
+  "parameters": {
+    "blocks": 4,
+    "reps_per_block": 5,
+    "n_keys": 50000,
+    "evict_maxmemory": 4194304,
+    "ops_rw_p16": 7500000,
+    "ops_rw_p1": 3500000,
+    "ops_rw_mix16": 30000000,
+    "ops_evict_p16": 900000,
+    "server_cpus": "0-7",
+    "client_cpus": "8-15"
+  },
+  "discards": 1,
+  "max_discards": 2,
+  "host_snapshots_summary": {
+    "count": 450,
+    "clean_count": 449,
+    "dirty_count": 1,
+    "max_loadavg_1m": 28.68,
+    "max_foreign_cpu_pct": 95.2,
+    "min_free_gib": 69
+  }
+}

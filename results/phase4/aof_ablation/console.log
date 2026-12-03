@@ -1,0 +1,209 @@
+[campaign] Building client (fair_comparative_bench @ 8beaa16)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded rustls-pki-types v1.16.0
+  Downloaded once_cell v1.21.4
+  Downloaded bytes v1.12.2
+  Downloaded errno v0.3.15
+  Downloaded shlex v2.0.1
+  Downloaded tokio-rustls v0.26.6
+  Downloaded zeroize v1.9.2
+  Downloaded socket2 v0.6.5
+  Downloaded signal-hook-registry v1.4.8
+  Downloaded find-msvc-tools v0.1.16
+  Downloaded cc v1.12.0
+  Downloaded mio v1.2.5
+  Downloaded rustls v0.23.46
+  Downloaded pin-project-lite v0.2.18
+  Downloaded rustls-webpki v0.103.17
+  Downloaded tokio v1.54.1
+  Downloaded cfg-if v1.0.5
+  Downloaded subtle v2.6.1
+  Downloaded getrandom v0.2.17
+  Downloaded untrusted v0.9.0
+  Downloaded libc v0.2.191
+  Downloaded ring v0.17.14
+  Downloaded expanse-trie v0.19.0
+   Compiling expanse-trie v0.19.0
+   Compiling expanse-kv-bench v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_client/crates/expanse-kv-bench)
+    Finished `release` profile [optimized] target(s) in 19.23s
+[campaign] Building main (expanse-kv @ 6ccbb2a)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling rustls v0.23.46
+   Compiling expanse-kv-core v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_main/crates/expanse-kv-core)
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.18
+   Compiling once_cell v1.21.4
+   Compiling subtle v2.6.1
+   Compiling expanse-trie v0.19.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_main/crates/expanse-kv-persist)
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.5
+   Compiling ring v0.17.14
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_main/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_main/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 23.68s
+[campaign] Building arm_a (expanse-kv @ 8cb03b5)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling rustls v0.23.46
+   Compiling pin-project-lite v0.2.18
+   Compiling subtle v2.6.1
+   Compiling once_cell v1.21.4
+   Compiling expanse-kv-core v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_a/crates/expanse-kv-core)
+   Compiling bytes v1.12.2
+   Compiling expanse-trie v0.19.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_a/crates/expanse-kv-persist)
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_a/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_a/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 23.74s
+[campaign] Building arm_b (expanse-kv @ 56a0efa)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling rustls v0.23.46
+   Compiling once_cell v1.21.4
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.18
+   Compiling expanse-kv-core v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_b/crates/expanse-kv-core)
+   Compiling subtle v2.6.1
+   Compiling expanse-trie v0.19.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_b/crates/expanse-kv-persist)
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_b/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_b/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 23.75s
+[campaign] Building arm_c (expanse-kv @ 3371adc)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling rustls v0.23.46
+   Compiling expanse-kv-core v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_c/crates/expanse-kv-core)
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.18
+   Compiling subtle v2.6.1
+   Compiling once_cell v1.21.4
+   Compiling expanse-trie v0.19.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_c/crates/expanse-kv-persist)
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling ring v0.17.14
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_c/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (/work/expanse-kv/results/quick/aof_ablation_bench_artifacts/wt_arm_c/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 23.86s
+[campaign] Starting block 0/4 (seed_offset=0, order: main main_null arm_a arm_b arm_c)
+[campaign] SNAPSHOT DIRTY (arm_b_b0_rw50_mix16_p16_everysec_pre): foreign_cpu=95.2%(dnf)
+[campaign] Discarding dirty block 0 (discard 1/2)
+[campaign] Starting block 0/4 (seed_offset=0, order: main main_null arm_a arm_b arm_c)
+[campaign] Starting block 1/4 (seed_offset=5, order: arm_c arm_a main_null arm_b main)
+[campaign] Starting block 2/4 (seed_offset=10, order: arm_b arm_a main arm_c main_null)
+[campaign] Starting block 3/4 (seed_offset=15, order: arm_b main_null arm_c main arm_a)
+[campaign] Running fail-loud analyzer scripts/analyze_aof_ablation.py...
+[analyze_aof_ablation] status=UNRUN case=0 outcome=UNRUN (governing cell or null control invalid (rw=INVALID_NULL, mix=INVALID_NULL, invalid_null_cells=6))
