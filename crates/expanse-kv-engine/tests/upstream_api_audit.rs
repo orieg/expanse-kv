@@ -1,6 +1,6 @@
-//! Phase 0 upstream `expanse-trie 0.19.0` API audit (`docs/PRD.md` §7, Phase 0 item 2).
+//! Phase 0 upstream `expanse-trie 0.20.0` API audit (`docs/PRD.md` §7, Phase 0 item 2).
 //!
-//! Confirms by test on the published `expanse-trie 0.19.0` crate:
+//! Confirms by test on the published `expanse-trie 0.20.0` crate:
 //! 1. `SyncExpanseOrderedBytesMap` forward navigation (`first`, `next_at_or_after`,
 //!    `next_after`, and `*_decode_into`) matches `BTreeMap<Vec<u8>, u64>` exact
 //!    byte-lexicographical order across arbitrary binary keys (including `0x00`,
@@ -322,7 +322,7 @@ fn ordered_bytes_reader_get_is_optimistic_while_map_nav_takes_writer_mutex() {
         !completes_while_writer_locked(&map, move |m| {
             assert_eq!(m.first(), fe);
         }),
-        "SyncExpanseOrderedBytesMap::first takes the writer mutex in expanse-trie 0.19.0"
+        "SyncExpanseOrderedBytesMap::first takes the writer mutex in expanse-trie 0.20.0"
     );
 
     let le = last_expected.clone();
@@ -330,7 +330,7 @@ fn ordered_bytes_reader_get_is_optimistic_while_map_nav_takes_writer_mutex() {
         !completes_while_writer_locked(&map, move |m| {
             assert_eq!(m.last(), le);
         }),
-        "SyncExpanseOrderedBytesMap::last takes the writer mutex in expanse-trie 0.19.0"
+        "SyncExpanseOrderedBytesMap::last takes the writer mutex in expanse-trie 0.20.0"
     );
 
     let k = sample_key.clone();
@@ -338,7 +338,7 @@ fn ordered_bytes_reader_get_is_optimistic_while_map_nav_takes_writer_mutex() {
         !completes_while_writer_locked(&map, move |m| {
             assert_eq!(m.next_at_or_after(&k), Some((k.clone(), sample_val)));
         }),
-        "SyncExpanseOrderedBytesMap::next_at_or_after takes the writer mutex in expanse-trie 0.19.0"
+        "SyncExpanseOrderedBytesMap::next_at_or_after takes the writer mutex in expanse-trie 0.20.0"
     );
 
     let k = sample_key.clone();
@@ -346,7 +346,7 @@ fn ordered_bytes_reader_get_is_optimistic_while_map_nav_takes_writer_mutex() {
         !completes_while_writer_locked(&map, move |m| {
             assert!(m.next_after(&k).is_some());
         }),
-        "SyncExpanseOrderedBytesMap::next_after takes the writer mutex in expanse-trie 0.19.0"
+        "SyncExpanseOrderedBytesMap::next_after takes the writer mutex in expanse-trie 0.20.0"
     );
 
     let k = sample_key.clone();
@@ -354,7 +354,7 @@ fn ordered_bytes_reader_get_is_optimistic_while_map_nav_takes_writer_mutex() {
         !completes_while_writer_locked(&map, move |m| {
             assert_eq!(m.prev_at_or_before(&k), Some((k.clone(), sample_val)));
         }),
-        "SyncExpanseOrderedBytesMap::prev_at_or_before takes the writer mutex in expanse-trie 0.19.0"
+        "SyncExpanseOrderedBytesMap::prev_at_or_before takes the writer mutex in expanse-trie 0.20.0"
     );
 
     let k = sample_key;
@@ -362,7 +362,7 @@ fn ordered_bytes_reader_get_is_optimistic_while_map_nav_takes_writer_mutex() {
         !completes_while_writer_locked(&map, move |m| {
             assert!(m.prev_before(&k).is_some());
         }),
-        "SyncExpanseOrderedBytesMap::prev_before takes the writer mutex in expanse-trie 0.19.0"
+        "SyncExpanseOrderedBytesMap::prev_before takes the writer mutex in expanse-trie 0.20.0"
     );
 }
 

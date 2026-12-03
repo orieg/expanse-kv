@@ -19,7 +19,7 @@ homepage = "https://github.com/orieg/expanse-kv"
 [workspace.dependencies]
 # The index. Consumed as published; never vendored, patched or path-linked
 # (AGENTS.md §2.1).
-expanse-trie = "0.19.0"
+expanse-trie = "0.20.0"
 
 [workspace.lints.rust]
 missing_docs = "warn"

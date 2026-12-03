@@ -186,7 +186,7 @@ fn render_json(ctx: &ReportContext<'_>) -> Result<String, fmt::Error> {
         "    \"os_kernel\": \"{}\",",
         json_escape(&hw.os_kernel)
     )?;
-    writeln!(json, "    \"expanse_trie_version\": \"0.19.0\",")?;
+    writeln!(json, "    \"expanse_trie_version\": \"0.20.0\",")?;
     writeln!(
         json,
         "    \"git_commit\": \"{}\",",
