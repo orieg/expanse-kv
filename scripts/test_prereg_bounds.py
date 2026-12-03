@@ -78,6 +78,65 @@ class PreregBoundsTests(unittest.TestCase):
             pb.sim_null_invalid_rate(0.01, 4, 0.0)
         with self.assertRaises(ValueError):
             pb.classify_lower_bound(0.95, 0.90, 0.90)
+        with self.assertRaises(ValueError):
+            pb.t_crit_95(0)
+        with self.assertRaises(ValueError):
+            pb.t_crit_95(True)
+        with self.assertRaises(ValueError):
+            pb.max_sd_for_half_width(1, 0.04)
+        with self.assertRaises(ValueError):
+            pb.max_sd_for_half_width(4, 0.0)
+        with self.assertRaises(ValueError):
+            pb.blocks_needed_for_half_width(-0.01, 0.04)
+        with self.assertRaises(ValueError):
+            pb.blocks_needed_for_half_width(0.05, 0.0)
+        with self.assertRaises(ValueError):
+            pb.blocks_needed_for_half_width(0.5, 0.01, max_blocks=5)
+
+    def test_t_crit_95_pinned_to_published_table_values(self) -> None:
+        # Published two-sided 95% Student-t quantiles (Abramowitz & Stegun 1964, Table 26.7).
+        published = {
+            1: 12.706205,
+            3: 3.182446,
+            7: 2.364624,
+            15: 2.131450,
+            20: 2.085963,
+            30: 2.042272,
+        }
+        for df, expected in published.items():
+            self.assertAlmostEqual(pb.t_crit_95(df), expected, delta=1e-6)
+        # Matches every tabulated constant in T_CRIT_95 to < 1e-8.
+        for df, expected in pb.T_CRIT_95.items():
+            self.assertAlmostEqual(pb.t_crit_95(df), expected, delta=1e-8)
+
+    def test_max_sd_for_half_width_pinned(self) -> None:
+        # At B=4 (t_{0.975,3} = 3.182446305...), s <= 0.04 * 2 / t = 0.0251378946...
+        self.assertAlmostEqual(
+            pb.max_sd_for_half_width(4, 0.04), 0.0251378946, delta=1e-8
+        )
+        # At B=8 (t_{0.975,7} = 2.364624251...), s <= 0.04 * sqrt(8) / t = 0.0478456984...
+        self.assertAlmostEqual(
+            pb.max_sd_for_half_width(8, 0.04), 0.0478456984, delta=1e-8
+        )
+
+    def test_blocks_needed_for_half_width_exact_boundary_and_t_vs_z_discrimination(
+        self,
+    ) -> None:
+        # Discriminating test: fails if t_crit_95 is replaced with the normal quantile z=1.96
+        # or if the loop returns B-1 instead of the first B clearing half_width.
+        # At sd=0.04, h=0.04: z-approx gives B=ceil(1.96^2)=4, whereas exact Student-t
+        # requires B=7 (at B=6, t_{0.975,5}*0.04/sqrt(6) = 0.04198 > 0.04; at B=7, 0.03699 <= 0.04).
+        b_exact = pb.blocks_needed_for_half_width(0.04, 0.04)
+        self.assertEqual(b_exact, 7)
+        # Verify exact minimality: B-1 exceeds half_width and B clears it.
+        hw_prev = pb.t_crit_95(b_exact - 2) * 0.04 / ((b_exact - 1) ** 0.5)
+        hw_curr = pb.t_crit_95(b_exact - 1) * 0.04 / (b_exact**0.5)
+        self.assertGreater(hw_prev, 0.04)
+        self.assertLessEqual(hw_curr, 0.04)
+        # Pinned to v1 observed median (0.075405) and worst-cell (0.086298) null-ratio SDs.
+        self.assertEqual(pb.blocks_needed_for_half_width(0.075405, 0.04), 17)
+        self.assertEqual(pb.blocks_needed_for_half_width(0.086298, 0.04), 21)
+        self.assertEqual(pb.blocks_needed_for_half_width(0.0, 0.04), 2)
 
     def test_decide_aof_ablation_case_0_unrun_and_invalid_null(self) -> None:
         cases: list[tuple[pb.CellHealth, pb.CellHealth, int]] = [

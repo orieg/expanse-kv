@@ -47,6 +47,126 @@ T_BETA_80: dict[int, float] = {
 }
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluate the continued fraction for the incomplete beta function.
+
+    Primary source: Abramowitz & Stegun (1964), eq. 26.5.8 (modified Lentz's
+    method). Pure function, no I/O, no global state.
+    """
+    max_iter = 200
+    eps = 3.0e-15
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def t_crit_95(df: int) -> float:
+    """Return the two-sided 95% Student-t quantile t_{0.975, df} for any df >= 1.
+
+    Solves the exact two-tailed Student-t area I_{df / (df + t^2)}(df/2, 1/2) = 0.05
+    (Abramowitz & Stegun 1964, eq. 26.7.1 & Table 26.7) by monotone bisection.
+    """
+    if isinstance(df, bool) or not isinstance(df, int) or df < 1:
+        raise ValueError(f"df must be an integer >= 1, got {df!r}")
+    lo, hi = 0.0, 20.0
+    while _reg_inc_beta(df / 2.0, 0.5, df / (df + hi * hi)) > 0.05:
+        hi *= 2.0
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if _reg_inc_beta(df / 2.0, 0.5, df / (df + mid * mid)) > 0.05:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def max_sd_for_half_width(n_blocks: int, half_width: float) -> float:
+    """Return the maximum sample block-ratio SD s such that a centered B-block
+    95% paired-t CI has half-width <= half_width:
+      t_{0.975, B - 1} * s / sqrt(B) <= half_width  =>  s <= half_width * sqrt(B) / t_{0.975, B - 1}.
+    """
+    if isinstance(n_blocks, bool) or not isinstance(n_blocks, int) or n_blocks < 2:
+        raise ValueError(f"n_blocks must be an integer >= 2, got {n_blocks!r}")
+    if not math.isfinite(half_width) or half_width <= 0.0:
+        raise ValueError(f"half_width must be finite and > 0, got {half_width!r}")
+    return half_width * math.sqrt(n_blocks) / t_crit_95(n_blocks - 1)
+
+
+def blocks_needed_for_half_width(
+    sd: float, half_width: float, max_blocks: int = 10_000
+) -> int:
+    """Return the smallest integer B >= 2 such that a B-block 95% paired-t CI
+    at sample standard deviation `sd` has half-width <= half_width:
+      t_{0.975, B - 1} * sd / sqrt(B) <= half_width.
+
+    When sd == 0.0, returns 2 (minimum blocks for df >= 1).
+    """
+    if not math.isfinite(sd) or sd < 0.0:
+        raise ValueError(f"sd must be finite and >= 0, got {sd!r}")
+    if not math.isfinite(half_width) or half_width <= 0.0:
+        raise ValueError(f"half_width must be finite and > 0, got {half_width!r}")
+    if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 2:
+        raise ValueError(f"max_blocks must be an integer >= 2, got {max_blocks!r}")
+    if sd == 0.0:
+        return 2
+    for n_blocks in range(2, max_blocks + 1):
+        hw = t_crit_95(n_blocks - 1) * sd / math.sqrt(n_blocks)
+        if hw <= half_width:
+            return n_blocks
+    raise ValueError(
+        f"required blocks exceed max_blocks={max_blocks} for sd={sd}, half_width={half_width}"
+    )
+
+
 @dataclass(frozen=True)
 class AblationDecision:
     """Result of evaluating the Campaign A (#84) decision truth table."""
