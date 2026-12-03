@@ -47,6 +47,198 @@ T_BETA_80: dict[int, float] = {
 }
 
 
+def _betacf(a: float, b: float, x: float) -> float:
+    """Evaluate the continued fraction for the incomplete beta function.
+
+    Primary source: Abramowitz & Stegun (1964), eq. 26.5.8 (modified Lentz's
+    method). Pure function, no I/O, no global state.
+    """
+    max_iter = 200
+    eps = 3.0e-15
+    fpmin = 1.0e-300
+    qab = a + b
+    qap = a + 1.0
+    qam = a - 1.0
+    c = 1.0
+    d = 1.0 - qab * x / qap
+    if abs(d) < fpmin:
+        d = fpmin
+    d = 1.0 / d
+    h = d
+    for m in range(1, max_iter + 1):
+        m2 = 2 * m
+        aa = m * (b - m) * x / ((qam + m2) * (a + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        h *= d * c
+        aa = -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))
+        d = 1.0 + aa * d
+        if abs(d) < fpmin:
+            d = fpmin
+        c = 1.0 + aa / c
+        if abs(c) < fpmin:
+            c = fpmin
+        d = 1.0 / d
+        delta = d * c
+        h *= delta
+        if abs(delta - 1.0) < eps:
+            break
+    return h
+
+
+def _reg_inc_beta(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(
+        math.lgamma(a + b)
+        - math.lgamma(a)
+        - math.lgamma(b)
+        + a * math.log(x)
+        + b * math.log(1.0 - x)
+    )
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def t_crit_95(df: int) -> float:
+    """Return the two-sided 95% Student-t quantile t_{0.975, df} for any df >= 1.
+
+    Solves the exact two-tailed Student-t area I_{df / (df + t^2)}(df/2, 1/2) = 0.05
+    (Abramowitz & Stegun 1964, eq. 26.7.1 & Table 26.7) by monotone bisection.
+    """
+    if isinstance(df, bool) or not isinstance(df, int) or df < 1:
+        raise ValueError(f"df must be an integer >= 1, got {df!r}")
+    lo, hi = 0.0, 20.0
+    while _reg_inc_beta(df / 2.0, 0.5, df / (df + hi * hi)) > 0.05:
+        hi *= 2.0
+    for _ in range(100):
+        mid = 0.5 * (lo + hi)
+        if _reg_inc_beta(df / 2.0, 0.5, df / (df + mid * mid)) > 0.05:
+            lo = mid
+        else:
+            hi = mid
+    return 0.5 * (lo + hi)
+
+
+def max_sd_for_half_width(n_blocks: int, half_width: float) -> float:
+    """Return the maximum sample block-ratio SD s such that a centered B-block
+    95% paired-t CI has half-width <= half_width:
+      t_{0.975, B - 1} * s / sqrt(B) <= half_width  =>  s <= half_width * sqrt(B) / t_{0.975, B - 1}.
+    """
+    if isinstance(n_blocks, bool) or not isinstance(n_blocks, int) or n_blocks < 2:
+        raise ValueError(f"n_blocks must be an integer >= 2, got {n_blocks!r}")
+    if not math.isfinite(half_width) or half_width <= 0.0:
+        raise ValueError(f"half_width must be finite and > 0, got {half_width!r}")
+    return half_width * math.sqrt(n_blocks) / t_crit_95(n_blocks - 1)
+
+
+def blocks_needed_for_half_width(
+    sd: float, half_width: float, max_blocks: int = 10_000
+) -> int:
+    """Return the smallest integer B >= 2 such that a B-block 95% paired-t CI
+    at sample standard deviation `sd` has half-width <= half_width:
+      t_{0.975, B - 1} * sd / sqrt(B) <= half_width.
+
+    When sd == 0.0, returns 2 (minimum blocks for df >= 1).
+    """
+    if not math.isfinite(sd) or sd < 0.0:
+        raise ValueError(f"sd must be finite and >= 0, got {sd!r}")
+    if not math.isfinite(half_width) or half_width <= 0.0:
+        raise ValueError(f"half_width must be finite and > 0, got {half_width!r}")
+    if isinstance(max_blocks, bool) or not isinstance(max_blocks, int) or max_blocks < 2:
+        raise ValueError(f"max_blocks must be an integer >= 2, got {max_blocks!r}")
+    if sd == 0.0:
+        return 2
+    for n_blocks in range(2, max_blocks + 1):
+        hw = t_crit_95(n_blocks - 1) * sd / math.sqrt(n_blocks)
+        if hw <= half_width:
+            return n_blocks
+    raise ValueError(
+        f"required blocks exceed max_blocks={max_blocks} for sd={sd}, half_width={half_width}"
+    )
+
+
+V2_ARMS: tuple[str, ...] = ("main", "main_null", "arm_a", "arm_b", "arm_c")
+_V2_BASE_STRIDE2: tuple[int, ...] = (0, 2, 4, 1, 3)
+_V2_BASE_STRIDE1: tuple[int, ...] = (0, 1, 2, 3, 4)
+
+
+def aof_ablation_v2_arm_order(block: int, cell_idx: int) -> tuple[str, ...]:
+    """Return the deterministic 5-arm execution order for (block, cell_idx) in
+    Campaign A (#84) v2 cell-major interleaving (B = 8 blocks, 6 cells).
+
+    - Blocks 0..4 use cyclic shifts of stride-2 base (0, 2, 4, 1, 3) with
+      shift = (block + cell_idx) % 5 (each arm appears once in every position).
+    - Blocks 5..7 use cyclic shifts of stride-1 base (0, 1, 2, 3, 4) with
+      shift = ((block - 5) + cell_idx) % 5 (each arm hits 3 distinct positions).
+
+    Across 8 blocks per cell, every arm appears in every position 1 or 2 times;
+    across all 48 (block, cell) slots, every arm appears in every position 9 or
+    10 times, and |pos(main_null) - pos(main)| matches |pos(arm_c) - pos(main)|
+    with counts {1: 14, 2: 18, 3: 12, 4: 4}.
+    """
+    if isinstance(block, bool) or not isinstance(block, int) or not (0 <= block < 8):
+        raise ValueError(f"block must be an integer in 0..7, got {block!r}")
+    if (
+        isinstance(cell_idx, bool)
+        or not isinstance(cell_idx, int)
+        or not (0 <= cell_idx < 6)
+    ):
+        raise ValueError(f"cell_idx must be an integer in 0..5, got {cell_idx!r}")
+    if block < 5:
+        base = _V2_BASE_STRIDE2
+        shift = (block + cell_idx) % 5
+    else:
+        base = _V2_BASE_STRIDE1
+        shift = ((block - 5) + cell_idx) % 5
+    return tuple(V2_ARMS[base[(i + shift) % 5]] for i in range(5))
+
+
+def replicate_noise_ratio_sd(within_block_cv: float, reps_per_block: int) -> float:
+    """Return the delta-method paired block-ratio SD floor from within-block
+    replicate noise alone:
+      sd_floor = within_block_cv * sqrt(2 / reps_per_block).
+
+    Each arm's block mean over r replicates has relative SE cv / sqrt(r), so
+    the ratio of two independent block means has relative SD sqrt(2) * cv / sqrt(r).
+    """
+    if not math.isfinite(within_block_cv) or within_block_cv < 0.0:
+        raise ValueError(
+            f"within_block_cv must be finite and >= 0, got {within_block_cv!r}"
+        )
+    if (
+        isinstance(reps_per_block, bool)
+        or not isinstance(reps_per_block, int)
+        or reps_per_block < 1
+    ):
+        raise ValueError(
+            f"reps_per_block must be an integer >= 1, got {reps_per_block!r}"
+        )
+    return within_block_cv * math.sqrt(2.0 / reps_per_block)
+
+
+def residual_drift_headroom_sd(target_sd: float, floor_sd: float) -> float:
+    """Return the remaining orthogonal inter-arm drift SD budget under a total
+    paired-SD target:
+      sd_drift = sqrt(max(0, target_sd^2 - floor_sd^2)).
+    """
+    if not math.isfinite(target_sd) or target_sd < 0.0:
+        raise ValueError(f"target_sd must be finite and >= 0, got {target_sd!r}")
+    if not math.isfinite(floor_sd) or floor_sd < 0.0:
+        raise ValueError(f"floor_sd must be finite and >= 0, got {floor_sd!r}")
+    rem = target_sd * target_sd - floor_sd * floor_sd
+    return math.sqrt(rem) if rem > 0.0 else 0.0
+
+
 @dataclass(frozen=True)
 class AblationDecision:
     """Result of evaluating the Campaign A (#84) decision truth table."""
