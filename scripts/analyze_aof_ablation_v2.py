@@ -4,8 +4,8 @@
 Reads raw per-block JSON artifacts produced by scripts/bench_aof_ablation_v2.sh
 plus logs/host_snapshots.jsonl, validates completeness, replicate count,
 error_replies == 0, checksum parity (on comparable cells), mid-window host
-snapshot timing (offset from pre within [0.10, 0.90] of the [pre, post] cell
-span), and per-cell main_null equivalence [0.96, 1.04].
+snapshot timing (mid exists, mid_offset_s >= mid_delay_s, post - mid >= 1.0 s,
+and client_alive == true), and per-cell main_null equivalence [0.96, 1.04].
 
 Computes primary 8-block paired-t 95% CIs (df = 7) plus descriptive BCa 95%
 bootstrap CIs (2,000 resamples, seed 42), ingests provenance metadata, forces
@@ -39,10 +39,12 @@ LOCKED_ARMS: dict[str, str] = aa_v1.LOCKED_ARMS
 REQUIRED_BINARY_SHA_KEYS: tuple[str, ...] = aa_v1.REQUIRED_BINARY_SHA_KEYS
 DISTINCT_SERVER_SHA_KEYS: tuple[str, ...] = aa_v1.DISTINCT_SERVER_SHA_KEYS
 
-# Mid-window host-snapshot coverage bounds: mid must fall strictly inside
-# [MIN_MID_FRACTION, MAX_MID_FRACTION] of the [pre, post] cell span.
-MIN_MID_FRACTION: float = 0.10
-MAX_MID_FRACTION: float = 0.90
+# Direct in-window mid-snapshot timing bounds:
+#   - mid_offset_s >= min_mid_offset_s (default: locked mid_delay_s = 15.0 s)
+#   - post_ts - mid_ts >= MIN_POST_MARGIN_S (1.0 s)
+#   - mid record carries client_alive == True
+# mid_fraction (mid_offset_s / cell_span_s) is recorded descriptively only.
+MIN_POST_MARGIN_S: float = 1.0
 
 # Ratified v2 parameters (results/phase4/aof_ablation_v2_prereg.md).
 LOCKED_PARAMS_V2: dict[str, int | str] = {
@@ -93,26 +95,30 @@ def check_mid_snapshot_timing(
     blocks: int,
     cells: tuple[str, ...] = CELLS,
     arms: tuple[str, ...] = ARMS,
-    min_fraction: float = MIN_MID_FRACTION,
-    max_fraction: float = MAX_MID_FRACTION,
+    min_mid_offset_s: float = float(LOCKED_PARAMS_V2["mid_delay_s"]),
+    min_post_margin_s: float = MIN_POST_MARGIN_S,
     load_error: str | None = None,
 ) -> dict[str, Any]:
     """Verify every accepted (arm, block, cell) run recorded pre, mid, post
-    timestamps with mid inside [min_fraction, max_fraction] of the cell span.
+    timestamps with mid inside the timed window:
+      - mid_offset_s = mid_ts - pre_ts >= min_mid_offset_s
+      - post_margin_s = post_ts - mid_ts >= min_post_margin_s
+      - client_alive is True on the mid snapshot record.
 
-    When a block is discarded and retried, snapshots for that (arm, block, cell)
-    appear multiple times in chronological order; the last recorded attempt is
-    evaluated (matching the accepted raw/ JSON on disk).
+    mid_fraction (mid_offset_s / cell_span_s) is reported descriptively only
+    and never gates PASS/UNRUN. When a block is discarded and retried, the last
+    chronological attempt per (arm, block, cell) is evaluated.
     """
     if load_error is not None:
         return {
             "ok": False,
             "expected_runs": blocks * len(cells) * len(arms),
             "checked_runs": 0,
-            "min_fraction_required": min_fraction,
-            "max_fraction_required": max_fraction,
+            "min_mid_offset_s_required": min_mid_offset_s,
+            "min_post_margin_s_required": min_post_margin_s,
             "min_mid_offset_s": None,
             "max_mid_offset_s": None,
+            "min_post_margin_s": None,
             "min_cell_span_s": None,
             "max_cell_span_s": None,
             "min_mid_fraction": None,
@@ -125,10 +131,11 @@ def check_mid_snapshot_timing(
             "ok": False,
             "expected_runs": blocks * len(cells) * len(arms),
             "checked_runs": 0,
-            "min_fraction_required": min_fraction,
-            "max_fraction_required": max_fraction,
+            "min_mid_offset_s_required": min_mid_offset_s,
+            "min_post_margin_s_required": min_post_margin_s,
             "min_mid_offset_s": None,
             "max_mid_offset_s": None,
+            "min_post_margin_s": None,
             "min_cell_span_s": None,
             "max_cell_span_s": None,
             "min_mid_fraction": None,
@@ -139,7 +146,7 @@ def check_mid_snapshot_timing(
 
     # Group chronological attempts per (arm, block, cell): each "pre" starts a
     # fresh attempt so an earlier discarded block's mid/post never mixes with a retry.
-    attempts: dict[tuple[str, int, str], dict[str, float]] = {}
+    attempts: dict[tuple[str, int, str], dict[str, Any]] = {}
     violations: list[str] = []
     for rec in snapshots:
         label = rec.get("label")
@@ -157,11 +164,16 @@ def check_mid_snapshot_timing(
         ts_f = float(ts)
         if phase == "pre":
             attempts[key] = {"pre": ts_f}
+        elif phase == "mid":
+            entry = attempts.setdefault(key, {})
+            entry["mid"] = ts_f
+            entry["client_alive"] = rec.get("client_alive")
         else:
             attempts.setdefault(key, {})[phase] = ts_f
 
-    runs_out: dict[str, dict[str, float]] = {}
+    runs_out: dict[str, dict[str, Any]] = {}
     offsets: list[float] = []
+    margins: list[float] = []
     spans: list[float] = []
     fractions: list[float] = []
 
@@ -177,35 +189,50 @@ def check_mid_snapshot_timing(
                 if missing:
                     violations.append(f"{run_id}: missing snapshot phase(s): {','.join(missing)}")
                     continue
-                pre_ts, mid_ts, post_ts = rec_map["pre"], rec_map["mid"], rec_map["post"]
+                pre_ts = float(rec_map["pre"])
+                mid_ts = float(rec_map["mid"])
+                post_ts = float(rec_map["post"])
+                client_alive = rec_map.get("client_alive")
                 span = post_ts - pre_ts
                 offset = mid_ts - pre_ts
+                post_margin = post_ts - mid_ts
                 if span <= 0.0:
                     violations.append(f"{run_id}: non-positive cell_span_s={span:.6f}")
                     continue
                 frac = offset / span
                 runs_out[run_id] = {
                     "mid_offset_s": offset,
+                    "post_margin_s": post_margin,
                     "cell_span_s": span,
+                    "client_alive": client_alive,
                     "mid_fraction": frac,
                 }
                 offsets.append(offset)
+                margins.append(post_margin)
                 spans.append(span)
                 fractions.append(frac)
-                if frac < min_fraction or frac > max_fraction:
+                if client_alive is not True:
                     violations.append(
-                        f"{run_id}: mid_offset_s={offset:.3f}s of cell_span_s={span:.3f}s "
-                        f"(fraction={frac:.4f} outside [{min_fraction:.2f}, {max_fraction:.2f}])"
+                        f"{run_id}: client_alive={client_alive!r} at mid snapshot (expected True)"
+                    )
+                if offset < min_mid_offset_s:
+                    violations.append(
+                        f"{run_id}: mid_offset_s={offset:.3f}s < required {min_mid_offset_s:.3f}s"
+                    )
+                if post_margin < min_post_margin_s:
+                    violations.append(
+                        f"{run_id}: post_margin_s={post_margin:.3f}s < required {min_post_margin_s:.3f}s"
                     )
 
     return {
         "ok": len(violations) == 0,
         "expected_runs": blocks * len(cells) * len(arms),
         "checked_runs": len(runs_out),
-        "min_fraction_required": min_fraction,
-        "max_fraction_required": max_fraction,
+        "min_mid_offset_s_required": min_mid_offset_s,
+        "min_post_margin_s_required": min_post_margin_s,
         "min_mid_offset_s": min(offsets) if offsets else None,
         "max_mid_offset_s": max(offsets) if offsets else None,
+        "min_post_margin_s": min(margins) if margins else None,
         "min_cell_span_s": min(spans) if spans else None,
         "max_cell_span_s": max(spans) if spans else None,
         "min_mid_fraction": min(fractions) if fractions else None,
@@ -387,9 +414,23 @@ def analyze_campaign_v2(
             "stats": stats,
         }
 
+    min_mid_offset = float(LOCKED_PARAMS_V2["mid_delay_s"])
+    if isinstance(meta, dict):
+        meta_params = meta.get("parameters")
+        if isinstance(meta_params, dict):
+            raw_delay = meta_params.get("mid_delay_s")
+            if (
+                isinstance(raw_delay, (int, float))
+                and not isinstance(raw_delay, bool)
+                and math.isfinite(float(raw_delay))
+                and float(raw_delay) > 0.0
+            ):
+                min_mid_offset = float(raw_delay)
+
     mid_timing = check_mid_snapshot_timing(
         snapshots=snapshots,
         blocks=blocks,
+        min_mid_offset_s=min_mid_offset,
         load_error=snapshots_error,
     )
 

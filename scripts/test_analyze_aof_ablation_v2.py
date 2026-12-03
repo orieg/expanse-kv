@@ -43,6 +43,7 @@ def _make_snapshots(
     cell_span_s: float = 45.0,
     override_run: tuple[str, int, str, float, float] | None = None,
     omit_mid_run: tuple[str, int, str] | None = None,
+    client_alive_override: tuple[str, int, str, bool | None] | None = None,
 ) -> list[dict[str, Any]]:
     """Build chronological pre/mid/post host_snapshots records for all runs."""
     snaps: list[dict[str, Any]] = []
@@ -58,13 +59,21 @@ def _make_snapshots(
                     {"ts": t0, "label": f"{arm}_b{b}_{cell}_pre", "clean": True}
                 )
                 if omit_mid_run != (arm, b, cell):
-                    snaps.append(
-                        {
-                            "ts": t0 + off,
-                            "label": f"{arm}_b{b}_{cell}_mid",
-                            "clean": True,
-                        }
-                    )
+                    mid_rec: dict[str, Any] = {
+                        "ts": t0 + off,
+                        "label": f"{arm}_b{b}_{cell}_mid",
+                        "clean": True,
+                        "client_alive": True,
+                    }
+                    if (
+                        client_alive_override is not None
+                        and client_alive_override[:3] == (arm, b, cell)
+                    ):
+                        if client_alive_override[3] is None:
+                            del mid_rec["client_alive"]
+                        else:
+                            mid_rec["client_alive"] = client_alive_override[3]
+                    snaps.append(mid_rec)
                 snaps.append(
                     {"ts": t0 + span, "label": f"{arm}_b{b}_{cell}_post", "clean": True}
                 )
@@ -166,7 +175,7 @@ class AnalyzeAofAblationV2Tests(unittest.TestCase):
     def test_v2_mid_snapshot_check_fails_on_0_9s_of_45s_and_passes_inside_window(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             _write_synthetic_campaign(tmp, {}, blocks=8, reps_per_block=5)
-            # Fail case (motivating v1 defect): mid at 0.9 s of a 45 s cell (fraction = 0.02 < 0.10).
+            # Fail case (motivating v1 defect): mid at 0.9 s of a 45 s cell (< 15.0 s).
             bad_snaps = _make_snapshots(
                 blocks=8,
                 mid_offset_s=15.0,
@@ -200,13 +209,119 @@ class AnalyzeAofAblationV2Tests(unittest.TestCase):
             self.assertEqual(rep_miss["status"], "UNRUN")
             self.assertEqual(rep_miss["decision"]["case_id"], 0)
 
-            # Pass case: all runs have mid at 15.0 s of a 45.0 s cell (fraction = 0.333 in [0.10, 0.90]).
+            # mid after post -> fails closed UNRUN.
+            after_post_snaps = _make_snapshots(
+                blocks=8,
+                override_run=("arm_b", 1, "rw50_p1_no", 46.0, 45.0),
+            )
+            rep_after = aa2.analyze_campaign_v2(
+                tmp,
+                blocks=8,
+                reps_per_block=5,
+                meta=_locked_meta_v2(),
+                snapshots=after_post_snaps,
+            )
+            self.assertEqual(rep_after["status"], "UNRUN")
+            self.assertEqual(rep_after["decision"]["case_id"], 0)
+
+            # mid within 1.0 s margin of post (44.5 s of 45.0 s) -> fails closed UNRUN.
+            near_post_snaps = _make_snapshots(
+                blocks=8,
+                override_run=("arm_b", 1, "rw50_p1_no", 44.5, 45.0),
+            )
+            rep_near = aa2.analyze_campaign_v2(
+                tmp,
+                blocks=8,
+                reps_per_block=5,
+                meta=_locked_meta_v2(),
+                snapshots=near_post_snaps,
+            )
+            self.assertEqual(rep_near["status"], "UNRUN")
+            self.assertEqual(rep_near["decision"]["case_id"], 0)
+
+            # client_alive=False at mid -> fails closed UNRUN.
+            dead_cli_snaps = _make_snapshots(
+                blocks=8,
+                client_alive_override=("arm_a", 3, "rw50_p1_everysec", False),
+            )
+            rep_dead = aa2.analyze_campaign_v2(
+                tmp,
+                blocks=8,
+                reps_per_block=5,
+                meta=_locked_meta_v2(),
+                snapshots=dead_cli_snaps,
+            )
+            self.assertEqual(rep_dead["status"], "UNRUN")
+            self.assertEqual(rep_dead["decision"]["case_id"], 0)
+
+            # client_alive missing at mid -> fails closed UNRUN.
+            missing_alive_snaps = _make_snapshots(
+                blocks=8,
+                client_alive_override=("arm_a", 3, "rw50_p1_everysec", None),
+            )
+            rep_no_alive = aa2.analyze_campaign_v2(
+                tmp,
+                blocks=8,
+                reps_per_block=5,
+                meta=_locked_meta_v2(),
+                snapshots=missing_alive_snaps,
+            )
+            self.assertEqual(rep_no_alive["status"], "UNRUN")
+            self.assertEqual(rep_no_alive["decision"]["case_id"], 0)
+
+            # Pass case (motivating defect fix): long mix16 cell with span 180.0 s
+            # and mid at 15.0 s (fraction 0.0833 < 0.10, which failed on 3eb4cbc).
+            long_180_snaps = _make_snapshots(
+                blocks=8,
+                mid_offset_s=15.0,
+                cell_span_s=45.0,
+                override_run=("arm_c", 1, "rw50_mix16_p16_everysec", 15.0, 180.0),
+            )
+            rep_180 = aa2.analyze_campaign_v2(
+                tmp,
+                blocks=8,
+                reps_per_block=5,
+                meta=_locked_meta_v2(),
+                snapshots=long_180_snaps,
+            )
+            self.assertEqual(rep_180["status"], "COMPLETE")
+            self.assertTrue(rep_180["mid_snapshot_timing"]["ok"])
+            self.assertAlmostEqual(
+                rep_180["mid_snapshot_timing"]["runs"]["arm_c_b1_rw50_mix16_p16_everysec"][
+                    "mid_fraction"
+                ],
+                15.0 / 180.0,
+                delta=1e-9,
+            )
+
+            # Pass case: v1 max observed mix16 span 136.1 s with mid at 15.0 s.
+            long_136_snaps = _make_snapshots(
+                blocks=8,
+                mid_offset_s=15.0,
+                cell_span_s=45.0,
+                override_run=("arm_b", 1, "rw50_mix16_p16_everysec", 15.0, 136.1),
+            )
+            rep_136 = aa2.analyze_campaign_v2(
+                tmp,
+                blocks=8,
+                reps_per_block=5,
+                meta=_locked_meta_v2(),
+                snapshots=long_136_snaps,
+            )
+            self.assertEqual(rep_136["status"], "COMPLETE")
+            self.assertTrue(rep_136["mid_snapshot_timing"]["ok"])
+
+            # Pass case: all runs have mid at 15.0 s of a 45.0 s cell, with an earlier
+            # discarded block 0 attempt that had a bad mid offset (accepted attempt governs).
             good_snaps = _make_snapshots(blocks=8, mid_offset_s=15.0, cell_span_s=45.0)
-            # Prepend an earlier discarded attempt for block 0 with a bad mid offset;
-            # the accepted second attempt must govern and pass.
             discarded_attempt = [
                 {"ts": 1_799_000_000.0, "label": "main_b0_rw50_p16_everysec_pre", "clean": True},
-                {"ts": 1_799_000_000.9, "label": "main_b0_rw50_p16_everysec_mid", "clean": False},
+                {
+                    "ts": 1_799_000_000.9,
+                    "label": "main_b0_rw50_p16_everysec_mid",
+                    "clean": False,
+                    "client_alive": False,
+                },
                 {"ts": 1_799_000_045.0, "label": "main_b0_rw50_p16_everysec_post", "clean": True},
             ]
             rep_pass = aa2.analyze_campaign_v2(

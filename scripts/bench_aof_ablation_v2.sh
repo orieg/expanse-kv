@@ -338,6 +338,7 @@ pin_cmd() {
 snapshot_host() {
   local label="$1"
   local ignore_pids="${2:-}"
+  local client_alive="${3:-}"
   local load_now free_now freq_khz gov top_tmp top_rc py_rc
   load_now="$(awk '{print $1}' /proc/loadavg)"
   free_now="$(check_free_gib)"
@@ -348,9 +349,9 @@ snapshot_host() {
   LC_ALL=C top -bn2 -d 0.2 >"$top_tmp" 2>/dev/null || top_rc=$?
   py_rc=0
   python3 - "$label" "$load_now" "$free_now" "$MIN_FREE_GIB" "$freq_khz" "$gov" \
-    "$ignore_pids" "$$" "$ART_DIR/logs/host_snapshots.jsonl" "$top_tmp" "$top_rc" <<'PY' || py_rc=$?
+    "$ignore_pids" "$$" "$ART_DIR/logs/host_snapshots.jsonl" "$top_tmp" "$top_rc" "$client_alive" <<'PY' || py_rc=$?
 import json, math, os, sys, time
-label, load_now, free_now, min_free, freq_khz, gov, ignore_s, self_pid_s, out_path, top_path, top_rc_s = sys.argv[1:]
+label, load_now, free_now, min_free, freq_khz, gov, ignore_s, self_pid_s, out_path, top_path, top_rc_s, client_alive_s = sys.argv[1:]
 ignore = {int(self_pid_s), os.getpid(), os.getppid()}
 for tok in ignore_s.split(","):
     tok = tok.strip()
@@ -433,6 +434,8 @@ rec = {
     "clean": dirty_reason is None,
     "dirty_reason": dirty_reason,
 }
+if client_alive_s in ("true", "false"):
+    rec["client_alive"] = client_alive_s == "true"
 with open(out_path, "a", encoding="utf-8") as f:
     f.write(json.dumps(rec) + "\n")
 if dirty_reason is not None:
@@ -537,7 +540,8 @@ run_one_cell() {
   local cli_pid=$!
 
   # Wait MID_DELAY_S seconds into the timed window (checking every 1s so short
-  # scratch runs do not stall), then capture the mid-window host snapshot.
+  # scratch runs do not stall), then capture the mid-window host snapshot and
+  # record whether the client process was alive when mid was taken.
   local waited=0
   while [[ "$waited" -lt "$MID_DELAY_S" ]]; do
     if ! kill -0 "$cli_pid" 2>/dev/null; then
@@ -547,7 +551,11 @@ run_one_cell() {
     waited=$((waited + 1))
   done
   if kill -0 "$cli_pid" 2>/dev/null; then
-    if ! snapshot_host "${arm}_b${blk}_${cell_name}_mid" "${SERVER_PID},${cli_pid}"; then
+    if ! snapshot_host "${arm}_b${blk}_${cell_name}_mid" "${SERVER_PID},${cli_pid}" "true"; then
+      dirty=1
+    fi
+  else
+    if ! snapshot_host "${arm}_b${blk}_${cell_name}_mid" "$SERVER_PID" "false"; then
       dirty=1
     fi
   fi
@@ -666,6 +674,41 @@ snap_summary = {
     "min_free_gib": min((s["free_gib"] for s in snaps), default=None),
 }
 
+# Record per-run mid-snapshot offset from pre and client liveness in run metadata.
+import re as _re
+_lbl_re = _re.compile(r"^([a-z_]+)_b(\d+)_([a-z0-9_]+)_(pre|mid|post)$")
+_attempts = {}
+for s in snaps:
+    lbl = s.get("label")
+    ts = s.get("ts")
+    if not isinstance(lbl, str) or not isinstance(ts, (int, float)):
+        continue
+    m = _lbl_re.match(lbl)
+    if not m:
+        continue
+    run_id = f"{m.group(1)}_b{m.group(2)}_{m.group(3)}"
+    phase = m.group(4)
+    if phase == "pre":
+        _attempts[run_id] = {"pre": float(ts)}
+    elif phase == "mid":
+        e = _attempts.setdefault(run_id, {})
+        e["mid"] = float(ts)
+        e["client_alive"] = s.get("client_alive")
+    else:
+        _attempts.setdefault(run_id, {})[phase] = float(ts)
+
+mid_snapshots_meta = {}
+for run_id, e in sorted(_attempts.items()):
+    pre_ts = e.get("pre")
+    mid_ts = e.get("mid")
+    post_ts = e.get("post")
+    mid_snapshots_meta[run_id] = {
+        "mid_offset_s": (mid_ts - pre_ts) if (pre_ts is not None and mid_ts is not None) else None,
+        "cell_span_s": (post_ts - pre_ts) if (pre_ts is not None and post_ts is not None) else None,
+        "post_margin_s": (post_ts - mid_ts) if (post_ts is not None and mid_ts is not None) else None,
+        "client_alive": e.get("client_alive"),
+    }
+
 meta = {
     "hardware": {
         "cpu_model": cpu_model,
@@ -707,6 +750,7 @@ meta = {
     "discards": int(discards_s),
     "max_discards": int(max_discards_s),
     "host_snapshots_summary": snap_summary,
+    "mid_snapshots": mid_snapshots_meta,
 }
 with open(out_path, "w", encoding="utf-8") as f:
     json.dump(meta, f, indent=2)
