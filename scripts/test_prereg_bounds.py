@@ -92,6 +92,24 @@ class PreregBoundsTests(unittest.TestCase):
             pb.blocks_needed_for_half_width(0.05, 0.0)
         with self.assertRaises(ValueError):
             pb.blocks_needed_for_half_width(0.5, 0.01, max_blocks=5)
+        with self.assertRaises(ValueError):
+            pb.aof_ablation_v2_arm_order(-1, 0)
+        with self.assertRaises(ValueError):
+            pb.aof_ablation_v2_arm_order(8, 0)
+        with self.assertRaises(ValueError):
+            pb.aof_ablation_v2_arm_order(0, 6)
+        with self.assertRaises(ValueError):
+            pb.aof_ablation_v2_arm_order(True, 0)
+        with self.assertRaises(ValueError):
+            pb.replicate_noise_ratio_sd(-0.01, 3)
+        with self.assertRaises(ValueError):
+            pb.replicate_noise_ratio_sd(0.02, 0)
+        with self.assertRaises(ValueError):
+            pb.replicate_noise_ratio_sd(0.02, True)
+        with self.assertRaises(ValueError):
+            pb.residual_drift_headroom_sd(-0.01, 0.01)
+        with self.assertRaises(ValueError):
+            pb.residual_drift_headroom_sd(0.02, -0.01)
 
     def test_t_crit_95_pinned_to_published_table_values(self) -> None:
         # Published two-sided 95% Student-t quantiles (Abramowitz & Stegun 1964, Table 26.7).
@@ -137,6 +155,71 @@ class PreregBoundsTests(unittest.TestCase):
         self.assertEqual(pb.blocks_needed_for_half_width(0.075405, 0.04), 17)
         self.assertEqual(pb.blocks_needed_for_half_width(0.086298, 0.04), 21)
         self.assertEqual(pb.blocks_needed_for_half_width(0.0, 0.04), 2)
+
+    def test_aof_ablation_v2_arm_order_pinned_orders_positions_and_gaps(self) -> None:
+        # Pinned exact orders for representative (block, cell_idx) pairs.
+        self.assertEqual(
+            pb.aof_ablation_v2_arm_order(0, 0),
+            ("main", "arm_a", "arm_c", "main_null", "arm_b"),
+        )
+        self.assertEqual(
+            pb.aof_ablation_v2_arm_order(1, 2),
+            ("main_null", "arm_b", "main", "arm_a", "arm_c"),
+        )
+        self.assertEqual(
+            pb.aof_ablation_v2_arm_order(5, 0),
+            ("main", "main_null", "arm_a", "arm_b", "arm_c"),
+        )
+        self.assertEqual(
+            pb.aof_ablation_v2_arm_order(7, 5),
+            ("arm_a", "arm_b", "arm_c", "main", "main_null"),
+        )
+
+        # Position counts across all 48 (block, cell) slots and per-cell balance.
+        overall_pos = {arm: [0] * 5 for arm in pb.V2_ARMS}
+        mn_gaps: dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0}
+        mc_gaps: dict[int, int] = {1: 0, 2: 0, 3: 0, 4: 0}
+        main_before_null = 0
+        for cell_idx in range(6):
+            cell_pos = {arm: [0] * 5 for arm in pb.V2_ARMS}
+            for block in range(8):
+                order = pb.aof_ablation_v2_arm_order(block, cell_idx)
+                self.assertEqual(len(order), 5)
+                self.assertEqual(set(order), set(pb.V2_ARMS))
+                for pos, arm in enumerate(order):
+                    cell_pos[arm][pos] += 1
+                    overall_pos[arm][pos] += 1
+                pm = order.index("main")
+                pn = order.index("main_null")
+                pc = order.index("arm_c")
+                mn_gaps[abs(pn - pm)] += 1
+                mc_gaps[abs(pc - pm)] += 1
+                if pm < pn:
+                    main_before_null += 1
+            for arm in pb.V2_ARMS:
+                self.assertEqual(sorted(cell_pos[arm]), [1, 1, 2, 2, 2])
+
+        for arm in pb.V2_ARMS:
+            self.assertEqual(sorted(overall_pos[arm]), [9, 9, 10, 10, 10])
+        self.assertEqual(mn_gaps, {1: 14, 2: 18, 3: 12, 4: 4})
+        self.assertEqual(mc_gaps, {1: 14, 2: 18, 3: 12, 4: 4})
+        self.assertEqual(main_before_null, 26)
+
+    def test_replicate_noise_ratio_sd_and_drift_headroom_pinned(self) -> None:
+        # Pinned to v1 governing-cell rw50_p16_everysec median within-block CV (0.02075).
+        f3 = pb.replicate_noise_ratio_sd(0.02075, 3)
+        f5 = pb.replicate_noise_ratio_sd(0.02075, 5)
+        self.assertAlmostEqual(f3, 0.0169423065, delta=1e-8)
+        self.assertAlmostEqual(f5, 0.0131234523, delta=1e-8)
+        self.assertAlmostEqual(
+            pb.residual_drift_headroom_sd(0.020, f3), 0.0106281819, delta=1e-8
+        )
+        self.assertAlmostEqual(
+            pb.residual_drift_headroom_sd(0.020, f5), 0.0150922165, delta=1e-8
+        )
+        # When floor >= target, drift headroom saturates cleanly at 0.0.
+        self.assertEqual(pb.residual_drift_headroom_sd(0.015, 0.020), 0.0)
+        self.assertEqual(pb.replicate_noise_ratio_sd(0.0, 5), 0.0)
 
     def test_decide_aof_ablation_case_0_unrun_and_invalid_null(self) -> None:
         cases: list[tuple[pb.CellHealth, pb.CellHealth, int]] = [

@@ -167,6 +167,78 @@ def blocks_needed_for_half_width(
     )
 
 
+V2_ARMS: tuple[str, ...] = ("main", "main_null", "arm_a", "arm_b", "arm_c")
+_V2_BASE_STRIDE2: tuple[int, ...] = (0, 2, 4, 1, 3)
+_V2_BASE_STRIDE1: tuple[int, ...] = (0, 1, 2, 3, 4)
+
+
+def aof_ablation_v2_arm_order(block: int, cell_idx: int) -> tuple[str, ...]:
+    """Return the deterministic 5-arm execution order for (block, cell_idx) in
+    Campaign A (#84) v2 cell-major interleaving (B = 8 blocks, 6 cells).
+
+    - Blocks 0..4 use cyclic shifts of stride-2 base (0, 2, 4, 1, 3) with
+      shift = (block + cell_idx) % 5 (each arm appears once in every position).
+    - Blocks 5..7 use cyclic shifts of stride-1 base (0, 1, 2, 3, 4) with
+      shift = ((block - 5) + cell_idx) % 5 (each arm hits 3 distinct positions).
+
+    Across 8 blocks per cell, every arm appears in every position 1 or 2 times;
+    across all 48 (block, cell) slots, every arm appears in every position 9 or
+    10 times, and |pos(main_null) - pos(main)| matches |pos(arm_c) - pos(main)|
+    with counts {1: 14, 2: 18, 3: 12, 4: 4}.
+    """
+    if isinstance(block, bool) or not isinstance(block, int) or not (0 <= block < 8):
+        raise ValueError(f"block must be an integer in 0..7, got {block!r}")
+    if (
+        isinstance(cell_idx, bool)
+        or not isinstance(cell_idx, int)
+        or not (0 <= cell_idx < 6)
+    ):
+        raise ValueError(f"cell_idx must be an integer in 0..5, got {cell_idx!r}")
+    if block < 5:
+        base = _V2_BASE_STRIDE2
+        shift = (block + cell_idx) % 5
+    else:
+        base = _V2_BASE_STRIDE1
+        shift = ((block - 5) + cell_idx) % 5
+    return tuple(V2_ARMS[base[(i + shift) % 5]] for i in range(5))
+
+
+def replicate_noise_ratio_sd(within_block_cv: float, reps_per_block: int) -> float:
+    """Return the delta-method paired block-ratio SD floor from within-block
+    replicate noise alone:
+      sd_floor = within_block_cv * sqrt(2 / reps_per_block).
+
+    Each arm's block mean over r replicates has relative SE cv / sqrt(r), so
+    the ratio of two independent block means has relative SD sqrt(2) * cv / sqrt(r).
+    """
+    if not math.isfinite(within_block_cv) or within_block_cv < 0.0:
+        raise ValueError(
+            f"within_block_cv must be finite and >= 0, got {within_block_cv!r}"
+        )
+    if (
+        isinstance(reps_per_block, bool)
+        or not isinstance(reps_per_block, int)
+        or reps_per_block < 1
+    ):
+        raise ValueError(
+            f"reps_per_block must be an integer >= 1, got {reps_per_block!r}"
+        )
+    return within_block_cv * math.sqrt(2.0 / reps_per_block)
+
+
+def residual_drift_headroom_sd(target_sd: float, floor_sd: float) -> float:
+    """Return the remaining orthogonal inter-arm drift SD budget under a total
+    paired-SD target:
+      sd_drift = sqrt(max(0, target_sd^2 - floor_sd^2)).
+    """
+    if not math.isfinite(target_sd) or target_sd < 0.0:
+        raise ValueError(f"target_sd must be finite and >= 0, got {target_sd!r}")
+    if not math.isfinite(floor_sd) or floor_sd < 0.0:
+        raise ValueError(f"floor_sd must be finite and >= 0, got {floor_sd!r}")
+    rem = target_sd * target_sd - floor_sd * floor_sd
+    return math.sqrt(rem) if rem > 0.0 else 0.0
+
+
 @dataclass(frozen=True)
 class AblationDecision:
     """Result of evaluating the Campaign A (#84) decision truth table."""
