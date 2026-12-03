@@ -1,6 +1,6 @@
-# DRAFT Pre-Registration (v2): `#84` AOF Page-Cache Flush Ablation vs `main` (`6ccbb2a`)
+# Pre-Registration (v2): `#84` AOF Page-Cache Flush Ablation vs `main` (`6ccbb2a`)
 
-**Status:** `DRAFT` — **not locked, not ratified** (`AGENTS.md` §5, §8.7, §8.8). No benchmark run, runner edit, or AWS launch is authorized by this document until the owner explicitly ratifies the design.  
+**Status:** `RATIFIED` (owner decision `2026-12-03`, `reps_per_block = 5`), **NOT LOCKED** (`AGENTS.md` §5, §8.7, §8.8): locking happens only after the implementation PR in §5 merges and the dry-run shows the locked parameters. No benchmark run or AWS launch is authorized without separate owner approval.  
 **Novelty tier:** `Engineering` (ablation isolating the reply-path `write(2)`, Option B reader-flush, and `target = max(max_seq, buffered)` cost components of per-batch page-cache flushing against `main` `6ccbb2a`).  
 **Step 0 bounds & design-sizing code:** [`scripts/prereg_bounds.py`](../../scripts/prereg_bounds.py) + reference-pinned tests [`scripts/test_prereg_bounds.py`](../../scripts/test_prereg_bounds.py) (`14/14` passing, including published Abramowitz & Stegun Table 26.7 Student-$t$ quantile pins, a discriminating `t`-vs-`z` boundary test, pinned v2 schedule balance/gap tests, and replicate-noise floor tests).
 
@@ -66,9 +66,9 @@ Every numeric requirement below is returned directly by `scripts/prereg_bounds.p
 
 ---
 
-## 3. Recommended Design (Subject to Owner Ratification)
+## 3. Ratified Design (`B = 8`, `reps_per_block = 5`)
 
-**Recommendation: Option (b) — Cell-major interleaving with `B = 8` blocks on the approved `c7a.4xlarge` launch template, recommending `reps_per_block = 5` (with `reps_per_block` ∈ `{3, 5}` marked as the owner's choice at ratification).**
+**Ratified design: Option (b) — Cell-major interleaving with `B = 8` blocks × `reps_per_block = 5` (`n = 40` replicates per arm/cell, `1,200` replicate measurements, `2.0×` v1 measured ops, seeds `100..139`) on the approved `c7a.4xlarge` launch template.**
 
 ### 3.1 Deterministic Arm-Order Schedule (`scripts/prereg_bounds.py::aof_ablation_v2_arm_order`)
 
@@ -98,11 +98,11 @@ With `reps_per_block = r`, the delta-method paired block-ratio SD floor from wit
 - **Run size relative to v1 (`600` replicate measurements, `120` cell-arm runs; ops/rep unchanged from v1):**
   - `r = 3`: `8 × 6 × 5 × 3 = 720` replicate measurements (`240` cell-arm runs, `n = 24` per arm/cell, **`1.2×`** v1 measured ops).
   - `r = 5`: `8 × 6 × 5 × 5 = 1,200` replicate measurements (`240` cell-arm runs, `n = 40` per arm/cell, **`2.0×`** v1 measured ops).
-- **Recommendation & owner ratification choice:** Recommend **`r = 5`** (`B = 8 × 5`). On the governing cell `rw50_p16_everysec`, `r = 3` already consumes `71.7%` of the `0.020^2` variance budget from replicate noise alone, leaving only `0.010632` SD headroom for residual inter-arm drift; `r = 5` widens drift headroom by `+42%` to `0.015094` and yields `0.000000` false-invalidation rate at the floor across all 6 cells. **`reps_per_block` (`3` vs `5`) is explicitly the owner's choice at ratification.**
+- **Ratified choice (`r = 5`):** `reps_per_block = 5` (`B = 8 × 5`, `2.0×` v1) was ratified on `2026-12-03`. On the governing cell `rw50_p16_everysec`, `r = 3` already consumes `71.7%` of the `0.020^2` variance budget from replicate noise alone, leaving only `0.010632` SD headroom for residual inter-arm drift; `r = 5` widens drift headroom by `+42%` to `0.015094` and yields `0.000000` false-invalidation rate at the floor across all 6 cells.
 
 ### 3.3 Seeds, Pinned Arms, Discard Policy & Falsifier
 
-- **Fresh, disjoint seeds:** V1 used `--seed-offset (b * 5)` for `b = 0..3` (seeds `0..19`). V2 uses **`--seed-offset (100 + b * r)`** for `b = 0..7` (seeds `100..123` for `r = 3`, or `100..139` for `r = 5`), completely disjoint from v1.
+- **Fresh, disjoint seeds:** V1 used `--seed-offset (b * 5)` for `b = 0..3` (seeds `0..19`). V2 uses **`--seed-offset (100 + b * 5)`** for `b = 0..7` (seeds **`100..139`**), completely disjoint from v1.
 - **Same pinned arms & shared client:** Exact same pinned commit SHAs as v1 (`client` `8beaa165018716ca15106654d5fe3cebed58bac0`, `main` and `main_null` `6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb`, `arm_a` `8cb03b50a5fca27950d24df04f5a3d22ed4fd826`, `arm_b` `56a0efafe26527c8d3dd295ee43740b1ef5af042`, `arm_c` `3371adc7fdf69e0b545831e91f56043c974a883f`), built `--release --locked` on the same host with pairwise-distinct server SHA-256 verified (`main == main_null`).
 - **Same discard & fail-closed policy:** Same host-contamination thresholds as v1 (`free_gib < 20` or any foreign user process `> 50%` of one core; `max 2` block discards, `3rd` aborts `UNRUN`), plus the same fail-closed checks on missing files, `error_replies != 0`, empty AOF, and checksum mismatch on the `5/6` comparable cells (`rw50_mix16_p16_everysec` remains `NOT_COMPARABLE` with `error_replies == 0` enforced).
 - **Falsifier (what invalidates Option (b)):** On any cell, if the 8-block paired-`t` 95% CI of `main_null / main` exits `[0.96, 1.04]`, that cell is marked `INVALID_NULL`. If **either governing cell (`rw50_p16_everysec` or `rw50_mix16_p16_everysec`) is `INVALID_NULL`**, OR if **`>= 2` of the 6 cells are `INVALID_NULL`**, the campaign resolves to **`Case 0 (UNRUN)`**, falsifying the assumption that cell-major pairing on the shared `c7a.4xlarge` host controls inter-arm variance within `±4%`. In that event, no rerun occurs without owner approval, and the next escalation path is Option (c) (dedicated host, subject to separate AWS approval).
@@ -126,8 +126,8 @@ All v1 thresholds, the null equivalence band, and the 6-predicate / 729-state de
 
 ## 5. Required Runner / Harness Fixes (Deferred to Implementation PR)
 
-This draft PR does **not** modify `scripts/bench_aof_ablation.sh` or `scripts/analyze_aof_ablation.py`. If the owner ratifies this design, a separate implementation PR (before locking and before any EC2 run) must:
+This PR does **not** modify `scripts/bench_aof_ablation.sh` or `scripts/analyze_aof_ablation.py`. Before locking and before any EC2 run, a separate implementation PR must:
 
 1. **Fix `"mid"` host-snapshot timing:** In v1, `"mid"` was captured `0.899`–`0.951 s` after `"pre"` while cells spanned `33.487`–`136.116 s` (v1 §5.5). The runner must launch the `"mid"` snapshot during the timed benchmark window (e.g., asynchronously after client startup / mid-cell) and record its offset from `"pre"` so post-run checks can verify mid-window coverage.
-2. **Implement cell-major loop nesting and deterministic arm order (`aof_ablation_v2_arm_order`)** (`B = 8`, `reps_per_block` as ratified ∈ `{3, 5}`, `seed_base = 100`) with non-locked parameter checks enforcing `status = "SCRATCH"` for any override.
+2. **Implement cell-major loop nesting and deterministic arm order (`aof_ablation_v2_arm_order`)** (`B = 8`, `reps_per_block = 5`, `seed_base = 100`) with non-locked parameter checks enforcing `status = "SCRATCH"` for any override.
 3. **Update the analyzer and tests** to accept `B = 8` (`df = 7`, `t_{0.975, 7} = 2.364624`) and verify fail-closed `UNRUN` on `INVALID_NULL` and missing/mismatched metadata.
