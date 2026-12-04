@@ -133,3 +133,62 @@ This PR does **not** modify `scripts/bench_aof_ablation.sh` or `scripts/analyze_
 1. **Fix `"mid"` host-snapshot timing:** In v1, `"mid"` was captured `0.899`–`0.951 s` after `"pre"` while cells spanned `33.487`–`136.116 s` (v1 §5.5). The runner must launch the `"mid"` snapshot during the timed benchmark window (e.g., asynchronously after client startup / mid-cell) and record its offset from `"pre"` so post-run checks can verify mid-window coverage.
 2. **Implement cell-major loop nesting and deterministic arm order (`aof_ablation_v2_arm_order`)** (`B = 8`, `reps_per_block = 5`, `seed_base = 100`) with non-locked parameter checks enforcing `status = "SCRATCH"` for any override.
 3. **Update the analyzer and tests** to accept `B = 8` (`df = 7`, `t_{0.975, 7} = 2.364624`) and verify fail-closed `UNRUN` on `INVALID_NULL` and missing/mismatched metadata.
+
+---
+
+## 6. Results (2026-12-03, `COMPLETE` — `Case 3`, `PROCEED_D`)
+
+- **Provenance:** `(measured: 16-vCPU AMD EPYC 9R14 / c7a.4xlarge, 30 GiB RAM, Linux 6.18.62-127.181.amzn2023.x86_64, encrypted gp3 3000 IOPS / 125 MiB/s XFS, runner commit f7cbd5d5765d18432164c09f8ca66c834e73e4fb)`
+- **Committed artifacts:** [`results/phase4/aof_ablation_v2/`](aof_ablation_v2/) (`726` text files, `908,057` bytes total: `aof_ablation_v2_bench.json`, `campaign_meta.json`, `step1_setup.log`, `dryrun.log`, `console.log`, `raw/`, `logs/`).
+- **Harvested raw tarball SHA-256 (not committed):** `7113b2de43f54351180835b5503bb8655bf2994a3460cd2d29eff2f69cd33a26`
+- **Outcome:** **`status = COMPLETE`**, **`case_id = 3`**, **`outcome = PROCEED_D`**, `non_locked_params = []`, `invalid_null_cell_count = 0` (`6/6` cells `OK`).
+- **Predicates (`8`-block `t` 95% CIs, `df = 7`, `t_{0.975, 7} = 2.364624`):** `c_rw = F`, `c_mix = F`, `a_rw = P`, `a_mix = P`, `d_rw = P`, `d_mix = P`.
+- **Emitted reason:** `reply-path write(2) headroom >=+0.10 on a target-clearing workload with neither workload's no-op ceiling clearly below target`
+
+### 6.1 Null Controls (`main_null / main`, 8-Block `t` 95% CI vs `[0.96, 1.04]`)
+
+Every cell cleared the `[0.96, 1.04]` equivalence band (`6/6` `OK`, values from `aof_ablation_v2_bench.json`):
+
+| Cell | Status | Point | 8-Block `t` 95% CI | Block SD (`ddof=1`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `rw50_p16_everysec` | `OK` | `1.005985` | `[0.995987, 1.015984]` | `0.011960` |
+| `rw50_p16_no` | `OK` | `1.001512` | `[0.992251, 1.010774]` | `0.011078` |
+| `rw50_p1_everysec` | `OK` | `0.998122` | `[0.991466, 1.004779]` | `0.007962` |
+| `rw50_p1_no` | `OK` | `1.000743` | `[0.996434, 1.005051]` | `0.005153` |
+| `rw50_mix16_p16_everysec` | `OK` | `1.005306` | `[0.991050, 1.019562]` | `0.017052` |
+| `evict_p16_everysec` | `OK` | `1.001509` | `[0.994966, 1.008052]` | `0.007827` |
+
+Cell-major interleaving with `B = 8` blocks (`5` replicates/block) reduced observed null-ratio block SD from `0.048446`–`0.086298` (v1) to `0.005153`–`0.017052` (v2).
+
+### 6.2 Arm Ratios Across All Six Cells (8-Block `t` 95% CIs)
+
+Governing cells (`rw50_p16_everysec`, `rw50_mix16_p16_everysec`) and secondary cells (`rw50_p16_no`, `rw50_p1_everysec`, `rw50_p1_no`, `evict_p16_everysec`):
+
+| Cell | `arm_a / main` (95% CI) | `arm_b / main` (95% CI) | `arm_c / main` (95% CI) | `(arm_a - arm_c) / main` (95% CI) |
+| :--- | :---: | :---: | :---: | :---: |
+| `rw50_p16_everysec` | `0.978042` `[0.967685, 0.988399]` | `0.774487` `[0.763256, 0.785719]` | `0.778667` `[0.767351, 0.789983]` | `0.199375` `[0.194156, 0.204595]` |
+| `rw50_p16_no` | `0.974311` `[0.969487, 0.979134]` | `0.768153` `[0.762245, 0.774062]` | `0.768474` `[0.762943, 0.774006]` | `0.205836` `[0.201168, 0.210505]` |
+| `rw50_p1_everysec` | `0.988989` `[0.982489, 0.995488]` | `0.909519` `[0.903327, 0.915712]` | `0.911674` `[0.904247, 0.919101]` | `0.077315` `[0.068213, 0.086416]` |
+| `rw50_p1_no` | `0.999199` `[0.990905, 1.007494]` | `0.910458` `[0.901491, 0.919425]` | `0.909885` `[0.904132, 0.915638]` | `0.089314` `[0.084124, 0.094504]` |
+| `rw50_mix16_p16_everysec` | `0.966392` `[0.957047, 0.975736]` | `0.692869` `[0.684342, 0.701396]` | `0.700080` `[0.689326, 0.710834]` | `0.266311` `[0.257299, 0.275324]` |
+| `evict_p16_everysec` | `1.000126` `[0.987781, 1.012472]` | `0.940981` `[0.930985, 0.950978]` | `0.938499` `[0.926247, 0.950751]` | `0.061627` `[0.054878, 0.068376]` |
+
+- **`everysec` `fdatasync`-offload confound disclosure:** On `everysec` cells, `main` executes `apply_fsync_policy` inline on the reply path whereas `arm_a`, `arm_b`, and `arm_c` offload `everysec` `fdatasync` to the `1 s` background tick, so each `arm_* / main` ratio on `everysec` cells includes both the reply-path change and the `fdatasync`-offload change. The governing difference `(arm_a - arm_c) / main` cancels that offload identically (both arms share the background `fdatasync` tick), and the `appendfsync no` cells (`rw50_p16_no`, `rw50_p1_no`) perform no `fdatasync` at all; on `rw50_p16_no`, `(arm_a - arm_c) / main` is `0.205836` `[0.201168, 0.210505]`, consistent with `rw50_p16_everysec` (`0.199375` `[0.194156, 0.204595]`).
+
+### 6.3 Mean Throughput, Batch p99 Latency, and AOF Checksums
+
+| Cell | Checksum | `main` QPS (p99 us) | `main_null` QPS (p99 us) | `arm_a` QPS (p99 us) | `arm_b` QPS (p99 us) | `arm_c` QPS (p99 us) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `rw50_p16_everysec` | `EXACT_MATCH` | `1,009,653.7` (`692.7`) | `1,015,569.4` (`694.5`) | `987,348.2` (`711.2`) | `781,828.2` (`897.5`) | `786,044.3` (`891.6`) |
+| `rw50_p16_no` | `EXACT_MATCH` | `1,054,406.6` (`692.6`) | `1,055,954.7` (`691.8`) | `1,027,291.7` (`707.7`) | `809,905.5` (`889.6`) | `810,258.2` (`890.4`) |
+| `rw50_p1_everysec` | `EXACT_MATCH` | `607,572.4` (`98.5`) | `606,421.5` (`98.5`) | `600,862.8` (`99.7`) | `552,585.4` (`102.9`) | `553,898.5` (`102.1`) |
+| `rw50_p1_no` | `EXACT_MATCH` | `621,090.7` (`95.9`) | `621,520.6` (`95.8`) | `620,545.4` (`96.4`) | `565,413.1` (`102.1`) | `565,076.8` (`102.1`) |
+| `rw50_mix16_p16_everysec` | `NOT_COMPARABLE` | `2,306,043.9` (`361.9`) | `2,317,899.1` (`361.2`) | `2,228,279.8` (`369.2`) | `1,597,472.9` (`482.7`) | `1,614,022.4` (`481.2`) |
+| `evict_p16_everysec` | `EXACT_MATCH` | `116,241.0` (`8,994.3`) | `116,406.5` (`9,061.3`) | `116,238.3` (`9,119.8`) | `109,364.6` (`9,486.9`) | `109,071.9` (`9,426.1`) |
+
+### 6.4 Mechanical Checks
+
+- **Hardware class (`campaign_meta.json`, `step1_setup.log`):** `AMD EPYC 9R14`, `16` logical CPUs (`c7a.4xlarge`), `30 GiB` RAM, `Linux 6.18.62-127.181.amzn2023.x86_64`, `encrypted gp3, 3000 IOPS, 125 MiB/s` XFS (`/dev/nvme0n1p1`, `80G` volume, `78G` free at setup).
+- **Client & AOF integrity:** `240/240` client result files present, `0` `error_replies` across all cells; AOF checksums `EXACT_MATCH` on all `5/5` comparable cells (`NOT_COMPARABLE` on `rw50_mix16_p16_everysec` as pre-registered); pairwise-distinct server binary SHA-256 across `main`, `arm_a`, `arm_b`, `arm_c` (`main == main_null`).
+- **Discards & host snapshots:** `0/2` dirty-block discards; `720/720` clean host snapshots (`0` dirty, `max_loadavg_1m = 33.88`, `max_foreign_cpu_pct = 5.0%`, `min_free_gib = 69`).
+- **Mid-window snapshot timing (`mid_snapshot_timing.ok = true`):** `240/240` runs verified with `0` violations (`mid_offset_s` `15.418`–`15.484 s` vs `>= 15.0 s` required, `min_post_margin_s = 18.931 s` vs `>= 1.0 s` required, `cell_span_s` `34.382`–`113.322 s`, `client_alive = true` on `240/240`, descriptive `mid_fraction` `0.1361`–`0.4494`).
