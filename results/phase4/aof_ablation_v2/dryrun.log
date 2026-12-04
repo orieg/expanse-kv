@@ -1,0 +1,87 @@
+[dry-run] Campaign A (#84) AOF page-cache flush ablation v2 (cell-major)
+[dry-run] Pre-registration: results/phase4/aof_ablation_v2_prereg.md
+[dry-run] Schedule source: scripts/prereg_bounds.py::aof_ablation_v2_arm_order
+[dry-run] Pinned commits (all verified locally):
+  client    = 8beaa165018716ca15106654d5fe3cebed58bac0
+  main      = 6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb
+  main_null = 6ccbb2aeb6b852baee30bfeb89d12b72c4c9deeb (reuses main binary)
+  arm_a     = 8cb03b50a5fca27950d24df04f5a3d22ed4fd826 (UNSHIPPABLE reply-path write(2) no-op)
+  arm_b     = 56a0efafe26527c8d3dd295ee43740b1ef5af042 (minus Option B)
+  arm_c     = 3371adc7fdf69e0b545831e91f56043c974a883f (minus Option B + target=max_seq)
+[dry-run] Locked parameters:
+  schedule_mode   = cell_major
+  blocks          = 8
+  reps_per_block  = 5
+  seed_base       = 100 (seeds 100..139)
+  mid_delay_s     = 15
+  n_keys          = 50000
+  evict_maxmemory = 4194304
+  ops_rw_p16      = 7500000
+  ops_rw_p1       = 3500000
+  ops_rw_mix16    = 30000000
+  ops_evict_p16   = 900000
+  server_cpus     = 0-7
+  client_cpus     = 8-15
+  min_free_gib    = 20
+  max_discards    = 2
+[dry-run] Volume info: encrypted gp3, 3000 IOPS, 125 MiB/s
+[dry-run] Output prefix: /work/expanse-kv/results/quick/aof_ablation_v2_bench
+[dry-run] Cells (6):
+  [0] rw50_p16_everysec|rw50|16|everysec|7500000|0|0
+  [1] rw50_p16_no|rw50|16|no|7500000|0|0
+  [2] rw50_p1_everysec|rw50|1|everysec|3500000|0|0
+  [3] rw50_p1_no|rw50|1|no|3500000|0|0
+  [4] rw50_mix16_p16_everysec|rw50|16|everysec|30000000|0|16
+  [5] evict_p16_everysec|evict_steady|16|everysec|900000|4194304|0
+[dry-run] Cell-major 48-slot schedule (block -> cell -> 5 arms):
+  block_0 cell_0 (rw50_p16_everysec, seed_offset=100): main arm_a arm_c main_null arm_b
+  block_0 cell_1 (rw50_p16_no, seed_offset=100): arm_a arm_c main_null arm_b main
+  block_0 cell_2 (rw50_p1_everysec, seed_offset=100): arm_c main_null arm_b main arm_a
+  block_0 cell_3 (rw50_p1_no, seed_offset=100): main_null arm_b main arm_a arm_c
+  block_0 cell_4 (rw50_mix16_p16_everysec, seed_offset=100): arm_b main arm_a arm_c main_null
+  block_0 cell_5 (evict_p16_everysec, seed_offset=100): main arm_a arm_c main_null arm_b
+  block_1 cell_0 (rw50_p16_everysec, seed_offset=105): arm_a arm_c main_null arm_b main
+  block_1 cell_1 (rw50_p16_no, seed_offset=105): arm_c main_null arm_b main arm_a
+  block_1 cell_2 (rw50_p1_everysec, seed_offset=105): main_null arm_b main arm_a arm_c
+  block_1 cell_3 (rw50_p1_no, seed_offset=105): arm_b main arm_a arm_c main_null
+  block_1 cell_4 (rw50_mix16_p16_everysec, seed_offset=105): main arm_a arm_c main_null arm_b
+  block_1 cell_5 (evict_p16_everysec, seed_offset=105): arm_a arm_c main_null arm_b main
+  block_2 cell_0 (rw50_p16_everysec, seed_offset=110): arm_c main_null arm_b main arm_a
+  block_2 cell_1 (rw50_p16_no, seed_offset=110): main_null arm_b main arm_a arm_c
+  block_2 cell_2 (rw50_p1_everysec, seed_offset=110): arm_b main arm_a arm_c main_null
+  block_2 cell_3 (rw50_p1_no, seed_offset=110): main arm_a arm_c main_null arm_b
+  block_2 cell_4 (rw50_mix16_p16_everysec, seed_offset=110): arm_a arm_c main_null arm_b main
+  block_2 cell_5 (evict_p16_everysec, seed_offset=110): arm_c main_null arm_b main arm_a
+  block_3 cell_0 (rw50_p16_everysec, seed_offset=115): main_null arm_b main arm_a arm_c
+  block_3 cell_1 (rw50_p16_no, seed_offset=115): arm_b main arm_a arm_c main_null
+  block_3 cell_2 (rw50_p1_everysec, seed_offset=115): main arm_a arm_c main_null arm_b
+  block_3 cell_3 (rw50_p1_no, seed_offset=115): arm_a arm_c main_null arm_b main
+  block_3 cell_4 (rw50_mix16_p16_everysec, seed_offset=115): arm_c main_null arm_b main arm_a
+  block_3 cell_5 (evict_p16_everysec, seed_offset=115): main_null arm_b main arm_a arm_c
+  block_4 cell_0 (rw50_p16_everysec, seed_offset=120): arm_b main arm_a arm_c main_null
+  block_4 cell_1 (rw50_p16_no, seed_offset=120): main arm_a arm_c main_null arm_b
+  block_4 cell_2 (rw50_p1_everysec, seed_offset=120): arm_a arm_c main_null arm_b main
+  block_4 cell_3 (rw50_p1_no, seed_offset=120): arm_c main_null arm_b main arm_a
+  block_4 cell_4 (rw50_mix16_p16_everysec, seed_offset=120): main_null arm_b main arm_a arm_c
+  block_4 cell_5 (evict_p16_everysec, seed_offset=120): arm_b main arm_a arm_c main_null
+  block_5 cell_0 (rw50_p16_everysec, seed_offset=125): main main_null arm_a arm_b arm_c
+  block_5 cell_1 (rw50_p16_no, seed_offset=125): main_null arm_a arm_b arm_c main
+  block_5 cell_2 (rw50_p1_everysec, seed_offset=125): arm_a arm_b arm_c main main_null
+  block_5 cell_3 (rw50_p1_no, seed_offset=125): arm_b arm_c main main_null arm_a
+  block_5 cell_4 (rw50_mix16_p16_everysec, seed_offset=125): arm_c main main_null arm_a arm_b
+  block_5 cell_5 (evict_p16_everysec, seed_offset=125): main main_null arm_a arm_b arm_c
+  block_6 cell_0 (rw50_p16_everysec, seed_offset=130): main_null arm_a arm_b arm_c main
+  block_6 cell_1 (rw50_p16_no, seed_offset=130): arm_a arm_b arm_c main main_null
+  block_6 cell_2 (rw50_p1_everysec, seed_offset=130): arm_b arm_c main main_null arm_a
+  block_6 cell_3 (rw50_p1_no, seed_offset=130): arm_c main main_null arm_a arm_b
+  block_6 cell_4 (rw50_mix16_p16_everysec, seed_offset=130): main main_null arm_a arm_b arm_c
+  block_6 cell_5 (evict_p16_everysec, seed_offset=130): main_null arm_a arm_b arm_c main
+  block_7 cell_0 (rw50_p16_everysec, seed_offset=135): arm_a arm_b arm_c main main_null
+  block_7 cell_1 (rw50_p16_no, seed_offset=135): arm_b arm_c main main_null arm_a
+  block_7 cell_2 (rw50_p1_everysec, seed_offset=135): arm_c main main_null arm_a arm_b
+  block_7 cell_3 (rw50_p1_no, seed_offset=135): main main_null arm_a arm_b arm_c
+  block_7 cell_4 (rw50_mix16_p16_everysec, seed_offset=135): main_null arm_a arm_b arm_c main
+  block_7 cell_5 (evict_p16_everysec, seed_offset=135): arm_a arm_b arm_c main main_null
+[dry-run] Post-run analyzer:
+  python3 scripts/analyze_aof_ablation_v2.py --raw-dir /work/expanse-kv/results/quick/aof_ablation_v2_bench_artifacts/raw --blocks 8 --reps-per-block 5 --meta-json /work/expanse-kv/results/quick/aof_ablation_v2_bench_artifacts/campaign_meta.json --snapshots-jsonl /work/expanse-kv/results/quick/aof_ablation_v2_bench_artifacts/logs/host_snapshots.jsonl --out-json /work/expanse-kv/results/quick/aof_ablation_v2_bench.json
+[dry-run] No binaries built, no servers started, no benchmarks executed.
