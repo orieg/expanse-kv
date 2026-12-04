@@ -291,6 +291,214 @@ class PreregBoundsTests(unittest.TestCase):
         # Case 1: 3^4 = 81; Case 2: 8 * 3^2 = 72; Case 3: 108; Case 4: 8 * 8 = 64; Case 5: 404.
         self.assertEqual(counts, {1: 81, 2: 72, 3: 108, 4: 64, 5: 404})
 
+    # ------------------------------------------------------------------
+    # Redesign D (#139 / #84) Step 0 bounds, sensitivity table, schedule,
+    # and exhaustive 27-state decision truth table.
+    # ------------------------------------------------------------------
+
+    def test_serialized_write_throughput_cap_and_coalesced_syscall_rate_pinned(
+        self,
+    ) -> None:
+        # Little (1961) / Kleinrock (1975) exact single-server saturation ceiling:
+        # 16 ops/write at 16 us/write -> 1,000,000 ops/s.
+        self.assertAlmostEqual(
+            pb.serialized_write_throughput_cap(16.0, 16.0), 1_000_000.0, places=9
+        )
+        # 64 ops/write at 20 us/write -> 3,200,000 ops/s.
+        self.assertAlmostEqual(
+            pb.serialized_write_throughput_cap(64.0, 20.0), 3_200_000.0, places=9
+        )
+        # Syscall rate: 1,000,000 ops/s / (16 ops/batch * 4 batches/write) = 15,625 /s.
+        r1 = pb.coalesced_syscall_rate(1_000_000.0, 16.0, 1.0)
+        r4 = pb.coalesced_syscall_rate(1_000_000.0, 16.0, 4.0)
+        self.assertAlmostEqual(r1, 62_500.0, places=9)
+        self.assertAlmostEqual(r4, 15_625.0, places=9)
+        self.assertAlmostEqual(r1 / r4, 4.0, places=12)
+
+    def test_min_coalescing_and_max_write_us_inverse_and_boundary_pinned(self) -> None:
+        # Exact reference: base_qps = 1,000,000, target = 0.90 (900,000 ops/s),
+        # ops_per_batch = 8 (50% writes in P=16), write_syscall_us = 20.0 us:
+        # k_min = (900,000 * 20e-6) / 8 = 18 / 8 = 2.25 batches/write.
+        k_min = pb.min_coalescing_for_target(1_000_000.0, 0.90, 8.0, 20.0)
+        self.assertAlmostEqual(k_min, 2.25, places=12)
+
+        # Inverse: at k = 2.25, max_write_us must recover 20.0 us exactly.
+        max_us = pb.max_write_us_for_target(1_000_000.0, 0.90, 8.0, k_min)
+        self.assertAlmostEqual(max_us, 20.0, places=12)
+
+        # Boundary discrimination: k_min clears 0.90; k_min * (1 - 1e-6) fails.
+        rows = pb.redesign_d_sensitivity_table(
+            base_qps=1_000_000.0,
+            target_ratio=0.90,
+            ops_per_batch=8.0,
+            write_syscall_us_grid=[20.0],
+            coalescing_grid=[k_min * (1.0 - 1e-6), k_min],
+        )
+        self.assertFalse(rows[0].clears_target)
+        self.assertTrue(rows[1].clears_target)
+        self.assertAlmostEqual(rows[1].ratio_cap, 0.90, places=12)
+
+    def test_redesign_d_sensitivity_table_grid_and_non_io_cap(self) -> None:
+        # Evaluate against committed v2 main rw50_p16_everysec baseline (1,009,653.7 QPS)
+        # with non_io_ratio_cap = 0.978 (arm_a/main empirical reference, not a prediction).
+        rows = pb.redesign_d_sensitivity_table(
+            base_qps=1_009_653.7,
+            target_ratio=0.90,
+            ops_per_batch=8.0,
+            write_syscall_us_grid=[10.0, 25.0],
+            coalescing_grid=[1.0, 2.0, 4.0],
+            non_io_ratio_cap=0.978,
+        )
+        self.assertEqual(len(rows), 6)
+        # At 10 us, k=1: cap = 800,000 / 1,009,653.7 = 0.792351 < 0.90 -> False.
+        self.assertAlmostEqual(rows[0].throughput_cap_qps, 800_000.0, places=6)
+        self.assertAlmostEqual(rows[0].ratio_cap, 800_000.0 / 1_009_653.7, places=9)
+        self.assertFalse(rows[0].clears_target)
+        # At 10 us, k=2: cap = 1,600,000 -> raw ratio > 1, clamped to non_io_ratio_cap 0.978 -> True.
+        self.assertAlmostEqual(rows[1].ratio_cap, 0.978, places=12)
+        self.assertTrue(rows[1].clears_target)
+        # At 25 us, k=2: cap = 640,000 / 1,009,653.7 = 0.633881 < 0.90 -> False.
+        self.assertFalse(rows[4].clears_target)
+        # At 25 us, k=4: cap = 1,280,000 -> clamped to 0.978 >= 0.90 -> True.
+        self.assertTrue(rows[5].clears_target)
+
+    def test_redesign_d_arm_order_exact_balance_and_gap_parity(self) -> None:
+        pos_counts: dict[str, list[int]] = {
+            a: [0, 0, 0] for a in pb.REDESIGN_D_ARMS
+        }
+        null_gaps: dict[int, int] = {1: 0, 2: 0}
+        treat_gaps: dict[int, int] = {1: 0, 2: 0}
+        main_before_null = 0
+        main_before_treat = 0
+
+        for cell_idx in range(6):
+            for block in range(8):
+                order = pb.redesign_d_arm_order(block, cell_idx)
+                self.assertEqual(set(order), set(pb.REDESIGN_D_ARMS))
+                self.assertEqual(len(order), 3)
+                for p, arm in enumerate(order):
+                    pos_counts[arm][p] += 1
+                pm = order.index("main")
+                pn = order.index("main_null")
+                pd = order.index("redesign_d")
+                null_gaps[abs(pn - pm)] += 1
+                treat_gaps[abs(pd - pm)] += 1
+                if pm < pn:
+                    main_before_null += 1
+                if pm < pd:
+                    main_before_treat += 1
+
+        # Exact 16/16/16 balance across all 48 (block, cell) slots.
+        for arm in pb.REDESIGN_D_ARMS:
+            self.assertEqual(pos_counts[arm], [16, 16, 16])
+        # Exact adjacency-gap and precedence parity between main_null and redesign_d.
+        self.assertEqual(null_gaps, {1: 32, 2: 16})
+        self.assertEqual(treat_gaps, {1: 32, 2: 16})
+        self.assertEqual(main_before_null, 24)
+        self.assertEqual(main_before_treat, 24)
+
+    def test_decide_redesign_d_case_0_fail_closed_on_sigkill_and_nulls(self) -> None:
+        cases: list[tuple[bool, pb.CellHealth, pb.CellHealth, pb.CellHealth, int]] = [
+            (False, "OK", "OK", "OK", 0),
+            (True, "UNRUN", "OK", "OK", 0),
+            (True, "OK", "UNRUN", "OK", 0),
+            (True, "OK", "OK", "UNRUN", 0),
+            (True, "INVALID_NULL", "OK", "OK", 1),
+            (True, "OK", "INVALID_NULL", "OK", 1),
+            (True, "OK", "OK", "INVALID_NULL", 1),
+            (True, "OK", "OK", "OK", 2),
+        ]
+        for sigkill_ok, rw_st, mix_st, no_st, inv_cnt in cases:
+            dec = pb.decide_redesign_d(
+                sigkill_gate_passed=sigkill_ok,
+                rw_everysec_status=rw_st,
+                mix_everysec_status=mix_st,
+                rw_no_status=no_st,
+                invalid_null_cell_count=inv_cnt,
+                g_rw_everysec="P",
+                g_mix_everysec="P",
+                g_rw_no="P",
+            )
+            self.assertEqual(dec.case_id, 0)
+            self.assertEqual(dec.outcome, "UNRUN")
+
+    def test_decide_redesign_d_exhaustive_27_state_enumeration(self) -> None:
+        counts: dict[int, int] = {1: 0, 2: 0, 3: 0}
+        total = 0
+        for g_rw, g_mix, g_no in itertools.product(("P", "F", "I"), repeat=3):
+            total += 1
+            dec = pb.decide_redesign_d(
+                sigkill_gate_passed=True,
+                rw_everysec_status="OK",
+                mix_everysec_status="OK",
+                rw_no_status="OK",
+                invalid_null_cell_count=0,
+                g_rw_everysec=g_rw,
+                g_mix_everysec=g_mix,
+                g_rw_no=g_no,
+            )
+            self.assertIn(dec.case_id, counts)
+            counts[dec.case_id] += 1
+            if (g_rw, g_mix, g_no) == ("P", "P", "P"):
+                self.assertEqual(dec.case_id, 1)
+                self.assertEqual(dec.outcome, "PASS")
+            elif "F" in (g_rw, g_mix, g_no):
+                self.assertEqual(dec.case_id, 2)
+                self.assertEqual(dec.outcome, "FAIL")
+            else:
+                self.assertEqual(dec.case_id, 3)
+                self.assertEqual(dec.outcome, "INTERMEDIATE")
+
+        self.assertEqual(total, 27)
+        self.assertEqual(counts, {1: 1, 2: 19, 3: 7})
+
+    def test_redesign_d_invalid_inputs_raise_value_error(self) -> None:
+        with self.assertRaises(ValueError):
+            pb.serialized_write_throughput_cap(0.0, 10.0)
+        with self.assertRaises(ValueError):
+            pb.serialized_write_throughput_cap(16.0, float("nan"))
+        with self.assertRaises(ValueError):
+            pb.coalesced_syscall_rate(1000.0, 16.0, 0.0)
+        with self.assertRaises(ValueError):
+            pb.min_coalescing_for_target(1000.0, -0.5, 8.0, 10.0)
+        with self.assertRaises(ValueError):
+            pb.max_write_us_for_target(1000.0, 0.9, 8.0, float("inf"))
+        with self.assertRaises(ValueError):
+            pb.redesign_d_sensitivity_table(
+                base_qps=1000.0,
+                target_ratio=0.9,
+                ops_per_batch=8.0,
+                write_syscall_us_grid=[],
+                coalescing_grid=[1.0],
+            )
+        with self.assertRaises(ValueError):
+            pb.redesign_d_arm_order(8, 0)
+        with self.assertRaises(ValueError):
+            pb.redesign_d_arm_order(0, 6)
+        with self.assertRaises(ValueError):
+            bad_flag: object = "yes"
+            pb.decide_redesign_d(
+                sigkill_gate_passed=bad_flag,
+                rw_everysec_status="OK",
+                mix_everysec_status="OK",
+                rw_no_status="OK",
+                invalid_null_cell_count=0,
+                g_rw_everysec="P",
+                g_mix_everysec="P",
+                g_rw_no="P",
+            )
+        with self.assertRaises(ValueError):
+            pb.decide_redesign_d(
+                sigkill_gate_passed=True,
+                rw_everysec_status="OK",
+                mix_everysec_status="OK",
+                rw_no_status="OK",
+                invalid_null_cell_count=-1,
+                g_rw_everysec="P",
+                g_mix_everysec="P",
+                g_rw_no="P",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

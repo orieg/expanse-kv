@@ -27,6 +27,12 @@ AblationOutcome = Literal[
     "PROCEED_D",
     "INTERMEDIATE",
 ]
+RedesignDOutcome = Literal[
+    "UNRUN",
+    "PASS",
+    "FAIL",
+    "INTERMEDIATE",
+]
 
 VALID_PREDICATES: frozenset[str] = frozenset({"P", "F", "I"})
 VALID_CELL_HEALTH: frozenset[str] = frozenset({"OK", "UNRUN", "INVALID_NULL"})
@@ -457,5 +463,318 @@ def decide_aof_ablation(
         reason=(
             "remaining indeterminate or single-workload-ceiling-failure state; "
             "escalate to owner without post-hoc threshold edits or auto-rerun"
+        ),
+    )
+
+
+# ---------------------------------------------------------------------------
+# Redesign D (#139 / #84): Step 0 math-first bounds, sensitivity table,
+# 3-arm cell-major schedule, and exhaustive 27-state decision table.
+# ---------------------------------------------------------------------------
+
+REDESIGN_D_ARMS: tuple[str, ...] = ("main", "main_null", "redesign_d")
+_REDESIGN_D_PERMS: tuple[tuple[str, ...], ...] = (
+    ("main", "main_null", "redesign_d"),
+    ("main", "redesign_d", "main_null"),
+    ("main_null", "main", "redesign_d"),
+    ("main_null", "redesign_d", "main"),
+    ("redesign_d", "main", "main_null"),
+    ("redesign_d", "main_null", "main"),
+)
+
+
+@dataclass(frozen=True)
+class RedesignDSensitivityRow:
+    """One grid point of the Redesign D serialized-write(2) sensitivity table.
+
+    ``write_syscall_us`` and ``coalesced_batches_per_write`` are unmeasured
+    empirical residuals; ``clears_target`` records only whether the necessary
+    single-server service-rate ceiling clears ``target_ratio``, NOT a PASS prior.
+    """
+
+    write_syscall_us: float
+    coalesced_batches_per_write: float
+    throughput_cap_qps: float
+    ratio_cap: float
+    syscalls_per_sec_at_target: float
+    clears_target: bool
+
+
+@dataclass(frozen=True)
+class RedesignDDecision:
+    """Deterministic decision outcome for the Redesign D (#139 / #84) campaign."""
+
+    case_id: int
+    outcome: RedesignDOutcome
+    reason: str
+
+
+def _validate_positive_finite(name: str, value: float) -> None:
+    if not math.isfinite(value) or value <= 0.0:
+        raise ValueError(f"{name} must be finite and > 0, got {value}")
+
+
+def serialized_write_throughput_cap(
+    ops_per_write: float,
+    write_syscall_us: float,
+) -> float:
+    """Single-server throughput ceiling (ops/s) of a serialized ``write(2)`` lock.
+
+    If a single serialized ``io_mutex`` executes one ``write(2)`` taking
+    ``write_syscall_us`` microseconds per ``ops_per_write`` operations, the
+    maximum sustainable arrival rate before utilization reaches 100% is:
+        lambda_max = ops_per_write / (write_syscall_us * 1e-6).
+
+    Primary sources:
+      - Little, J. D. C. (1961), "A Proof for the Queuing Formula: L = lambda W",
+        Operations Research 9(3):383-387.
+      - Kleinrock, L. (1975), Queueing Systems, Vol. I: Theory, §1.2
+        (single-server saturation ceiling rho = lambda / mu <= 1).
+
+    This is a necessary upper bound on throughput, not a prediction:
+    ``write_syscall_us`` and ``ops_per_write`` are unmeasured empirical residuals.
+    """
+    _validate_positive_finite("ops_per_write", ops_per_write)
+    _validate_positive_finite("write_syscall_us", write_syscall_us)
+    return ops_per_write / (write_syscall_us * 1e-6)
+
+
+def coalesced_syscall_rate(
+    qps: float,
+    ops_per_batch: float,
+    coalesced_batches_per_write: float,
+) -> float:
+    """Expected ``write(2)`` syscall rate (syscalls/s) under batch coalescing.
+
+    When each connection batch contains ``ops_per_batch`` operations (e.g.
+    mutating ops per pipeline flush) and leader-follower group commit coalesces
+    ``coalesced_batches_per_write`` batches per ``write(2)``, the syscall rate is:
+        r_write = qps / (ops_per_batch * coalesced_batches_per_write).
+
+    Relative to uncoalesced per-batch flushing (``coalesced_batches_per_write = 1``),
+    syscall rate decreases by the exact factor ``coalesced_batches_per_write``.
+    """
+    _validate_positive_finite("qps", qps)
+    _validate_positive_finite("ops_per_batch", ops_per_batch)
+    _validate_positive_finite(
+        "coalesced_batches_per_write", coalesced_batches_per_write
+    )
+    return qps / (ops_per_batch * coalesced_batches_per_write)
+
+
+def min_coalescing_for_target(
+    base_qps: float,
+    target_ratio: float,
+    ops_per_batch: float,
+    write_syscall_us: float,
+) -> float:
+    """Minimum coalescing factor ``k_min`` (batches per ``write(2)``) needed for
+    the serialized ``io_mutex`` ceiling to clear ``target_ratio * base_qps``.
+
+    Derived directly from ``serialized_write_throughput_cap(ops_per_batch * k,
+    write_syscall_us) >= target_ratio * base_qps`` (Little 1961 / Kleinrock 1975):
+        k_min = (target_ratio * base_qps * write_syscall_us * 1e-6) / ops_per_batch.
+
+    Necessary condition only; clearing ``k_min`` does not guarantee PASS because
+    ``buf_mutex`` contention, queueing delay, and ``fdatasync`` are excluded.
+    """
+    _validate_positive_finite("base_qps", base_qps)
+    _validate_positive_finite("target_ratio", target_ratio)
+    _validate_positive_finite("ops_per_batch", ops_per_batch)
+    _validate_positive_finite("write_syscall_us", write_syscall_us)
+    return (target_ratio * base_qps * write_syscall_us * 1e-6) / ops_per_batch
+
+
+def max_write_us_for_target(
+    base_qps: float,
+    target_ratio: float,
+    ops_per_batch: float,
+    coalesced_batches_per_write: float,
+) -> float:
+    """Maximum per-``write(2)`` latency (us) at coalescing factor ``k`` for the
+    serialized ``io_mutex`` ceiling to clear ``target_ratio * base_qps``.
+
+    Inverse of ``min_coalescing_for_target`` (Little 1961 / Kleinrock 1975):
+        max_us = (ops_per_batch * coalesced_batches_per_write)
+                 / (target_ratio * base_qps) * 1e6.
+    """
+    _validate_positive_finite("base_qps", base_qps)
+    _validate_positive_finite("target_ratio", target_ratio)
+    _validate_positive_finite("ops_per_batch", ops_per_batch)
+    _validate_positive_finite(
+        "coalesced_batches_per_write", coalesced_batches_per_write
+    )
+    return (
+        (ops_per_batch * coalesced_batches_per_write)
+        / (target_ratio * base_qps)
+        * 1e6
+    )
+
+
+def redesign_d_sensitivity_table(
+    *,
+    base_qps: float,
+    target_ratio: float,
+    ops_per_batch: float,
+    write_syscall_us_grid: list[float],
+    coalescing_grid: list[float],
+    non_io_ratio_cap: float = 1.0,
+) -> list[RedesignDSensitivityRow]:
+    """Compute a sensitivity grid over unmeasured empirical residuals
+    ``(write_syscall_us, coalesced_batches_per_write)`` for Redesign D.
+
+    For each grid pair, computes the serialized ``io_mutex`` saturation ceiling
+    ``serialized_write_throughput_cap(ops_per_batch * k, write_syscall_us)``
+    (Little 1961; Kleinrock 1975), caps the resulting ratio against
+    ``non_io_ratio_cap``, and flags whether ``ratio_cap >= target_ratio``.
+
+    Does NOT invert Amdahl's law from a single ratio and does NOT imply a PASS
+    prior: both grid axes remain unmeasured empirical residuals until timed.
+    """
+    _validate_positive_finite("base_qps", base_qps)
+    _validate_positive_finite("target_ratio", target_ratio)
+    _validate_positive_finite("ops_per_batch", ops_per_batch)
+    _validate_positive_finite("non_io_ratio_cap", non_io_ratio_cap)
+    if not write_syscall_us_grid or not coalescing_grid:
+        raise ValueError("write_syscall_us_grid and coalescing_grid must be non-empty")
+
+    rows: list[RedesignDSensitivityRow] = []
+    target_qps = target_ratio * base_qps
+    for write_us in write_syscall_us_grid:
+        for k in coalescing_grid:
+            cap_qps = serialized_write_throughput_cap(ops_per_batch * k, write_us)
+            ratio_cap = min(non_io_ratio_cap, cap_qps / base_qps)
+            syscalls_s = coalesced_syscall_rate(target_qps, ops_per_batch, k)
+            rows.append(
+                RedesignDSensitivityRow(
+                    write_syscall_us=write_us,
+                    coalesced_batches_per_write=k,
+                    throughput_cap_qps=cap_qps,
+                    ratio_cap=ratio_cap,
+                    syscalls_per_sec_at_target=syscalls_s,
+                    clears_target=(ratio_cap >= target_ratio),
+                )
+            )
+    return rows
+
+
+def redesign_d_arm_order(block: int, cell_idx: int) -> tuple[str, ...]:
+    """Return the deterministic 3-arm execution order for Redesign D cell-major
+    interleaving at ``(block, cell_idx)`` with ``B = 8`` blocks and ``6`` cells.
+
+    Cycles across all ``3! = 6`` permutations of ``("main", "main_null",
+    "redesign_d")`` via ``(block + cell_idx) % 6``. Across all 48 ``(block,
+    cell)`` slots:
+      - Every arm occupies each of the 3 positions exactly 16/48 times.
+      - ``|pos(main_null) - pos(main)|`` has distribution ``{1: 32, 2: 16}``,
+        identical to ``|pos(redesign_d) - pos(main)|``.
+      - ``main`` precedes ``main_null`` in 24/48 slots and ``redesign_d`` in
+        24/48 slots.
+    """
+    if block < 0 or block >= 8:
+        raise ValueError(f"block must be in 0..7, got {block}")
+    if cell_idx < 0 or cell_idx >= 6:
+        raise ValueError(f"cell_idx must be in 0..5, got {cell_idx}")
+    return _REDESIGN_D_PERMS[(block + cell_idx) % len(_REDESIGN_D_PERMS)]
+
+
+def decide_redesign_d(
+    *,
+    sigkill_gate_passed: bool,
+    rw_everysec_status: CellHealth,
+    mix_everysec_status: CellHealth,
+    rw_no_status: CellHealth,
+    invalid_null_cell_count: int,
+    g_rw_everysec: PredicateState,
+    g_mix_everysec: PredicateState,
+    g_rw_no: PredicateState,
+) -> RedesignDDecision:
+    """Evaluate the exhaustive Redesign D (#139 / #84) decision truth table.
+
+    Hard gates (each in {'P', 'F', 'I'} from unrounded 8-block t 95% bounds):
+      - g_rw_everysec:  redesign_d / main on rw50_p16_everysec vs 0.90
+      - g_mix_everysec: redesign_d / main on rw50_mix16_p16_everysec vs 0.85
+      - g_rw_no:        redesign_d / main on rw50_p16_no vs 0.90 (no fdatasync)
+
+    Case 0 short-circuits to UNRUN if the pre-timing SIGKILL correctness gate
+    failed, any of the 3 governing cells is not OK, or >= 2 cells have
+    INVALID_NULL. Over the 3^3 = 27 valid predicate states:
+      - Case 1 (PASS):         all 3 hard gates are P (1 state).
+      - Case 2 (FAIL):         any hard gate is F (19 states).
+      - Case 3 (INTERMEDIATE): no F, at least one I (7 states).
+    """
+    if not isinstance(sigkill_gate_passed, bool):
+        raise ValueError(
+            f"sigkill_gate_passed must be bool, got {type(sigkill_gate_passed).__name__}"
+        )
+    for name, st in (
+        ("rw_everysec_status", rw_everysec_status),
+        ("mix_everysec_status", mix_everysec_status),
+        ("rw_no_status", rw_no_status),
+    ):
+        if st not in VALID_CELL_HEALTH:
+            raise ValueError(f"invalid cell health {name}={st!r}")
+    if invalid_null_cell_count < 0:
+        raise ValueError(f"negative invalid_null_cell_count={invalid_null_cell_count}")
+    for name, val in (
+        ("g_rw_everysec", g_rw_everysec),
+        ("g_mix_everysec", g_mix_everysec),
+        ("g_rw_no", g_rw_no),
+    ):
+        if val not in VALID_PREDICATES:
+            raise ValueError(f"invalid predicate {name}={val!r}")
+
+    # Case 0: fail-closed UNRUN on SIGKILL gate failure, invalid governing cell,
+    # or >= 2 INVALID_NULL cells (AGENTS.md §8.1, §8.9).
+    if (
+        not sigkill_gate_passed
+        or rw_everysec_status != "OK"
+        or mix_everysec_status != "OK"
+        or rw_no_status != "OK"
+        or invalid_null_cell_count >= 2
+    ):
+        return RedesignDDecision(
+            case_id=0,
+            outcome="UNRUN",
+            reason=(
+                f"pre-timing SIGKILL gate or governing cell/null control invalid "
+                f"(sigkill_ok={sigkill_gate_passed}, rw_everysec={rw_everysec_status}, "
+                f"mix_everysec={mix_everysec_status}, rw_no={rw_no_status}, "
+                f"invalid_null_cells={invalid_null_cell_count})"
+            ),
+        )
+
+    # Case 1: all three hard gates clear their floors (CI lower bound >= floor).
+    if g_rw_everysec == "P" and g_mix_everysec == "P" and g_rw_no == "P":
+        return RedesignDDecision(
+            case_id=1,
+            outcome="PASS",
+            reason=(
+                "redesign_d cleared all three hard gates "
+                "(rw50_p16_everysec >= 0.90, rw50_mix16_p16_everysec >= 0.85, "
+                "rw50_p16_no >= 0.90) with SIGKILL gate passed"
+            ),
+        )
+
+    # Case 2: at least one hard gate's CI upper bound is strictly below floor.
+    if g_rw_everysec == "F" or g_mix_everysec == "F" or g_rw_no == "F":
+        return RedesignDDecision(
+            case_id=2,
+            outcome="FAIL",
+            reason=(
+                f"redesign_d failed at least one hard gate "
+                f"(rw_everysec={g_rw_everysec}, mix_everysec={g_mix_everysec}, "
+                f"rw_no={g_rw_no})"
+            ),
+        )
+
+    # Case 3: no gate failed, at least one straddles its floor -> escalate.
+    return RedesignDDecision(
+        case_id=3,
+        outcome="INTERMEDIATE",
+        reason=(
+            f"no hard gate failed but at least one straddles its floor "
+            f"(rw_everysec={g_rw_everysec}, mix_everysec={g_mix_everysec}, "
+            f"rw_no={g_rw_no}); escalate without post-hoc edits or auto-rerun"
         ),
     )
