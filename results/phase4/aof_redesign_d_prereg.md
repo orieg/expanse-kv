@@ -1,0 +1,148 @@
+# Pre-Registration (DRAFT): `#139` / `#84` AOF Buffer-Swap Redesign ("Redesign D") vs `main`
+
+**Status:** `DRAFT` — **NOT LOCKED** (`AGENTS.md` §5, §8.7, §8.8 commit 2). Locking, dry run, implementation, and EC2 execution each require separate explicit owner decisions.  
+**Tracking issues:** `#139` (Redesign D), parent `#84` (SIGKILL durability under `everysec` / `no`).  
+**Novelty tier:** `Engineering` (leader-follower `Vec<u8>` buffer-swap AOF redesign moving `write(2)` out of `buf_mutex` while preserving zero-loss `SIGKILL` durability under `everysec` and `no`).  
+**Step 0 bounds & decision model (merged in `#140` @ `b25b795`):** [`scripts/prereg_bounds.py`](../../scripts/prereg_bounds.py) + reference-pinned tests [`scripts/test_prereg_bounds.py`](../../scripts/test_prereg_bounds.py) (`23/23` passing).  
+**Runner & analyzer:** [`scripts/bench_aof_redesign_d.sh`](../../scripts/bench_aof_redesign_d.sh), [`scripts/analyze_aof_redesign_d.py`](../../scripts/analyze_aof_redesign_d.py).  
+**Results path:** Committed canonical results will live under `results/phase4/aof_redesign_d/` beside this pre-registration; quick/scratch runs write only to `results/quick/` (gitignored, `AGENTS.md` §8.5).
+
+---
+
+## 1. Motivation, Architecture & Step 0 Sensitivity Table
+
+### 1.1 Measured Motivation (v2 AOF Ablation, `COMPLETE / Case 3 / PROCEED_D`)
+
+Provenance: `(measured: 16-vCPU AMD EPYC 9R14 / c7a.4xlarge, 30 GiB RAM, Linux 6.18.62-127.181.amzn2023.x86_64, encrypted gp3 3000 IOPS / 125 MiB/s XFS, f7cbd5d)` from [`results/phase4/aof_ablation_v2/aof_ablation_v2_bench.json`](aof_ablation_v2/aof_ablation_v2_bench.json):
+
+- Naive reply-path `write(2)` under `aof_mutex` (`arm_c`, `3371adc`) missed both governing targets:
+  - `rw50_p16_everysec`: `arm_c / main = 0.778667` `[0.767351, 0.789983]` (target `>= 0.90`)
+  - `rw50_mix16_p16_everysec`: `arm_c / main = 0.700080` `[0.689326, 0.710834]` (target `>= 0.85`)
+  - `rw50_p16_no` (no `fdatasync`): `arm_c / main = 0.768474` `[0.762943, 0.774006]`
+- Confound-free reply-path `write(2)` headroom `(arm_a - arm_c) / main` was `+0.199375` `[0.194156, 0.204595]` (`rw50_p16_everysec`), `+0.266311` `[0.257299, 0.275324]` (`rw50_mix16_p16_everysec`), and `+0.205836` `[0.201168, 0.210505]` (`rw50_p16_no`).
+- **`arm_a` is NOT an upper bound for Redesign D:** `arm_a` skips reply-path `write(2)` and violates `SIGKILL` durability; Redesign D executes real `write(2)` before replying while also replacing `BufWriter` under `aof_mutex` with a `Vec<u8>` buffer swap (`buf_mutex` + `io_mutex`) and removing the 256 KiB `BufWriter` auto-flush stall from `buf_mutex`.
+
+### 1.2 Ratified Design Scope (`#139`, Option 1)
+
+- **Lock split:** `buf_mutex` (pure memory, zero syscalls: `staging: Vec<u8>`, `next_emit_seq`, reorder `pending`, `waiter_results`, `faulted`, `waiters`) and `io_mutex` (serializes `write(2)`, `sync_data()`, and `BGREWRITEAOF` file swap, paired with `aof_flushed_seq: AtomicU64`), strict lock order `tx_gate -> aof_key_locks[0..63] -> io_mutex -> buf_mutex`.
+- **`sync_data()` placement:** `sync_data()` stays under `io_mutex` in this first version; batch p99 latency is reported on every cell so its tail cost is visible.
+- **Confound disclosure (`everysec` vs `no`):** On `everysec` cells, `main` still executes `apply_fsync_policy` inline (`crates/expanse-kv-persist/src/aof.rs:218-229`) whereas `redesign_d` offloads `everysec` `fdatasync` to the 1 s background tick. The third hard gate `rw50_p16_no >= 0.90` performs zero `fdatasync` and isolates the reply-path `write(2)` redesign with no `fdatasync` confound.
+- **Design notes:** A follower blocking on `std::sync::Mutex` (`io_mutex`) stalls its `current_thread` worker during another worker's `write(2)` (same blocking model as current `aof_mutex`); a short write after the swap leaves a partial frame handled by incomplete-tail discard (`#95`) plus the latched fault (`#93`); `-ERR`-after-apply is inherited from `main` with its window extending to batch end (`finalize_batch_aof`).
+
+### 1.3 Step 0 Sensitivity Table (Verbatim Output of `python3 scripts/prereg_bounds.py`)
+
+Both `write_syscall_us` (per-batch `write(2)` cost) and `coalesced_batches_per_write` (`k`) are **unmeasured empirical residuals**. The table below reports only the necessary single-server `io_mutex` saturation limit (Kleinrock 1975, Vol. I, Chapter 1: $\rho = \lambda S \le 1$) and does **not** imply a `PASS` prior:
+
+| Hard-Gate Cell | V2 `main` `qps_mean` `(measured: c7a.4xlarge, f7cbd5d)` | `ops_per_batch` Basis | Ratio `(target)` | Required Coalescing @ `write_us = 10 / 20 / 30 us` `(projected)` | `max_write_us` @ `k = 1 / 2 / 4` `(projected)` |
+| :--- | :---: | :--- | :---: | :--- | :---: |
+| `rw50_p16_everysec` | `1,009,653.7` QPS | 16 (32 writer conns, P=16) | `0.90` | clears with no coalescing (k = 1) / 1.136 / 1.704 | `17.608` / `35.216` / `70.431 us` |
+| `rw50_p16_no` | `1,054,406.6` QPS | 16 (32 writer conns, P=16) | `0.90` | clears with no coalescing (k = 1) / 1.186 / 1.779 | `16.860` / `33.721` / `67.442 us` |
+| `rw50_mix16_p16_everysec` | `2,306,043.9` QPS | 32 (16 reader + 16 writer conns, P=16) | `0.85` | clears with no coalescing (k = 1) / 1.225 / 1.838 | `16.325` / `32.651` / `65.302 us` |
+
+---
+
+## 2. Arms, Cells, Schedule & Disjoint Seed Band
+
+### 2.1 Arms (`3` Server Arms + Shared Client)
+
+No `arm_c` arm is run: the gate is the within-campaign `redesign_d / main` ratio. All binaries are built `--release --locked` on the same host outside the timed window (one arm at a time with `CARGO_TARGET_DIR` deleted immediately after copying; `main` and `redesign_d` must have distinct binary SHA-256 digests; `main_null` reuses the exact `main` binary).
+
+| Role | Arm ID | Commit SHA | Notes |
+| :--- | :--- | :--- | :--- |
+| Shared client | `client` | `8beaa165018716ca15106654d5fe3cebed58bac0` | `fair_comparative_bench` (same pinned client as v1/v2) |
+| Server baseline | `main` | `<TO BE FILLED AT LOCK>` | Pinned `origin/main` commit at lock |
+| Null control | `main_null` | `<SAME AS main AT LOCK>` | Identical `main` binary run as an independent interleaved arm |
+| Candidate | `redesign_d` | `<TO BE FILLED AT LOCK>` | **Unset until implementation PR exists; no placeholder SHA. Runner exits non-zero while unset.** |
+
+### 2.2 Cell Matrix (`6` Cells, Identical to v2)
+
+All 6 cells use `N = 50,000` keys, `64 B` values, `32` connections, server pinned to physical cores `0-7`, client pinned to physical cores `8-15`, fresh server process and fresh empty AOF file on the real XFS block device per `(block, cell, arm)` run (deleted immediately after recording `aof_bytes`):
+
+| Cell | `maxmemory` | AOF `fsync` | `P` | Ops / rep | Role |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| `rw50_p16_everysec` | `0` | `everysec` | `16` | `7,500,000` | **Hard gate** (`redesign_d / main >= 0.90`) |
+| `rw50_p16_no` | `0` | `no` | `16` | `7,500,000` | **Hard gate** (`redesign_d / main >= 0.90`, zero `fdatasync`) |
+| `rw50_mix16_p16_everysec` | `0` | `everysec` | `16` | `30,000,000` | **Hard gate** (`redesign_d / main >= 0.85`; `--reader-conns 16`, `NOT_COMPARABLE` checksum) |
+| `rw50_p1_everysec` | `0` | `everysec` | `1` | `3,500,000` | Reported guardrail (non-gated) |
+| `rw50_p1_no` | `0` | `no` | `1` | `3,500,000` | Reported guardrail (non-gated) |
+| `evict_p16_everysec` | `4,194,304` (`allkeys-lru`) | `everysec` | `16` | `900,000` | Reported guardrail (non-gated; `#105` interaction) |
+
+### 2.3 Cell-Major Schedule & Disjoint Seeds
+
+- **Schedule:** Cell-major interleaving (`block -> cell -> 3 arms`), `B = 8` blocks × `reps_per_block = 5` (`n = 40` replicates per arm/cell, `144` cell-arm runs, `720` replicate measurements). Arm order at `(block, cell_idx)` is sourced directly from `scripts/prereg_bounds.py::redesign_d_arm_order` (never re-derived in bash), cycling all `3! = 6` permutations across the `48` `(block, cell)` slots:
+  - Exact `16/16/16` position balance for `main`, `main_null`, and `redesign_d`.
+  - Exact `{1: 32, 2: 16}` adjacency-gap parity and `24/24` precedence parity for `main_null` and `redesign_d` relative to `main`.
+- **Fresh, pairwise-disjoint seed bands (pinned by unit test in `scripts/test_analyze_aof_redesign_d.py`):**
+  - Prior v1 ablation (`results/phase4/aof_ablation_prereg.md`): `seed_base = 0`, `B = 4 × 5` → seeds **`0..19`** (inclusive).
+  - Prior v2 ablation (`results/phase4/aof_ablation_v2_prereg.md`): `seed_base = 100`, `B = 8 × 5` → seeds **`100..139`** (inclusive).
+  - Redesign D (this pre-registration): **`seed_base = 200`**, `B = 8 × 5` → `--seed-offset (200 + b * 5)` for `b = 0..7`, seeds **`200..239`** (inclusive), strictly disjoint from both v1 and v2.
+- **Host-load snapshots & discard policy (`AGENTS.md` §8.11):** Identical to v2 — `pre`, `mid` (`mid_delay_s = 15`), and `post` host snapshots logged to `logs/host_snapshots.jsonl` for every `(arm, block, cell)` run. In-window mid check requires `mid_offset_s >= 15.0 s`, `post_ts - mid_ts >= 1.0 s`, and `client_alive == true` on all `144/144` runs (`mid_fraction` recorded descriptively only). Block discard iff `free_gib < 20` or any foreign user process `> 50%` of one core (`max_discards = 2`; 3rd aborts `UNRUN`).
+
+---
+
+## 3. Pre-Timing `SIGKILL` Correctness Gate (Mandatory, Fail-Closed)
+
+Before **any** timed benchmark cell executes, the runner MUST execute the pre-timing correctness gate against the exact pinned `redesign_d` commit and record its structured result in `sigkill_gate.json` (`{"passed": true, "commit": "<40-hex>", "checks": [...]}`). If `sigkill_gate.json` is missing, malformed, mismatched on commit SHA, or `"passed" != true`, `scripts/analyze_aof_redesign_d.py` short-circuits to **`Case 0 (UNRUN)`** and exits non-zero.
+
+### 3.1 Concrete `SIGKILL` Zero-Loss Specification
+
+- **Workload:** Multi-connection pipelined mutating workload (`>= 4` concurrent TCP clients issuing pipelined `SET`/`INCR`/`DEL` batches with unique tracked keys/values) against a real `expanse-kv` server process writing its AOF to a real filesystem.
+- **`fsync` modes:** Both `--fsync everysec` AND `--fsync no`.
+- **Kill points:** At least **`6` independent `SIGKILL` kill points** (`>= 3` under `everysec` + `>= 3` under `no`, issued immediately with `0 ms` post-ack wait after clients receive `+OK` / integer replies, plus idle-tick coverage under `no` and eviction coverage across policies).
+- **Pass criterion:** After restarting the server against the same AOF file and replaying it, **zero acknowledged writes are missing** (`100%` of acknowledged keys/values present and exact after replay; any trailing partial frame discarded cleanly).
+
+### 3.2 Required Accompanying Durability & Parity Checks (`#139`)
+
+Every check below must pass on the pinned `redesign_d` commit as part of the pre-timing gate record:
+1. `sigkill_zero_acked_write_loss_under_everysec_and_no` (new fail-then-pass test: `>= 6` immediate `SIGKILL` kill points across `everysec` and `no`, zero acked write loss).
+2. `tcp_aof_no_idle_tick_survives_sigkill` (`#118` idle-tick durability under `no`).
+3. `tcp_aof_eviction_sigkill_recovery_across_fsync_policies` (`#105` eviction-delete ordering across `SIGKILL`).
+4. `#93` latched error-state tests (including post-swap `write(2)` fault latching and batch-end `-ERR` rewrite for un-flushed replies).
+5. `#95` `MULTI`/`EXEC` atomic framing and EOF-truncation discard tests.
+6. `BGREWRITEAOF` concurrent writer / active buffer-swap race tests.
+7. TLS (`handle_resp_conn`) batch-end `finalize_batch_aof` parity test.
+
+---
+
+## 4. Statistical Inference, Hard Gates, Guardrails, Falsifiers & Decision Table
+
+### 4.1 Primary Statistic & Null Equivalence Control
+
+- **Primary statistic:** Per-cell block ratios `r_b = qps_mean(redesign_d, b) / qps_mean(main, b)` for `b = 0..7`, aggregated via the conservative **8-block paired-`t` 95% confidence interval (`df = 7`, `t_{0.975, 7} = 2.364624`)** computed by `scripts/prereg_bounds.py::block_t_ci95`. Per-replicate BCa 95% bootstrap intervals (`2,000` resamples over `n = 40`, seed `42`) are reported descriptively only.
+- **Unrounded `P` / `F` / `I` classification (`scripts/prereg_bounds.py::classify_lower_bound`):**
+  - `P` (Pass): unrounded `ci_lo >= threshold`
+  - `F` (Fail): unrounded `ci_hi < threshold`
+  - `I` (Intermediate): `ci_lo < threshold <= ci_hi` (straddles threshold)
+- **Null equivalence control (`scripts/prereg_bounds.py::check_null_equivalence`):** On every cell, the 8-block `t` 95% CI of `main_null / main` must lie entirely inside **`[0.96, 1.04]`** (`±4%`). Any cell whose null CI exits `[0.96, 1.04]` is marked `INVALID_NULL`.
+
+### 4.2 Hard Gates vs Reported Guardrails (Ratified in `#139`)
+
+- **Hard gates (8-block `t` 95% CI lower bound `>=` floor, `AGENTS.md` §8.4):**
+  - `g_rw_everysec`: `redesign_d / main` on `rw50_p16_everysec` **`>= 0.90`**
+  - `g_mix_everysec`: `redesign_d / main` on `rw50_mix16_p16_everysec` **`>= 0.85`**
+  - `g_rw_no`: `redesign_d / main` on `rw50_p16_no` **`>= 0.90`** *(confound-free, zero `fdatasync`)*
+- **Reported guardrails (always reported, NEVER gated):**
+  - `rw50_p1_everysec` (`redesign_d / main` + `qps_mean`)
+  - `rw50_p1_no` (`redesign_d / main` + `qps_mean`)
+  - `evict_p16_everysec` (`redesign_d / main` + `qps_mean`)
+  - Batch `p99_us_mean` on **all 6 cells** (specifically making any `sync_data()`-under-`io_mutex` tail latency cost visible for follow-up review).
+
+### 4.3 Falsifiers (What Invalidates or Fails the Campaign)
+
+1. **Correctness falsifier (`Case 0 -> UNRUN`):** Pre-timing `SIGKILL` correctness gate record missing, commit-mismatched, or `passed != true`; or any timed run with `error_replies != 0`, empty AOF, missing/unparsed JSON, truncated replicates, or AOF checksum mismatch on any of the `5/6` comparable cells (`rw50_mix16_p16_everysec` is `NOT_COMPARABLE` with `error_replies == 0` enforced).
+2. **Measurement-validity falsifier (`Case 0 -> UNRUN`):** Any of the 3 hard-gate cells (`rw50_p16_everysec`, `rw50_mix16_p16_everysec`, `rw50_p16_no`) has `status != OK` (`UNRUN` or `INVALID_NULL`); OR `>= 2` of the 6 cells have `INVALID_NULL`; OR any of the `144` runs violates the in-window mid-snapshot timing check (`mid_offset_s < 15.0 s`, `post - mid < 1.0 s`, or `client_alive != true`); OR host contamination forces a 3rd block discard.
+3. **Performance falsifier (`Case 2 -> FAIL`):** Any of the 3 hard gates classifies as `F` (unrounded 8-block `t` 95% CI upper bound strictly below its floor: `< 0.90` on `rw50_p16_everysec`, `< 0.85` on `rw50_mix16_p16_everysec`, or `< 0.90` on `rw50_p16_no`).
+4. **Non-locked parameter guard (`SCRATCH`):** Any override of locked parameters (`blocks`, `reps_per_block`, `seed_base`, `mid_delay_s`, ops, `n_keys`, `evict_maxmemory`, CPU sets, or arm SHAs) forces `status = "SCRATCH"` and suppresses canonical Cases 1–3 verdicts.
+
+### 4.4 Exhaustive Decision Truth Table (`scripts/prereg_bounds.py::decide_redesign_d`)
+
+The analyzer delegates directly to `prereg_bounds.decide_redesign_d` (no reimplementation). Over the `3^3 = 27` valid `{P, F, I}^3` states:
+
+| Case | Condition | Outcome | Partition Count (of 27) | Action / What Outcome Leads To |
+| :---: | :--- | :--- | :---: | :--- |
+| **0** | `not sigkill_gate_passed` **OR** any of `(rw_everysec, mix_everysec, rw_no)` status `!= OK` **OR** `invalid_null_cell_count >= 2` **OR** mid-window timing / artifact failure | **`UNRUN`** | *(short-circuit)* | **Stop and report.** Campaign is inadmissible; never auto-rerun without explicit owner approval. |
+| **1** | `g_rw_everysec == P` **AND** `g_mix_everysec == P` **AND** `g_rw_no == P` | **`PASS`** | `1` | Commit results PR, review reported guardrails (p99 and `P=1`/eviction cells) with owner, and proceed toward merging Redesign D and closing `#139` / `#84`. |
+| **2** | Not Case 0, **AND** at least one of `(g_rw_everysec, g_mix_everysec, g_rw_no)` is `F` | **`FAIL`** | `19` | **Do not merge Redesign D as-is.** Commit results PR with honest `FAIL` verdict; owner decides whether to profile bottlenecks / design a follow-up (e.g., moving `sync_data()` outside `io_mutex` or alternative architecture). |
+| **3** | Not Cases 0–2 (no `F`, at least one `I`) | **`INTERMEDIATE`** | `7` | **Escalate to owner.** Commit results PR with `INTERMEDIATE` verdict; **no post-hoc threshold edits and no auto-rerun.** |
+
+**No post-hoc edits / no auto-rerun (`AGENTS.md` §8.7):** Thresholds, method, and sample size are frozen at lock. `UNRUN` and `INTERMEDIATE` campaigns are never automatically rerun without explicit owner approval.
