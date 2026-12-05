@@ -518,18 +518,18 @@ def serialized_write_throughput_cap(
     ops_per_write: float,
     write_syscall_us: float,
 ) -> float:
-    """Single-server throughput ceiling (ops/s) of a serialized ``write(2)`` lock.
+    """Single-server utilization/saturation throughput limit (ops/s) of a
+    serialized ``write(2)`` lock.
 
-    If a single serialized ``io_mutex`` executes one ``write(2)`` taking
-    ``write_syscall_us`` microseconds per ``ops_per_write`` operations, the
-    maximum sustainable arrival rate before utilization reaches 100% is:
+    If a single serialized ``io_mutex`` executes one ``write(2)`` taking service
+    time ``S = write_syscall_us * 1e-6`` seconds per ``ops_per_write``
+    operations, the single-server utilization/saturation limit
+    (``rho = lambda * S <= 1``, i.e. ``lambda <= 1 / S``) yields:
         lambda_max = ops_per_write / (write_syscall_us * 1e-6).
 
-    Primary sources:
-      - Little, J. D. C. (1961), "A Proof for the Queuing Formula: L = lambda W",
-        Operations Research 9(3):383-387.
-      - Kleinrock, L. (1975), Queueing Systems, Vol. I: Theory, §1.2
-        (single-server saturation ceiling rho = lambda / mu <= 1).
+    Primary source:
+      - Kleinrock, L. (1975), Queueing Systems, Vol. I: Theory, Chapter 1
+        (single-server utilization/saturation limit rho = lambda / mu <= 1).
 
     This is a necessary upper bound on throughput, not a prediction:
     ``write_syscall_us`` and ``ops_per_write`` are unmeasured empirical residuals.
@@ -546,9 +546,9 @@ def coalesced_syscall_rate(
 ) -> float:
     """Expected ``write(2)`` syscall rate (syscalls/s) under batch coalescing.
 
-    When each connection batch contains ``ops_per_batch`` operations (e.g.
-    mutating ops per pipeline flush) and leader-follower group commit coalesces
-    ``coalesced_batches_per_write`` batches per ``write(2)``, the syscall rate is:
+    When each flushing batch corresponds to ``ops_per_batch`` client operations
+    and leader-follower group commit coalesces ``coalesced_batches_per_write``
+    batches per ``write(2)``, the syscall rate is:
         r_write = qps / (ops_per_batch * coalesced_batches_per_write).
 
     Relative to uncoalesced per-batch flushing (``coalesced_batches_per_write = 1``),
@@ -568,14 +568,17 @@ def min_coalescing_for_target(
     ops_per_batch: float,
     write_syscall_us: float,
 ) -> float:
-    """Minimum coalescing factor ``k_min`` (batches per ``write(2)``) needed for
-    the serialized ``io_mutex`` ceiling to clear ``target_ratio * base_qps``.
+    """Algebraic coalescing ratio ``k_raw`` needed for the serialized
+    ``io_mutex`` saturation limit to clear ``target_ratio * base_qps``.
 
     Derived directly from ``serialized_write_throughput_cap(ops_per_batch * k,
-    write_syscall_us) >= target_ratio * base_qps`` (Little 1961 / Kleinrock 1975):
-        k_min = (target_ratio * base_qps * write_syscall_us * 1e-6) / ops_per_batch.
+    write_syscall_us) >= target_ratio * base_qps`` (Kleinrock 1975, Chapter 1):
+        k_raw = (target_ratio * base_qps * write_syscall_us * 1e-6) / ops_per_batch.
 
-    Necessary condition only; clearing ``k_min`` does not guarantee PASS because
+    Note: ``k_raw < 1`` is not a physical coalescing factor (at most one
+    ``write(2)`` occurs per batch). Use ``required_coalescing_for_target`` for
+    the physically clamped ``max(1.0, k_raw)`` factor and human-readable label.
+    Necessary condition only; clearing it does not guarantee PASS because
     ``buf_mutex`` contention, queueing delay, and ``fdatasync`` are excluded.
     """
     _validate_positive_finite("base_qps", base_qps)
@@ -585,6 +588,27 @@ def min_coalescing_for_target(
     return (target_ratio * base_qps * write_syscall_us * 1e-6) / ops_per_batch
 
 
+def required_coalescing_for_target(
+    base_qps: float,
+    target_ratio: float,
+    ops_per_batch: float,
+    write_syscall_us: float,
+) -> tuple[float, str]:
+    """Physically clamped minimum coalescing factor ``(k_eff, label)`` for
+    ``serialized_write_throughput_cap >= target_ratio * base_qps``.
+
+    Because at most one ``write(2)`` occurs per batch, any algebraic ratio
+    ``k_raw <= 1.0`` is clamped to ``k_eff = 1.0`` and labeled
+    ``"clears with no coalescing (k = 1)"``.
+    """
+    k_raw = min_coalescing_for_target(
+        base_qps, target_ratio, ops_per_batch, write_syscall_us
+    )
+    if k_raw <= 1.0:
+        return (1.0, "clears with no coalescing (k = 1)")
+    return (k_raw, f"{k_raw:.3f}")
+
+
 def max_write_us_for_target(
     base_qps: float,
     target_ratio: float,
@@ -592,9 +616,9 @@ def max_write_us_for_target(
     coalesced_batches_per_write: float,
 ) -> float:
     """Maximum per-``write(2)`` latency (us) at coalescing factor ``k`` for the
-    serialized ``io_mutex`` ceiling to clear ``target_ratio * base_qps``.
+    serialized ``io_mutex`` saturation limit to clear ``target_ratio * base_qps``.
 
-    Inverse of ``min_coalescing_for_target`` (Little 1961 / Kleinrock 1975):
+    Inverse of ``min_coalescing_for_target`` (Kleinrock 1975, Chapter 1):
         max_us = (ops_per_batch * coalesced_batches_per_write)
                  / (target_ratio * base_qps) * 1e6.
     """
@@ -623,9 +647,9 @@ def redesign_d_sensitivity_table(
     """Compute a sensitivity grid over unmeasured empirical residuals
     ``(write_syscall_us, coalesced_batches_per_write)`` for Redesign D.
 
-    For each grid pair, computes the serialized ``io_mutex`` saturation ceiling
+    For each grid pair, computes the serialized ``io_mutex`` saturation limit
     ``serialized_write_throughput_cap(ops_per_batch * k, write_syscall_us)``
-    (Little 1961; Kleinrock 1975), caps the resulting ratio against
+    (Kleinrock 1975, Chapter 1), caps the resulting ratio against
     ``non_io_ratio_cap``, and flags whether ``ratio_cap >= target_ratio``.
 
     Does NOT invert Amdahl's law from a single ratio and does NOT imply a PASS
@@ -778,3 +802,77 @@ def decide_redesign_d(
             f"rw_no={g_rw_no}); escalate without post-hoc edits or auto-rerun"
         ),
     )
+
+
+def render_redesign_d_sensitivity_markdown(bench_data: dict[str, object]) -> str:
+    """Render the Step 0 Redesign D sensitivity table from a parsed v2 bench JSON.
+
+    Reads ``cells.<cell>.qps_mean.main`` directly from the committed
+    ``results/phase4/aof_ablation_v2/aof_ablation_v2_bench.json`` payload (zero
+    I/O in this function). Op-count basis for ``ops_per_batch`` (total client
+    ops per flushing writer batch):
+      - ``rw50_p16_everysec`` and ``rw50_p16_no``: all 32 connections execute
+        50/50 ``P = 16`` pipelines, so ``ops_per_batch = 16``.
+      - ``rw50_mix16_p16_everysec``: 16 of 32 connections are read-only (never
+        flushing AOF) and 16 execute 50/50 ``P = 16`` pipelines; under balanced
+        reader/writer throughput, ``ops_per_batch = 32`` total ops per flushing
+        writer batch (conservative ``ops_per_batch = 16`` would halve ``max_write_us``
+        and double ``k_min``).
+    """
+    cells_obj = bench_data.get("cells")
+    if not isinstance(cells_obj, dict):
+        raise ValueError("bench_data missing 'cells' dict")
+
+    specs: tuple[tuple[str, float, float, str], ...] = (
+        ("rw50_p16_everysec", 0.90, 16.0, "16 (32 writer conns, P=16)"),
+        ("rw50_p16_no", 0.90, 16.0, "16 (32 writer conns, P=16)"),
+        (
+            "rw50_mix16_p16_everysec",
+            0.85,
+            32.0,
+            "32 (16 reader + 16 writer conns, P=16)",
+        ),
+    )
+
+    lines: list[str] = [
+        "| Hard-Gate Cell | V2 `main` `qps_mean` `(measured: c7a.4xlarge, f7cbd5d)` | `ops_per_batch` Basis | Ratio `(target)` | Required Coalescing @ `write_us = 10 / 20 / 30 us` `(projected)` | `max_write_us` @ `k = 1 / 2 / 4` `(projected)` |",
+        "| :--- | :---: | :--- | :---: | :--- | :---: |",
+    ]
+
+    for cell, target, ops_per_batch, basis in specs:
+        cell_entry = cells_obj.get(cell)
+        if not isinstance(cell_entry, dict):
+            raise ValueError(f"bench_data missing cell {cell!r}")
+        qps_mean = cell_entry.get("qps_mean")
+        if not isinstance(qps_mean, dict) or not isinstance(qps_mean.get("main"), (int, float)):
+            raise ValueError(f"bench_data missing numeric qps_mean.main for {cell!r}")
+        base_qps = float(qps_mean["main"])
+
+        k_labels = [
+            required_coalescing_for_target(base_qps, target, ops_per_batch, w_us)[1]
+            for w_us in (10.0, 20.0, 30.0)
+        ]
+        max_us_vals = [
+            f"{max_write_us_for_target(base_qps, target, ops_per_batch, k):.3f}"
+            for k in (1.0, 2.0, 4.0)
+        ]
+        lines.append(
+            f"| `{cell}` | `{base_qps:,.1f}` QPS | {basis} | `{target:.2f}` "
+            f"| {k_labels[0]} / {k_labels[1]} / {k_labels[2]} "
+            f"| `{max_us_vals[0]}` / `{max_us_vals[1]}` / `{max_us_vals[2]} us` |"
+        )
+    return "\n".join(lines)
+
+
+if __name__ == "__main__":
+    import json
+    import pathlib
+    import sys
+
+    bench_path = (
+        pathlib.Path(sys.argv[1])
+        if len(sys.argv) > 1
+        else pathlib.Path("results/phase4/aof_ablation_v2/aof_ablation_v2_bench.json")
+    )
+    payload = json.loads(bench_path.read_text(encoding="utf-8"))
+    print(render_redesign_d_sensitivity_markdown(payload))

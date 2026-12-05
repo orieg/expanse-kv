@@ -299,7 +299,7 @@ class PreregBoundsTests(unittest.TestCase):
     def test_serialized_write_throughput_cap_and_coalesced_syscall_rate_pinned(
         self,
     ) -> None:
-        # Little (1961) / Kleinrock (1975) exact single-server saturation ceiling:
+        # Kleinrock (1975) Chapter 1 single-server utilization/saturation limit:
         # 16 ops/write at 16 us/write -> 1,000,000 ops/s.
         self.assertAlmostEqual(
             pb.serialized_write_throughput_cap(16.0, 16.0), 1_000_000.0, places=9
@@ -340,7 +340,8 @@ class PreregBoundsTests(unittest.TestCase):
 
     def test_redesign_d_sensitivity_table_grid_and_non_io_cap(self) -> None:
         # Evaluate against committed v2 main rw50_p16_everysec baseline (1,009,653.7 QPS)
-        # with non_io_ratio_cap = 0.978 (arm_a/main empirical reference, not a prediction).
+        # with an arbitrary synthetic non_io_ratio_cap = 0.978 to exercise clamping
+        # (not an arm_a ceiling for redesign_d; issue #139 states arm_a is not an upper bound).
         rows = pb.redesign_d_sensitivity_table(
             base_qps=1_009_653.7,
             target_ratio=0.90,
@@ -498,6 +499,66 @@ class PreregBoundsTests(unittest.TestCase):
                 g_mix_everysec="P",
                 g_rw_no="P",
             )
+
+    def test_required_coalescing_clamps_below_one_and_labels_no_coalescing(
+        self,
+    ) -> None:
+        # When algebraic k_raw <= 1.0, physical coalescing clamps to 1.0 and
+        # emits "clears with no coalescing (k = 1)".
+        k_eff, label = pb.required_coalescing_for_target(
+            1_009_653.7, 0.90, 16.0, 10.0
+        )
+        self.assertEqual(k_eff, 1.0)
+        self.assertEqual(label, "clears with no coalescing (k = 1)")
+
+        # Exact boundary k_raw == 1.0 also clears with no coalescing.
+        k_eq, label_eq = pb.required_coalescing_for_target(
+            1_000_000.0, 0.90, 18.0, 20.0
+        )
+        self.assertEqual(k_eq, 1.0)
+        self.assertEqual(label_eq, "clears with no coalescing (k = 1)")
+
+        # When algebraic k_raw > 1.0, returns exact k_raw and 3-decimal label.
+        k_hi, label_hi = pb.required_coalescing_for_target(
+            1_000_000.0, 0.90, 8.0, 20.0
+        )
+        self.assertAlmostEqual(k_hi, 2.25, places=12)
+        self.assertEqual(label_hi, "2.250")
+
+    def test_render_redesign_d_sensitivity_markdown_pinned_to_committed_v2_json(
+        self,
+    ) -> None:
+        v2_path = os.path.join(
+            REPO_ROOT,
+            "results",
+            "phase4",
+            "aof_ablation_v2",
+            "aof_ablation_v2_bench.json",
+        )
+        with open(v2_path, encoding="utf-8") as fh:
+            data = json.load(fh)
+        md = pb.render_redesign_d_sensitivity_markdown(data)
+        lines = md.splitlines()
+        self.assertEqual(len(lines), 5)
+        self.assertIn(
+            "| `rw50_p16_everysec` | `1,009,653.7` QPS | 16 (32 writer conns, P=16) "
+            "| `0.90` | clears with no coalescing (k = 1) / 1.136 / 1.704 "
+            "| `17.608` / `35.216` / `70.431 us` |",
+            lines[2],
+        )
+        self.assertIn(
+            "| `rw50_p16_no` | `1,054,406.6` QPS | 16 (32 writer conns, P=16) "
+            "| `0.90` | clears with no coalescing (k = 1) / 1.186 / 1.779 "
+            "| `16.860` / `33.721` / `67.442 us` |",
+            lines[3],
+        )
+        self.assertIn(
+            "| `rw50_mix16_p16_everysec` | `2,306,043.9` QPS "
+            "| 32 (16 reader + 16 writer conns, P=16) "
+            "| `0.85` | clears with no coalescing (k = 1) / 1.225 / 1.838 "
+            "| `16.325` / `32.651` / `65.302 us` |",
+            lines[4],
+        )
 
 
 if __name__ == "__main__":
