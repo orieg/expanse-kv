@@ -1,0 +1,116 @@
+{
+  "passed": true,
+  "commit": "2b1da44f8f93c13c3aa082e7903044a9c198a9b7",
+  "checks": [
+    {
+      "name": "sigkill_zero_acked_write_loss",
+      "package": "expanse-kv",
+      "target": "--test server_integration",
+      "exact_path": "sigkill_zero_acked_write_loss_under_everysec_and_no",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "tcp_aof_no_idle_tick_sigkill",
+      "package": "expanse-kv",
+      "target": "--test server_integration",
+      "exact_path": "tcp_aof_no_idle_tick_survives_sigkill",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "tcp_aof_eviction_sigkill",
+      "package": "expanse-kv",
+      "target": "--test server_integration",
+      "exact_path": "tcp_aof_eviction_sigkill_recovery_across_fsync_policies",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "aof_fault_latch_append_recovery",
+      "package": "expanse-kv",
+      "target": "--lib",
+      "exact_path": "router::tests::aof_fault_latch_prevents_mid_log_gap_on_append_failure_and_recovers",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "aof_fault_latch_sync_everysec",
+      "package": "expanse-kv",
+      "target": "--lib",
+      "exact_path": "router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "aof_fault_latch_short_write",
+      "package": "expanse-kv",
+      "target": "--lib",
+      "exact_path": "router::tests::aof_fault_latch_prevents_mid_log_corruption_after_short_write",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "aof_multi_exec_framing",
+      "package": "expanse-kv",
+      "target": "--lib",
+      "exact_path": "router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "bgrewriteaof_concurrent_incr",
+      "package": "expanse-kv",
+      "target": "--test server_integration",
+      "exact_path": "peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "tls_finalize_batch_aof_parity",
+      "package": "expanse-kv",
+      "target": "--test server_integration",
+      "exact_path": "tls_finalize_batch_aof_survives_sigkill",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    },
+    {
+      "name": "aof_read_before_logged_visibility",
+      "package": "expanse-kv",
+      "target": "--lib",
+      "exact_path": "router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply",
+      "passed": 1,
+      "failed": 0,
+      "ignored": 0,
+      "exit_code": 0,
+      "ok": true
+    }
+  ]
+}

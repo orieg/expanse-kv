@@ -1,0 +1,166 @@
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration sigkill_zero_acked_write_loss_under_everysec_and_no -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration tcp_aof_no_idle_tick_survives_sigkill -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration tcp_aof_eviction_sigkill_recovery_across_fsync_policies -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_fault_latch_prevents_mid_log_gap_on_append_failure_and_recovers -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_fault_latch_prevents_mid_log_corruption_after_short_write -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration tls_finalize_batch_aof_survives_sigkill -- --exact --nocapture
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply -- --exact --nocapture
+[campaign] Building client (fair_comparative_bench @ 8beaa16)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+ Downloading crates ...
+  Downloaded pin-project-lite v0.2.18
+  Downloaded expanse-trie v0.19.0
+   Compiling expanse-trie v0.19.0
+   Compiling expanse-kv-bench v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_client/crates/expanse-kv-bench)
+    Finished `release` profile [optimized] target(s) in 18.68s
+[campaign] Building main (expanse-kv @ b25b795)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling rustls v0.23.46
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.19
+   Compiling subtle v2.6.1
+   Compiling expanse-kv-core v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_main/crates/expanse-kv-core)
+   Compiling once_cell v1.21.4
+   Compiling expanse-trie v0.20.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_main/crates/expanse-kv-persist)
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_main/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_main/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 24.77s
+[campaign] Building redesign_d (expanse-kv @ 2b1da44)...
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling zeroize v1.9.2
+   Compiling untrusted v0.9.0
+   Compiling rustls v0.23.46
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.19
+   Compiling once_cell v1.21.4
+   Compiling subtle v2.6.1
+   Compiling expanse-kv-core v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_redesign_d/crates/expanse-kv-core)
+   Compiling expanse-trie v0.20.0
+   Compiling cc v1.12.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling expanse-kv-persist v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_redesign_d/crates/expanse-kv-persist)
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling socket2 v0.6.5
+   Compiling mio v1.2.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling expanse-kv-engine v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_redesign_d/crates/expanse-kv-engine)
+   Compiling rustls-webpki v0.103.17
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_redesign_d/crates/expanse-kv-server)
+    Finished `release` profile [optimized] target(s) in 24.81s
+[campaign] Starting block 0/8 (seed_offset=200, mode=cell_major)
+[campaign]   block_0 cell_0 (rw50_p16_everysec): order=main main_null redesign_d
+[campaign]   block_0 cell_1 (rw50_p16_no): order=main redesign_d main_null
+[campaign]   block_0 cell_2 (rw50_p1_everysec): order=main_null main redesign_d
+[campaign]   block_0 cell_3 (rw50_p1_no): order=main_null redesign_d main
+[campaign]   block_0 cell_4 (rw50_mix16_p16_everysec): order=redesign_d main main_null
+[campaign]   block_0 cell_5 (evict_p16_everysec): order=redesign_d main_null main
+[campaign] Starting block 1/8 (seed_offset=205, mode=cell_major)
+[campaign]   block_1 cell_0 (rw50_p16_everysec): order=main redesign_d main_null
+[campaign]   block_1 cell_1 (rw50_p16_no): order=main_null main redesign_d
+[campaign]   block_1 cell_2 (rw50_p1_everysec): order=main_null redesign_d main
+[campaign]   block_1 cell_3 (rw50_p1_no): order=redesign_d main main_null
+[campaign]   block_1 cell_4 (rw50_mix16_p16_everysec): order=redesign_d main_null main
+[campaign]   block_1 cell_5 (evict_p16_everysec): order=main main_null redesign_d
+[campaign] Starting block 2/8 (seed_offset=210, mode=cell_major)
+[campaign]   block_2 cell_0 (rw50_p16_everysec): order=main_null main redesign_d
+[campaign]   block_2 cell_1 (rw50_p16_no): order=main_null redesign_d main
+[campaign]   block_2 cell_2 (rw50_p1_everysec): order=redesign_d main main_null
+[campaign]   block_2 cell_3 (rw50_p1_no): order=redesign_d main_null main
+[campaign]   block_2 cell_4 (rw50_mix16_p16_everysec): order=main main_null redesign_d
+[campaign]   block_2 cell_5 (evict_p16_everysec): order=main redesign_d main_null
+[campaign] Starting block 3/8 (seed_offset=215, mode=cell_major)
+[campaign]   block_3 cell_0 (rw50_p16_everysec): order=main_null redesign_d main
+[campaign]   block_3 cell_1 (rw50_p16_no): order=redesign_d main main_null
+[campaign]   block_3 cell_2 (rw50_p1_everysec): order=redesign_d main_null main
+[campaign]   block_3 cell_3 (rw50_p1_no): order=main main_null redesign_d
+[campaign]   block_3 cell_4 (rw50_mix16_p16_everysec): order=main redesign_d main_null
+[campaign]   block_3 cell_5 (evict_p16_everysec): order=main_null main redesign_d
+[campaign] Starting block 4/8 (seed_offset=220, mode=cell_major)
+[campaign]   block_4 cell_0 (rw50_p16_everysec): order=redesign_d main main_null
+[campaign]   block_4 cell_1 (rw50_p16_no): order=redesign_d main_null main
+[campaign]   block_4 cell_2 (rw50_p1_everysec): order=main main_null redesign_d
+[campaign]   block_4 cell_3 (rw50_p1_no): order=main redesign_d main_null
+[campaign]   block_4 cell_4 (rw50_mix16_p16_everysec): order=main_null main redesign_d
+[campaign]   block_4 cell_5 (evict_p16_everysec): order=main_null redesign_d main
+[campaign] Starting block 5/8 (seed_offset=225, mode=cell_major)
+[campaign]   block_5 cell_0 (rw50_p16_everysec): order=redesign_d main_null main
+[campaign]   block_5 cell_1 (rw50_p16_no): order=main main_null redesign_d
+[campaign]   block_5 cell_2 (rw50_p1_everysec): order=main redesign_d main_null
+[campaign]   block_5 cell_3 (rw50_p1_no): order=main_null main redesign_d
+[campaign]   block_5 cell_4 (rw50_mix16_p16_everysec): order=main_null redesign_d main
+[campaign]   block_5 cell_5 (evict_p16_everysec): order=redesign_d main main_null
+[campaign] Starting block 6/8 (seed_offset=230, mode=cell_major)
+[campaign]   block_6 cell_0 (rw50_p16_everysec): order=main main_null redesign_d
+[campaign]   block_6 cell_1 (rw50_p16_no): order=main redesign_d main_null
+[campaign]   block_6 cell_2 (rw50_p1_everysec): order=main_null main redesign_d
+[campaign]   block_6 cell_3 (rw50_p1_no): order=main_null redesign_d main
+[campaign]   block_6 cell_4 (rw50_mix16_p16_everysec): order=redesign_d main main_null
+[campaign]   block_6 cell_5 (evict_p16_everysec): order=redesign_d main_null main
+[campaign] Starting block 7/8 (seed_offset=235, mode=cell_major)
+[campaign]   block_7 cell_0 (rw50_p16_everysec): order=main redesign_d main_null
+[campaign]   block_7 cell_1 (rw50_p16_no): order=main_null main redesign_d
+[campaign]   block_7 cell_2 (rw50_p1_everysec): order=main_null redesign_d main
+[campaign]   block_7 cell_3 (rw50_p1_no): order=redesign_d main main_null
+[campaign]   block_7 cell_4 (rw50_mix16_p16_everysec): order=redesign_d main_null main
+[campaign]   block_7 cell_5 (evict_p16_everysec): order=main main_null redesign_d
+[campaign] Running fail-loud analyzer scripts/analyze_aof_redesign_d.py...
+[analyze_aof_redesign_d] status=COMPLETE case=1 outcome=PASS (redesign_d cleared all three hard gates (rw50_p16_everysec >= 0.90, rw50_mix16_p16_everysec >= 0.85, rw50_p16_no >= 0.90) with SIGKILL gate passed)
