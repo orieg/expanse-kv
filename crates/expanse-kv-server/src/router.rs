@@ -930,9 +930,10 @@ impl ServerState {
         match self.aof_fsync {
             FsyncPolicy::EverySec => {
                 let Ok(mut io) = io_mutex.lock() else {
+                    self.latch_aof_fault(buf_mutex, "ERR AOF I/O mutex poisoned".to_string());
                     return;
                 };
-                if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex) {
+                if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex, 0) {
                     self.latch_aof_fault(buf_mutex, msg);
                     return;
                 }
@@ -966,9 +967,10 @@ impl ServerState {
             }
             FsyncPolicy::No => {
                 let Ok(mut io) = io_mutex.lock() else {
+                    self.latch_aof_fault(buf_mutex, "ERR AOF I/O mutex poisoned".to_string());
                     return;
                 };
-                if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex) {
+                if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex, 0) {
                     self.latch_aof_fault(buf_mutex, msg);
                 }
             }
@@ -977,10 +979,13 @@ impl ServerState {
     }
 
     fn latch_aof_fault(&self, buf_mutex: &Mutex<AofBufferState>, msg: String) {
-        if let Ok(mut buf) = buf_mutex.lock()
-            && buf.faulted.is_none()
-        {
-            buf.faulted = Some(msg);
+        if let Ok(mut buf) = buf_mutex.lock() {
+            if buf.faulted.is_none() {
+                buf.faulted = Some(msg);
+            }
+            if buf.waiters > 0 {
+                self.aof_cond.notify_all();
+            }
         }
         self.aof_faulted.store(true, Ordering::Release);
     }
@@ -989,6 +994,11 @@ impl ServerState {
     /// releases `buf_mutex`, and writes `io.flush_buf` to the OS page cache
     /// (`write(2)`) while holding only `io_mutex`.
     ///
+    /// When `min_emit_seq > 0`, waits on `aof_cond` until `buf.next_emit_seq >=
+    /// min_emit_seq` (or a fault latches) before swapping, ensuring that any
+    /// pre-visibility ticket already observable in the engine has been staged
+    /// into `buf.staging` before `write(2)` runs.
+    ///
     /// Lock order: caller holds `io_mutex`; acquires and drops `buf_mutex`
     /// before performing any I/O. Advances `io.flushed_seq` and
     /// `self.aof_flushed_seq` only after `write_all_to_page_cache` succeeds.
@@ -996,12 +1006,24 @@ impl ServerState {
         &self,
         io: &mut AofIoState,
         buf_mutex: &Mutex<AofBufferState>,
+        min_emit_seq: u64,
     ) -> Result<(), String> {
         io.flush_buf.clear();
         let snap_seq = {
             let mut buf = buf_mutex
                 .lock()
                 .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
+            while buf.faulted.is_none() && buf.next_emit_seq < min_emit_seq {
+                buf.waiters += 1;
+                let wait_res = self.aof_cond.wait(buf);
+                match wait_res {
+                    Ok(mut g) => {
+                        g.waiters = g.waiters.saturating_sub(1);
+                        buf = g;
+                    }
+                    Err(_) => return Err("ERR AOF buffer mutex poisoned".to_string()),
+                }
+            }
             if let Some(ref fault) = buf.faulted {
                 return Err(fault.clone());
             }
@@ -1169,9 +1191,14 @@ impl ServerState {
         }
         // Acquire `io_mutex` then `buf_mutex` in strict lock order so no
         // in-flight buffer-swap `write(2)` can race with the file replacement.
-        let mut io = io_mutex
-            .lock()
-            .map_err(|_| "ERR AOF I/O mutex poisoned".to_string())?;
+        let mut io = match io_mutex.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let msg = "ERR AOF I/O mutex poisoned".to_string();
+                self.latch_aof_fault(buf_mutex, msg.clone());
+                return Err(msg);
+            }
+        };
         let mut buf = buf_mutex
             .lock()
             .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
@@ -1304,10 +1331,15 @@ impl ServerState {
     /// flushing or fsyncing fails.
     pub fn flush_aof(&self) -> Result<(), String> {
         if let (Some(buf_mutex), Some(io_mutex)) = (&self.aof, &self.aof_io) {
-            let mut io = io_mutex
-                .lock()
-                .map_err(|_| "AOF I/O mutex poisoned".to_string())?;
-            if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex) {
+            let mut io = match io_mutex.lock() {
+                Ok(g) => g,
+                Err(_) => {
+                    let msg = "AOF I/O mutex poisoned".to_string();
+                    self.latch_aof_fault(buf_mutex, msg.clone());
+                    return Err(msg);
+                }
+            };
+            if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex, 0) {
                 self.latch_aof_fault(buf_mutex, msg.clone());
                 return Err(msg);
             }
@@ -1320,6 +1352,29 @@ impl ServerState {
             self.aof_synced_seq.store(io.synced_seq, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Records a batch reply span's AOF visibility dependency (`aof_next_seq`
+    /// observed when the command finished) for non-write commands (reads,
+    /// no-op mutations) under `FsyncPolicy::EverySec` and `FsyncPolicy::No`.
+    ///
+    /// No-op when AOF is disabled or under `FsyncPolicy::Always`.
+    #[inline]
+    pub fn record_batch_reply_dep(
+        &self,
+        conn: &mut ConnState,
+        reply_start: usize,
+        reply_end: usize,
+    ) {
+        if self.aof.is_none() || self.aof_fsync == FsyncPolicy::Always || reply_end <= reply_start {
+            return;
+        }
+        let dep_seq = self.aof_next_seq.load(Ordering::Acquire);
+        conn.pending_aof_replies.push(PendingAofReply {
+            reply_start,
+            reply_end,
+            seq_token: dep_seq,
+        });
     }
 
     /// Leader-follower buffer-swap flush ensuring all AOF bytes with sequence
@@ -1350,9 +1405,15 @@ impl ServerState {
             }
         }
 
-        let mut io = io_mutex
-            .lock()
-            .map_err(|_| ("ERR AOF I/O mutex poisoned".to_string(), 0))?;
+        let mut io = match io_mutex.lock() {
+            Ok(g) => g,
+            Err(_) => {
+                let msg = "ERR AOF I/O mutex poisoned".to_string();
+                let flushed = self.aof_flushed_seq.load(Ordering::Acquire);
+                self.latch_aof_fault(buf_mutex, msg.clone());
+                return Err((msg, flushed));
+            }
+        };
 
         let already_covered = if sync_data {
             io.synced_seq >= target_seq
@@ -1368,7 +1429,7 @@ impl ServerState {
             hook();
         }
 
-        if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex) {
+        if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex, target_seq) {
             let flushed_before = io.flushed_seq;
             self.latch_aof_fault(buf_mutex, msg.clone());
             return Err((msg, flushed_before));
@@ -1406,55 +1467,73 @@ impl ServerState {
         Ok(())
     }
 
-    /// Flushes this connection's batch of buffered AOF writes to the OS page
-    /// cache (`write(2)`) once before any reply bytes in `write_buf` leave the
-    /// server (both TCP and TLS paths).
+    /// Flushes all globally staged AOF records observable by this batch to the
+    /// OS page cache (`write(2)`) once before any reply bytes in `write_buf`
+    /// leave the server (both TCP and TLS paths, including read-only and no-op
+    /// batches).
     ///
     /// - Under `FsyncPolicy::Always`, each command already flushed and synced
     ///   inside `commit_aof_raw_ordered`, so this simply clears
     ///   `pending_aof_replies`.
-    /// - Under `FsyncPolicy::EverySec` and `FsyncPolicy::No`, calls
-    ///   `flush_aof_up_to(max_seq, false)` once per batch (`EverySec` `fsync`
-    ///   runs on the 1 s background tick). On failure, `aof_faulted` latches
-    ///   and every un-flushed non-error reply (`seq_token > flushed_seq`) is
-    ///   rewritten to `-ERR ...`, keeping reads, already-errored replies, and
-    ///   reply order intact (`#93`, `#84`, `#139`).
+    /// - Under `FsyncPolicy::EverySec` and `FsyncPolicy::No`, computes
+    ///   `target_seq = max(max_pending_seq, aof_next_seq)` and calls
+    ///   `flush_aof_up_to(target_seq, false)` once per batch (lock-free atomic
+    ///   fast path when `aof_flushed_seq >= target_seq` and `!aof_faulted`;
+    ///   `EverySec` `fsync` runs on the 1 s background tick). On failure,
+    ///   `aof_faulted` latches and every non-error reply that depends on
+    ///   unflushed state (`seq_token > flushed_seq`) is rewritten to
+    ///   `-ERR ...`, preserving already-flushed replies, pre-existing errors,
+    ///   and reply order (`#93`, `#84`, `#139`).
     pub fn finalize_batch_aof(&self, conn: &mut ConnState, write_buf: &mut Vec<u8>) {
         if self.aof.is_none() || self.aof_fsync == FsyncPolicy::Always {
             conn.pending_aof_replies.clear();
             return;
         }
-        if conn.pending_aof_replies.is_empty() {
+        if write_buf.is_empty() && conn.pending_aof_replies.is_empty() {
             return;
         }
 
-        let max_seq = conn
+        let max_pending_seq = conn
             .pending_aof_replies
             .iter()
             .map(|r| r.seq_token)
             .max()
             .unwrap_or(0);
+        let target_seq = max_pending_seq.max(self.aof_next_seq.load(Ordering::Acquire));
 
-        if let Err((err_msg, flushed_seq)) = self.flush_aof_up_to(max_seq, false) {
-            let mut rebuilt = Vec::with_capacity(write_buf.len() + 64);
-            let mut cursor = 0usize;
-            for entry in &conn.pending_aof_replies {
-                if entry.reply_start > cursor {
-                    rebuilt.extend_from_slice(&write_buf[cursor..entry.reply_start]);
+        if target_seq == 0 && !self.aof_faulted.load(Ordering::Acquire) {
+            conn.pending_aof_replies.clear();
+            return;
+        }
+
+        if let Err((err_msg, flushed_seq)) = self.flush_aof_up_to(target_seq, false) {
+            if !conn.pending_aof_replies.is_empty() {
+                let mut rebuilt = Vec::with_capacity(write_buf.len() + 64);
+                let mut cursor = 0usize;
+                for entry in &conn.pending_aof_replies {
+                    if entry.reply_start > cursor {
+                        rebuilt.extend_from_slice(&write_buf[cursor..entry.reply_start]);
+                    }
+                    let already_error = write_buf.get(entry.reply_start) == Some(&b'-');
+                    if entry.seq_token <= flushed_seq || already_error {
+                        rebuilt.extend_from_slice(&write_buf[entry.reply_start..entry.reply_end]);
+                    } else {
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        encode_simple_error(err_msg.as_bytes(), &mut rebuilt);
+                    }
+                    cursor = entry.reply_end;
                 }
-                let already_error = write_buf.get(entry.reply_start) == Some(&b'-');
-                if entry.seq_token <= flushed_seq || already_error {
-                    rebuilt.extend_from_slice(&write_buf[entry.reply_start..entry.reply_end]);
-                } else {
-                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(err_msg.as_bytes(), &mut rebuilt);
+                if cursor < write_buf.len() {
+                    rebuilt.extend_from_slice(&write_buf[cursor..]);
                 }
-                cursor = entry.reply_end;
+                *write_buf = rebuilt;
+            } else if target_seq > flushed_seq && !write_buf.is_empty() && write_buf[0] != b'-' {
+                // Direct `handle_command` caller without per-reply span tracking:
+                // rewrite the batch reply so unflushed state is never exposed.
+                write_buf.clear();
+                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                encode_simple_error(err_msg.as_bytes(), write_buf);
             }
-            if cursor < write_buf.len() {
-                rebuilt.extend_from_slice(&write_buf[cursor..]);
-            }
-            *write_buf = rebuilt;
         }
 
         conn.pending_aof_replies.clear();
@@ -9646,6 +9725,275 @@ mod tests {
                 Some(v.as_slice())
             );
         }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn aof_redesign_d_read_before_logged_visibility_flushes_before_reply() {
+        use std::sync::{Condvar, Mutex};
+
+        for policy in [FsyncPolicy::EverySec, FsyncPolicy::No] {
+            let label = match policy {
+                FsyncPolicy::EverySec => "everysec",
+                FsyncPolicy::No => "no",
+                FsyncPolicy::Always => "always",
+            };
+            let dir = std::env::temp_dir().join(format!(
+                "expanse-kv-redesign-d-read-vis-{label}-{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let aof_path = dir.join("appendonly.aof");
+            let crash_copy = dir.join("crash_snapshot.aof");
+
+            let cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path.clone()),
+                fsync_policy: policy,
+                ..ServerConfig::default()
+            };
+
+            // 1. Deterministic withheld-flush window (zero sleeps):
+            // Conn A stages SET vis:k vis:v (A's finalize_batch_aof is NOT
+            // called yet). Conn B runs read-only / no-op commands observing
+            // vis:k and calls finalize_batch_aof before its reply leaves.
+            // Snapshot AOF immediately on return (exact SIGKILL point): any
+            // value Conn B observed MUST already be in the OS page cache.
+            {
+                let state = ServerState::from_config(&cfg).unwrap();
+                let mut conn_a = ConnState::new(true);
+                let mut conn_b = ConnState::new(true);
+                let mut reader = state.engine.reader();
+                let mut out_a = Vec::new();
+                let mut out_b = Vec::new();
+
+                state.handle_command(
+                    &[b"SET", b"vis:k", b"vis:v"],
+                    &mut conn_a,
+                    &mut reader,
+                    &mut out_a,
+                );
+                assert_eq!(out_a, b"+OK\r\n");
+                // Conn A has NOT called finalize_batch_aof yet; bytes are only
+                // in buf.staging.
+
+                state.handle_command(&[b"GET", b"vis:k"], &mut conn_b, &mut reader, &mut out_b);
+                state.handle_command(
+                    &[b"SET", b"vis:k", b"other", b"NX"],
+                    &mut conn_b,
+                    &mut reader,
+                    &mut out_b,
+                );
+                state.handle_command(&[b"EXISTS", b"vis:k"], &mut conn_b, &mut reader, &mut out_b);
+
+                state.finalize_batch_aof(&mut conn_b, &mut out_b);
+                assert_eq!(out_b, b"$5\r\nvis:v\r\n$-1\r\n:1\r\n");
+
+                // Immediate crash snapshot before Conn A flushes or drops.
+                std::fs::copy(&aof_path, &crash_copy).unwrap();
+
+                let replay_cfg = ServerConfig {
+                    port: 0,
+                    aof_path: Some(crash_copy.clone()),
+                    fsync_policy: FsyncPolicy::No,
+                    ..ServerConfig::default()
+                };
+                let replayed = ServerState::from_config(&replay_cfg).unwrap();
+                assert_eq!(
+                    replayed.engine.get(b"vis:k").unwrap().as_deref(),
+                    Some(b"vis:v".as_slice()),
+                    "value observed by conn B under {label} must survive immediate crash before conn A flushes"
+                );
+            }
+
+            // 2. Deterministic hook-gated window (zero sleeps):
+            // Conn A is paused inside aof_before_swap_hook (holding io_mutex
+            // before write(2)) after staging SET hook:k hook:v. Conn B reads
+            // hook:k and calls finalize_batch_aof; Conn B MUST wait for the
+            // flush to complete before returning its reply.
+            {
+                let aof_hook_path = dir.join("hook_vis.aof");
+                let hook_cfg = ServerConfig {
+                    port: 0,
+                    aof_path: Some(aof_hook_path.clone()),
+                    fsync_policy: policy,
+                    ..ServerConfig::default()
+                };
+                let mut state = ServerState::from_config(&hook_cfg).unwrap();
+                let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+                let gate_hook = Arc::clone(&gate);
+                let first_hook = Arc::new(AtomicBool::new(true));
+                state.aof_before_swap_hook = Some(Arc::new(move || {
+                    if first_hook.swap(false, Ordering::SeqCst) {
+                        let (lk, cv) = &*gate_hook;
+                        let mut g = lk.lock().unwrap();
+                        g.0 = true;
+                        cv.notify_all();
+                        while !g.1 {
+                            g = cv.wait(g).unwrap();
+                        }
+                    }
+                }));
+                let state = Arc::new(state);
+                let st_a = Arc::clone(&state);
+                let t_a = std::thread::spawn(move || {
+                    let mut conn_a = ConnState::new(true);
+                    let mut reader = st_a.engine.reader();
+                    let mut out = Vec::new();
+                    st_a.handle_command(
+                        &[b"SET", b"hook:k", b"hook:v"],
+                        &mut conn_a,
+                        &mut reader,
+                        &mut out,
+                    );
+                    st_a.finalize_batch_aof(&mut conn_a, &mut out);
+                    out
+                });
+
+                // Wait until Conn A is paused inside io_mutex before swap.
+                {
+                    let (lk, cv) = &*gate;
+                    let mut g = lk.lock().unwrap();
+                    while !g.0 {
+                        g = cv.wait(g).unwrap();
+                    }
+                }
+
+                // Conn B observes hook:k in memory and attempts finalize_batch_aof.
+                let b_done = Arc::new(AtomicBool::new(false));
+                let b_done_t = Arc::clone(&b_done);
+                let st_b = Arc::clone(&state);
+                let t_b = std::thread::spawn(move || {
+                    let mut conn_b = ConnState::new(true);
+                    let mut reader = st_b.engine.reader();
+                    let mut out = Vec::new();
+                    st_b.handle_command(&[b"GET", b"hook:k"], &mut conn_b, &mut reader, &mut out);
+                    st_b.finalize_batch_aof(&mut conn_b, &mut out);
+                    b_done_t.store(true, Ordering::Release);
+                    out
+                });
+
+                // Release Conn A so swap + write(2) completes, unblocking Conn B.
+                {
+                    let (lk, cv) = &*gate;
+                    let mut g = lk.lock().unwrap();
+                    g.1 = true;
+                    cv.notify_all();
+                }
+
+                assert_eq!(t_a.join().unwrap(), b"+OK\r\n");
+                assert_eq!(t_b.join().unwrap(), b"$6\r\nhook:v\r\n");
+                assert!(b_done.load(Ordering::Acquire));
+
+                let replayed = ServerState::from_config(&hook_cfg).unwrap();
+                assert_eq!(
+                    replayed.engine.get(b"hook:k").unwrap().as_deref(),
+                    Some(b"hook:v".as_slice())
+                );
+            }
+
+            // 3. Fault-latch on read-only batch: if flushing Conn A's staged
+            // write fails, Conn B's GET observing that unflushed write MUST be
+            // rewritten to -ERR instead of returning unlogged state.
+            {
+                let aof_err_path = dir.join("err_vis.aof");
+                let err_cfg = ServerConfig {
+                    port: 0,
+                    aof_path: Some(aof_err_path),
+                    fsync_policy: policy,
+                    ..ServerConfig::default()
+                };
+                let mut state = ServerState::from_config(&err_cfg).unwrap();
+                state.aof_io_fault_hook = Some(Arc::new(|op, _path, _bytes| {
+                    if op == AofIoOp::Flush {
+                        return Err("injected read-visibility flush failure".to_string());
+                    }
+                    Ok(())
+                }));
+                let mut conn_a = ConnState::new(true);
+                let mut conn_b = ConnState::new(true);
+                let mut reader = state.engine.reader();
+                let mut out_a = Vec::new();
+                let mut out_b = Vec::new();
+
+                state.handle_command(
+                    &[b"SET", b"err:k", b"err:v"],
+                    &mut conn_a,
+                    &mut reader,
+                    &mut out_a,
+                );
+                state.handle_command(&[b"GET", b"err:k"], &mut conn_b, &mut reader, &mut out_b);
+                state.finalize_batch_aof(&mut conn_b, &mut out_b);
+
+                assert!(
+                    out_b.starts_with(b"-ERR AOF flush failed:"),
+                    "read of unflushed state must fail closed on flush error, got {:?}",
+                    String::from_utf8_lossy(&out_b)
+                );
+                assert!(state.aof_faulted.load(Ordering::Acquire));
+            }
+
+            std::fs::remove_dir_all(&dir).unwrap();
+        }
+    }
+
+    #[test]
+    fn aof_redesign_d_poisoned_io_mutex_latches_fault_and_refuses_writes() {
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-redesign-d-poison-io-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        state.aof_before_swap_hook = Some(Arc::new(|| {
+            panic!("intentional panic while holding io_mutex");
+        }));
+        let state = Arc::new(state);
+
+        // Trigger panic while holding io_mutex to poison it deterministically.
+        let st_panic = Arc::clone(&state);
+        let join_res = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            let mut reader = st_panic.engine.reader();
+            let mut out = Vec::new();
+            st_panic.handle_command(&[b"SET", b"p:1", b"v1"], &mut conn, &mut reader, &mut out);
+            st_panic.finalize_batch_aof(&mut conn, &mut out);
+        })
+        .join();
+        assert!(
+            join_res.is_err(),
+            "expected thread holding io_mutex to panic"
+        );
+
+        // Background tick observing poisoned io_mutex MUST latch aof_faulted.
+        state.sync_aof_if_dirty();
+        assert!(
+            state.aof_faulted.load(Ordering::Acquire),
+            "poisoned io_mutex must latch aof_faulted so staging cannot grow unbounded"
+        );
+
+        // Subsequent writes MUST be refused immediately.
+        let mut conn = ConnState::new(true);
+        let mut reader = state.engine.reader();
+        let mut out = Vec::new();
+        state.handle_command(&[b"SET", b"p:2", b"v2"], &mut conn, &mut reader, &mut out);
+        assert!(
+            out.starts_with(b"-ERR AOF is in error state"),
+            "writes after io_mutex poison must be refused, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        assert_eq!(state.engine.get(b"p:2").unwrap(), None);
 
         std::fs::remove_dir_all(&dir).unwrap();
     }

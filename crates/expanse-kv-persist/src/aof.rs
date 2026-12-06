@@ -434,6 +434,13 @@ impl AofFile {
     /// Non-empty writes set `dirty = true` so subsequent `EverySec` ticks or
     /// shutdown syncs know un-fsynced bytes exist in the page cache.
     ///
+    /// # Partial-prefix contract
+    /// On error (including short writes), a partial prefix of `bytes` may
+    /// already have reached disk. Callers MUST latch an AOF fault so no
+    /// subsequent frames are appended behind the partial prefix; [`replay_aof`]
+    /// with `truncate_incomplete_tail = true` will then discard the torn tail
+    /// cleanly at EOF on restart.
+    ///
     /// # Errors
     /// Returns [`AofError::Io`] on write failure (including short writes).
     pub fn write_all_to_page_cache(&mut self, bytes: &[u8]) -> Result<(), AofError> {
@@ -859,8 +866,10 @@ where
 /// [`AofFile`] handle *before* the rename replaces `target_path`.
 ///
 /// Mirrors [`rewrite_aof_atomic_and_open`] for callers using the split
-/// buffer-swap [`AofFile`] API. Callers should install the returned [`AofFile`]
-/// immediately and then call [`crate::sync_parent_dir`] on `target_path`.
+/// buffer-swap [`AofFile`] API. This function does **not** fsync the parent
+/// directory: the caller MUST install the returned [`AofFile`] immediately and
+/// then call [`crate::sync_parent_dir`] on `target_path` to make the rename
+/// durable across power loss.
 ///
 /// # Errors
 /// Returns [`AofError::Io`] on write, flush, sync, open, or rename failure.

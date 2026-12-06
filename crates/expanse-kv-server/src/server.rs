@@ -360,6 +360,7 @@ fn process_accum_batch(
                 let mut fast_rg = None;
                 while offset < accum.len()
                     && write_buf.len() < REPLY_FLUSH_THRESHOLD_BYTES
+                    && conn.pending_aof_replies.len() < AOF_BATCH_FLUSH_MAX_PENDING
                     && fast_ops < 32
                 {
                     let fast_slice = &accum[offset..];
@@ -367,6 +368,7 @@ fn process_accum_batch(
                         if fast_rg.is_none() {
                             fast_rg = Some(state.tx_gate.read(conn.worker_stripe));
                         }
+                        let reply_start = write_buf.len();
                         match state.engine.get_resp_with_reader(
                             reader,
                             key,
@@ -387,6 +389,7 @@ fn process_accum_batch(
                                 encode_simple_error(msg.as_bytes(), write_buf);
                             }
                         }
+                        state.record_batch_reply_dep(conn, reply_start, write_buf.len());
                         *local_cmds += 1;
                         offset += consumed;
                         fast_ops += 1;
@@ -445,7 +448,12 @@ fn process_accum_batch(
 
             match parse_command_into(slice, &mut args, limits) {
                 Ok(CommandStatus::Complete { consumed }) => {
+                    let reply_start = write_buf.len();
+                    let pending_before = conn.pending_aof_replies.len();
                     state.handle_command(&args, conn, reader, write_buf);
+                    if conn.pending_aof_replies.len() == pending_before {
+                        state.record_batch_reply_dep(conn, reply_start, write_buf.len());
+                    }
                     *local_cmds += 1;
                     offset += consumed;
                     if conn.should_close {
@@ -1043,9 +1051,9 @@ mod tests {
         let mut conn = ConnState::new(true);
         let mut reader = state.engine.reader();
 
-        // Pipeline 1500 small SET commands (~40 KiB total, well below
-        // REPLY_FLUSH_THRESHOLD_BYTES = 64 KiB for replies) so the 1024
-        // pending-AOF cap is the sole trigger that splits the batch.
+        // Pipeline 1500 small SET commands (~7.5 KiB of replies, well below
+        // REPLY_FLUSH_THRESHOLD_BYTES = 1 MiB) so the 1024 pending-AOF cap is
+        // the sole trigger that splits the batch.
         let total = 1500usize;
         let mut accum = Vec::with_capacity(total * 32);
         for i in 0..total {
@@ -1109,18 +1117,14 @@ mod tests {
 
         // Replay must recover all 1500 keys without any explicit shutdown flush.
         let replayed = ServerState::from_config(&cfg).unwrap();
-        assert_eq!(
-            replayed.engine.get(b"k0000").unwrap(),
-            Some(b"v0000".to_vec())
-        );
-        assert_eq!(
-            replayed.engine.get(b"k1023").unwrap(),
-            Some(b"v1023".to_vec())
-        );
-        assert_eq!(
-            replayed.engine.get(b"k1499").unwrap(),
-            Some(b"v1499".to_vec())
-        );
+        for i in 0..total {
+            let k = format!("k{i:04}");
+            let v = format!("v{i:04}");
+            assert_eq!(
+                replayed.engine.get(k.as_bytes()).unwrap().as_deref(),
+                Some(v.as_bytes())
+            );
+        }
 
         std::fs::remove_dir_all(&dir).unwrap();
     }
