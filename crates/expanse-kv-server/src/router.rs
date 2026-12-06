@@ -1457,10 +1457,18 @@ impl ServerState {
                     0
                 }
             }
-            // INFO exposes db0:keys= and used_memory; treat as whole-keyspace
-            // read alongside DBSIZE/SCAN/KEYS so unflushed writes are flushed
-            // before reporting keyspace/memory counts.
-            b"DBSIZE" | b"SCAN" | b"KEYS" | b"INFO" => self.aof_next_seq.load(Ordering::Acquire),
+            b"DBSIZE" | b"SCAN" | b"KEYS" => self.aof_next_seq.load(Ordering::Acquire),
+            // INFO exposes db0:keys= and used_memory when healthy, so flush
+            // staged writes before replying. Once aof_faulted is latched, INFO
+            // omits keyspace/memory counts and reports aof_faulted:1 with dep 0
+            // so operators can still diagnose the fault.
+            b"INFO" => {
+                if self.aof_faulted.load(Ordering::Acquire) {
+                    0
+                } else {
+                    self.aof_next_seq.load(Ordering::Acquire)
+                }
+            }
             b"MGET" | b"EXISTS" | b"DEL" | b"UNLINK" => args[1..]
                 .iter()
                 .map(|k| {
@@ -2812,12 +2820,21 @@ impl ServerState {
                 encode_simple_string(b"OK", out);
             }
             b"INFO" => {
-                let info = format!(
-                    "# Server\r\nredis_version:7.2.0-expanse-kv\r\n\r\n# Keyspace\r\ndb0:keys={}\r\n# Memory\r\nused_memory:{}\r\n",
-                    self.engine.dbsize(),
-                    self.engine.mem_used()
-                );
-                encode_bulk_string(info.as_bytes(), out);
+                if self.aof_faulted.load(Ordering::Acquire) {
+                    // Faulted AOF: keep INFO available for operator diagnosis
+                    // while omitting keyspace/memory counts that could reflect
+                    // an unflushed tail.
+                    let info = "# Server\r\nredis_version:7.2.0-expanse-kv\r\n\r\n# Persistence\r\naof_enabled:1\r\naof_faulted:1\r\n";
+                    encode_bulk_string(info.as_bytes(), out);
+                } else {
+                    let aof_enabled = usize::from(self.aof.is_some());
+                    let info = format!(
+                        "# Server\r\nredis_version:7.2.0-expanse-kv\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_faulted:0\r\n\r\n# Keyspace\r\ndb0:keys={}\r\n# Memory\r\nused_memory:{}\r\n",
+                        self.engine.dbsize(),
+                        self.engine.mem_used()
+                    );
+                    encode_bulk_string(info.as_bytes(), out);
+                }
             }
             b"SAVE" => {
                 if in_tx {
@@ -10396,10 +10413,13 @@ mod tests {
             out_b.clear();
             state.handle_command(&[b"INFO"], &mut conn_b, &mut reader, &mut out_b);
             state.finalize_batch_aof(&mut conn_b, &mut out_b);
+            let info_text = String::from_utf8_lossy(&out_b);
             assert!(
-                out_b.starts_with(b"-ERR AOF flush failed:"),
-                "INFO exposes keyspace/memory counts so it must fail closed while unflushed writes exist under {label}, got {:?}",
-                String::from_utf8_lossy(&out_b)
+                out_b.starts_with(b"$")
+                    && info_text.contains("aof_faulted:1")
+                    && !info_text.contains("db0:keys=")
+                    && !info_text.contains("used_memory:"),
+                "INFO under fault must stay available with aof_faulted:1 and omit unlogged counts under {label}, got {info_text:?}"
             );
 
             out_b.clear();
@@ -10831,6 +10851,88 @@ mod tests {
         );
         assert!(state.aof_faulted.load(Ordering::Acquire));
 
+        drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn aof_redesign_d_info_stays_available_under_fault_without_unlogged_counts() {
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-redesign-d-info-fault-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+        let fail_flush = Arc::new(AtomicBool::new(false));
+        let fail_flush_hook = Arc::clone(&fail_flush);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Flush && fail_flush_hook.load(Ordering::SeqCst) {
+                return Err("injected info-fault flush failure".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn_a = ConnState::new(true);
+        let mut conn_b = ConnState::new(true);
+        let mut reader = state.engine.reader();
+        let mut out = Vec::new();
+
+        // 1. Flush k1 cleanly; INFO reports aof_faulted:0 and db0:keys=1.
+        state.handle_command(&[b"SET", b"k1", b"v1"], &mut conn_a, &mut reader, &mut out);
+        state.finalize_batch_aof(&mut conn_a, &mut out);
+        assert_eq!(out, b"+OK\r\n");
+
+        out.clear();
+        state.handle_command(&[b"INFO"], &mut conn_b, &mut reader, &mut out);
+        state.finalize_batch_aof(&mut conn_b, &mut out);
+        let healthy_info = String::from_utf8_lossy(&out);
+        assert!(out.starts_with(b"$"));
+        assert!(healthy_info.contains("aof_faulted:0"));
+        assert!(healthy_info.contains("db0:keys=1"));
+        assert!(healthy_info.contains("used_memory:"));
+
+        // 2. Stage k2 and fail flush -> latched fault with unflushed tail.
+        out.clear();
+        fail_flush.store(true, Ordering::SeqCst);
+        state.handle_command(&[b"SET", b"k2", b"v2"], &mut conn_a, &mut reader, &mut out);
+        state.finalize_batch_aof(&mut conn_a, &mut out);
+        assert!(out.starts_with(b"-ERR AOF flush failed:"));
+        assert!(state.aof_faulted.load(Ordering::Acquire));
+
+        // 3. INFO stays available (bulk reply), reports aof_faulted:1, and
+        //    omits db0:keys= / used_memory: while DBSIZE still fails closed.
+        out.clear();
+        state.handle_command(&[b"INFO"], &mut conn_b, &mut reader, &mut out);
+        state.finalize_batch_aof(&mut conn_b, &mut out);
+        let fault_info = String::from_utf8_lossy(&out);
+        assert!(
+            out.starts_with(b"$"),
+            "INFO must return a bulk reply during AOF fault, got {fault_info:?}"
+        );
+        assert!(fault_info.contains("aof_enabled:1"));
+        assert!(fault_info.contains("aof_faulted:1"));
+        assert!(!fault_info.contains("db0:keys="));
+        assert!(!fault_info.contains("used_memory:"));
+
+        out.clear();
+        state.handle_command(&[b"DBSIZE"], &mut conn_b, &mut reader, &mut out);
+        state.finalize_batch_aof(&mut conn_b, &mut out);
+        assert!(
+            out.starts_with(b"-ERR AOF flush failed:"),
+            "DBSIZE must still fail closed during AOF fault with unflushed tail, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+
+        drop(reader);
         drop(state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
