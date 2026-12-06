@@ -189,7 +189,7 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
     def test_runner_refuses_to_run_when_redesign_d_sha_unset(self) -> None:
         runner = os.path.join(SCRIPTS_DIR, "bench_aof_redesign_d.sh")
         res = subprocess.run(
-            ["bash", runner, "--dry-run"],
+            ["bash", runner, "--dry-run", "--redesign-d-sha", ""],
             capture_output=True,
             text=True,
             check=False,
@@ -559,21 +559,34 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
         self.assertNotIn('"handle_resp_conn"', runner_text)
 
     def test_unpinned_or_mismatched_arm_shas_force_scratch(self) -> None:
-        # Without patching LOCKED_ARMS_REDESIGN_D (DRAFT placeholders),
-        # arbitrary 40-hex SHAs MUST be forced to SCRATCH (cannot reach COMPLETE/PASS).
+        # 1. Exact locked SHAs (unpatched LOCKED_ARMS_REDESIGN_D) produce a
+        #    canonical COMPLETE / PASS verdict.
+        locked_main = aard.LOCKED_ARMS_REDESIGN_D["main"]
+        locked_redesign = aard.LOCKED_ARMS_REDESIGN_D["redesign_d"]
         with tempfile.TemporaryDirectory() as td:
             _write_synthetic_raw(td)
-            rep = aard.analyze_campaign_redesign_d(
+            rep_locked = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(main_sha=locked_main, redesign_sha=locked_redesign),
+                snapshots=_make_valid_snapshots(),
+                sigkill_record=_make_sigkill_ok(commit=locked_redesign),
+            )
+            self.assertEqual(rep_locked["status"], "COMPLETE")
+            self.assertEqual(rep_locked["decision"]["outcome"], "PASS")
+            self.assertEqual(rep_locked["non_locked_params"], [])
+
+            # 2. Any other 40-hex arm SHA MUST be forced to SCRATCH.
+            rep_other = aard.analyze_campaign_redesign_d(
                 td,
                 meta=_make_meta(),
                 snapshots=_make_valid_snapshots(),
                 sigkill_record=_make_sigkill_ok(),
             )
-            self.assertEqual(rep["status"], "SCRATCH")
-            self.assertEqual(rep["decision"]["outcome"], "SCRATCH")
+            self.assertEqual(rep_other["status"], "SCRATCH")
+            self.assertEqual(rep_other["decision"]["outcome"], "SCRATCH")
             self.assertTrue(
-                any("arm.redesign_d=" in m for m in rep["non_locked_params"]),
-                rep["non_locked_params"],
+                any("arm.redesign_d=" in m for m in rep_other["non_locked_params"]),
+                rep_other["non_locked_params"],
             )
 
     def test_host_contamination_dirty_final_snapshot_and_excess_discards_force_unrun(

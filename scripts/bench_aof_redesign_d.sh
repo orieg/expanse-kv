@@ -2,11 +2,11 @@
 # Single-instance EC2 campaign runner for #139 / #84 AOF Buffer-Swap Redesign ("Redesign D"):
 #   - Shared client: 8beaa16 (merged PR #109 on main)
 #   - Server arms (3 arms; no arm_c):
-#       main       = <TO BE FILLED AT LOCK> (pinned origin/main baseline)
-#       main_null  = <SAME AS main AT LOCK> (identical main binary, independent interleaved null arm)
-#       redesign_d = <TO BE FILLED AT LOCK> (unset in DRAFT; runner refuses to run while unset)
+#       main       = b25b795dfc049ce19451495aecb08336339c81ea (pinned origin/main baseline)
+#       main_null  = b25b795dfc049ce19451495aecb08336339c81ea (identical main binary, independent interleaved null arm)
+#       redesign_d = 2b1da44f8f93c13c3aa082e7903044a9c198a9b7 (pinned PR #142 Redesign D Option 1)
 #
-# Pre-registration: results/phase4/aof_redesign_d_prereg.md (DRAFT)
+# Pre-registration: results/phase4/aof_redesign_d_prereg.md (LOCKED)
 # Schedule source:  scripts/prereg_bounds.py::redesign_d_arm_order
 # Analyzer:         scripts/analyze_aof_redesign_d.py
 #
@@ -60,9 +60,9 @@ OUT_PREFIX="results/quick/aof_redesign_d_bench"
 ALLOW_DIRTY=0
 
 CLIENT_SHA="8beaa165018716ca15106654d5fe3cebed58bac0"
-# Unset in DRAFT: filled explicitly at lock (no placeholder SHA).
-MAIN_SHA=""
-REDESIGN_D_SHA=""
+# Locked arm SHAs (results/phase4/aof_redesign_d_prereg.md §2.1).
+MAIN_SHA="b25b795dfc049ce19451495aecb08336339c81ea"
+REDESIGN_D_SHA="2b1da44f8f93c13c3aa082e7903044a9c198a9b7"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in

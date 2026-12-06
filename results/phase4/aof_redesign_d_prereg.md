@@ -1,6 +1,6 @@
-# Pre-Registration (DRAFT): `#139` / `#84` AOF Buffer-Swap Redesign ("Redesign D") vs `main`
+# Pre-Registration (LOCKED): `#139` / `#84` AOF Buffer-Swap Redesign ("Redesign D") vs `main`
 
-**Status:** `DRAFT` — **NOT LOCKED** (`AGENTS.md` §5, §8.7, §8.8 commit 2). Locking, dry run, implementation, and EC2 execution each require separate explicit owner decisions.  
+**Status:** `LOCKED` (`AGENTS.md` §5, §8.7, §8.8 commit 2) — locked against `main` `b25b795dfc049ce19451495aecb08336339c81ea` and `redesign_d` `2b1da44f8f93c13c3aa082e7903044a9c198a9b7`. Thresholds, method, sample size, seeds, cells, null band, decision table, and all 10 required `SIGKILL` checks are frozen; EC2 campaign execution requires its own explicit owner decision.  
 **Tracking issues:** `#139` (Redesign D), parent `#84` (SIGKILL durability under `everysec` / `no`).  
 **Novelty tier:** `Engineering` (leader-follower `Vec<u8>` buffer-swap AOF redesign moving `write(2)` out of `buf_mutex` while preserving zero-loss `SIGKILL` durability under `everysec` and `no`).  
 **Step 0 bounds & decision model (merged in `#140` @ `b25b795`):** [`scripts/prereg_bounds.py`](../../scripts/prereg_bounds.py) + reference-pinned tests [`scripts/test_prereg_bounds.py`](../../scripts/test_prereg_bounds.py) (`23/23` passing).  
@@ -51,9 +51,9 @@ No `arm_c` arm is run: the gate is the within-campaign `redesign_d / main` ratio
 | Role | Arm ID | Commit SHA | Notes |
 | :--- | :--- | :--- | :--- |
 | Shared client | `client` | `8beaa165018716ca15106654d5fe3cebed58bac0` | `fair_comparative_bench` (same pinned client as v1/v2) |
-| Server baseline | `main` | `<TO BE FILLED AT LOCK>` | Pinned `origin/main` commit at lock |
-| Null control | `main_null` | `<SAME AS main AT LOCK>` | Identical `main` binary run as an independent interleaved arm |
-| Candidate | `redesign_d` | `<TO BE FILLED AT LOCK>` | **Unset until implementation PR exists; no placeholder SHA. Runner exits non-zero while unset.** |
+| Server baseline | `main` | `b25b795dfc049ce19451495aecb08336339c81ea` | Pinned `origin/main` commit at lock |
+| Null control | `main_null` | `b25b795dfc049ce19451495aecb08336339c81ea` | Identical `main` binary run as an independent interleaved arm |
+| Candidate | `redesign_d` | `2b1da44f8f93c13c3aa082e7903044a9c198a9b7` | Pinned PR `#142` (`perf/aof-redesign-d`) Redesign D Option 1 commit |
 
 ### 2.2 Cell Matrix (`6` Cells, Identical to v2)
 
@@ -109,7 +109,7 @@ Every required check below is executed by full test path with `-- --exact` again
 | `tls_finalize_batch_aof_parity` | `-p expanse-kv --test server_integration` | `tls_finalize_batch_aof_survives_sigkill` | **Must be added by Redesign D implementation PR** (TLS `handle_resp_conn` batch-end `finalize_batch_aof` parity across `SIGKILL`) |
 | `aof_read_before_logged_visibility` | `-p expanse-kv --lib` | `router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply` | **Must be added by Redesign D implementation PR** (read-only / no-op batches flush globally staged AOF records before replying) |
 
-**Locking prerequisite:** Locking this pre-registration is **blocked** until all three new required tests (`sigkill_zero_acked_write_loss_under_everysec_and_no`, `tls_finalize_batch_aof_survives_sigkill`, and `router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply`) exist and pass on the pinned `redesign_d` commit.
+**Locking prerequisite (satisfied at lock):** All three new required tests (`sigkill_zero_acked_write_loss_under_everysec_and_no`, `tls_finalize_batch_aof_survives_sigkill`, and `router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply`) exist and pass on the locked `redesign_d` commit `2b1da44f8f93c13c3aa082e7903044a9c198a9b7` (PR `#142`).
 
 ---
 

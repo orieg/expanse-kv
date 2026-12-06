@@ -74,14 +74,14 @@ LOCKED_PARAMS_REDESIGN_D: dict[str, int | str] = {
 }
 
 LOCKED_CLIENT_SHA: str = "8beaa165018716ca15106654d5fe3cebed58bac0"
-# Pinned arm SHAs filled at lock. While DRAFT placeholders remain, any run
-# mismatches LOCKED_ARMS_REDESIGN_D and is forced to SCRATCH (cannot emit a
-# canonical COMPLETE verdict).
+# Pinned arm SHAs locked against origin/main (b25b795) and PR #142 (2b1da44).
+# Any run whose arm SHAs differ from LOCKED_ARMS_REDESIGN_D is forced to SCRATCH
+# and cannot emit a canonical COMPLETE verdict (prereg §4.3(4)).
 LOCKED_ARMS_REDESIGN_D: dict[str, str] = {
     "client": LOCKED_CLIENT_SHA,
-    "main": "UNSET_LOCK_MAIN_SHA",
-    "main_null": "UNSET_LOCK_MAIN_SHA",
-    "redesign_d": "UNSET_LOCK_REDESIGN_D_SHA",
+    "main": "b25b795dfc049ce19451495aecb08336339c81ea",
+    "main_null": "b25b795dfc049ce19451495aecb08336339c81ea",
+    "redesign_d": "2b1da44f8f93c13c3aa082e7903044a9c198a9b7",
 }
 REQUIRED_BINARY_SHA_KEYS: tuple[str, ...] = ("client", "main", "main_null", "redesign_d")
 DISTINCT_SERVER_SHA_KEYS: tuple[str, ...] = ("main", "redesign_d")
