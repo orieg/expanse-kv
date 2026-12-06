@@ -520,6 +520,7 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
         self.assertEqual(cx["filtered_out"], 15)
 
     def test_runner_check_specs_match_analyzer_required_checks(self) -> None:
+        self.assertEqual(len(aard.REQUIRED_SIGKILL_GATE_CHECKS), 9)
         runner_path = os.path.join(SCRIPTS_DIR, "bench_aof_redesign_d.sh")
         with open(runner_path, encoding="utf-8") as f:
             runner_text = f.read()

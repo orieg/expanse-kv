@@ -110,6 +110,12 @@ REQUIRED_SIGKILL_GATE_CHECKS: tuple[tuple[str, str, str, str], ...] = (
         "router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync",
     ),
     (
+        "aof_fault_latch_short_write",
+        "expanse-kv",
+        "--lib",
+        "router::tests::aof_fault_latch_prevents_mid_log_corruption_after_short_write",
+    ),
+    (
         "aof_multi_exec_framing",
         "expanse-kv",
         "--lib",

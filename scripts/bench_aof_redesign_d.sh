@@ -295,6 +295,7 @@ run_sigkill_correctness_gate() {
     "tcp_aof_eviction_sigkill|expanse-kv|--test server_integration|tcp_aof_eviction_sigkill_recovery_across_fsync_policies"
     "aof_fault_latch_append_recovery|expanse-kv|--lib|router::tests::aof_fault_latch_prevents_mid_log_gap_on_append_failure_and_recovers"
     "aof_fault_latch_sync_everysec|expanse-kv|--lib|router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync"
+    "aof_fault_latch_short_write|expanse-kv|--lib|router::tests::aof_fault_latch_prevents_mid_log_corruption_after_short_write"
     "aof_multi_exec_framing|expanse-kv|--lib|router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx"
     "bgrewriteaof_concurrent_incr|expanse-kv|--test server_integration|peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay"
     "tls_finalize_batch_aof_parity|expanse-kv|--test server_integration|tls_finalize_batch_aof_survives_sigkill"
