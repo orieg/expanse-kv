@@ -93,14 +93,20 @@ Before **any** timed benchmark cell executes, the runner MUST execute the pre-ti
 
 ### 3.2 Required Accompanying Durability & Parity Checks (`#139`)
 
-Every check below must pass on the pinned `redesign_d` commit as part of the pre-timing gate record:
-1. `sigkill_zero_acked_write_loss_under_everysec_and_no` (new fail-then-pass test: `>= 6` immediate `SIGKILL` kill points across `everysec` and `no`, zero acked write loss).
-2. `tcp_aof_no_idle_tick_survives_sigkill` (`#118` idle-tick durability under `no`).
-3. `tcp_aof_eviction_sigkill_recovery_across_fsync_policies` (`#105` eviction-delete ordering across `SIGKILL`).
-4. `#93` latched error-state tests (including post-swap `write(2)` fault latching and batch-end `-ERR` rewrite for un-flushed replies).
-5. `#95` `MULTI`/`EXEC` atomic framing and EOF-truncation discard tests.
-6. `BGREWRITEAOF` concurrent writer / active buffer-swap race tests.
-7. TLS (`handle_resp_conn`) batch-end `finalize_batch_aof` parity test.
+Every required check below is executed by full test path with `-- --exact` against its explicit package and test target (`scripts/bench_aof_redesign_d.sh`), with `cargo test`'s `test result:` summary lines parsed so every check must satisfy `exit_code == 0`, `passed >= 1`, and `failed == 0` (`AGENTS.md` §8.1; a zero-match `cargo test` exit 0 fails closed as `UNRUN`). The analyzer (`scripts/analyze_aof_redesign_d.py::REQUIRED_SIGKILL_GATE_CHECKS`) enforces this exact frozen list:
+
+| Check Name | Package & Target | Exact Test Path (`-- --exact`) | Status on `main` (`b25b795`) |
+| :--- | :--- | :--- | :--- |
+| `sigkill_zero_acked_write_loss` | `-p expanse-kv --test server_integration` | `sigkill_zero_acked_write_loss_under_everysec_and_no` | **Must be added by Redesign D implementation PR** (`>= 6` immediate `SIGKILL` kill points across `everysec` and `no`, zero acked write loss) |
+| `tcp_aof_no_idle_tick_sigkill` | `-p expanse-kv --test server_integration` | `tcp_aof_no_idle_tick_survives_sigkill` | Exists on `main` (`#118` idle-tick durability under `no`) |
+| `tcp_aof_eviction_sigkill` | `-p expanse-kv --test server_integration` | `tcp_aof_eviction_sigkill_recovery_across_fsync_policies` | Exists on `main` (`#105` eviction-delete ordering across `SIGKILL`) |
+| `aof_fault_latch_append_recovery` | `-p expanse-kv --lib` | `router::tests::aof_fault_latch_prevents_mid_log_gap_on_append_failure_and_recovers` | Exists on `main` (`#93` latched fault on append error + recovery) |
+| `aof_fault_latch_sync_everysec` | `-p expanse-kv --lib` | `router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync` | Exists on `main` (`#93` latched fault on sync failure + `everysec` tick) |
+| `aof_multi_exec_framing` | `-p expanse-kv --lib` | `router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx` | Exists on `main` (`#95` `MULTI`/`EXEC` atomic framing + EOF truncation) |
+| `bgrewriteaof_concurrent_incr` | `-p expanse-kv --test server_integration` | `peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay` | Exists on `main` (`BGREWRITEAOF` concurrent writer replay parity) |
+| `tls_finalize_batch_aof_parity` | `-p expanse-kv --test server_integration` | `tls_finalize_batch_aof_survives_sigkill` | **Must be added by Redesign D implementation PR** (TLS `handle_resp_conn` batch-end `finalize_batch_aof` parity across `SIGKILL`) |
+
+**Locking prerequisite:** Locking this pre-registration is **blocked** until both new required tests (`sigkill_zero_acked_write_loss_under_everysec_and_no` and `tls_finalize_batch_aof_survives_sigkill`) exist and pass on the pinned `redesign_d` commit.
 
 ---
 

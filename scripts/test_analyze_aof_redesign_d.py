@@ -8,6 +8,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from typing import Any
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPTS_DIR)
@@ -49,16 +50,23 @@ def _make_meta(
     }
 
 
-def _make_sigkill_ok(commit: str = SYNTH_REDESIGN_SHA) -> dict[str, object]:
+def _make_sigkill_ok(commit: str = SYNTH_REDESIGN_SHA) -> dict[str, Any]:
     return {
         "passed": True,
         "commit": commit,
         "checks": [
             {
-                "name": "sigkill_zero_acked_write_loss_under_everysec_and_no",
+                "name": name,
+                "package": pkg,
+                "target": target,
+                "exact_path": exact_path,
+                "passed": 1,
+                "failed": 0,
+                "ignored": 0,
                 "exit_code": 0,
-                "passed": True,
+                "ok": True,
             }
+            for name, pkg, target, exact_path in aard.REQUIRED_SIGKILL_GATE_CHECKS
         ],
     }
 
@@ -391,6 +399,134 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
                 rep_unrun = json.load(f)
             self.assertEqual(rep_unrun["status"], "UNRUN")
             self.assertEqual(rep_unrun["decision"]["outcome"], "UNRUN")
+
+    def test_unrun_when_sigkill_check_ran_zero_tests_missing_or_failed(self) -> None:
+        with tempfile.TemporaryDirectory() as td:
+            _write_synthetic_raw(td)
+            snaps = _make_valid_snapshots()
+            meta = _make_meta()
+
+            # 1. Required check ran zero tests (passed=0, exit_code=0, top-level passed=True) -> UNRUN.
+            zero_rec = _make_sigkill_ok()
+            checks_zero = list(zero_rec["checks"])
+            checks_zero[0] = dict(checks_zero[0], passed=0)
+            zero_rec["checks"] = checks_zero
+            rep_zero = aard.analyze_campaign_redesign_d(
+                td, meta=meta, snapshots=snaps, sigkill_record=zero_rec
+            )
+            self.assertEqual(rep_zero["status"], "UNRUN")
+            self.assertEqual(rep_zero["decision"]["case_id"], 0)
+            self.assertEqual(rep_zero["decision"]["outcome"], "UNRUN")
+            self.assertIn("passed=0", rep_zero["sigkill_gate"]["reason"])
+
+            # 2. Missing one required check -> UNRUN.
+            missing_rec = _make_sigkill_ok()
+            missing_rec["checks"] = list(missing_rec["checks"])[:-1]
+            rep_missing = aard.analyze_campaign_redesign_d(
+                td, meta=meta, snapshots=snaps, sigkill_record=missing_rec
+            )
+            self.assertEqual(rep_missing["status"], "UNRUN")
+            self.assertEqual(rep_missing["decision"]["outcome"], "UNRUN")
+            self.assertIn("missing required check", rep_missing["sigkill_gate"]["reason"])
+
+            # 3. Required check has failed > 0 -> UNRUN.
+            failed_rec = _make_sigkill_ok()
+            checks_fail = list(failed_rec["checks"])
+            checks_fail[1] = dict(checks_fail[1], failed=1)
+            failed_rec["checks"] = checks_fail
+            rep_failed = aard.analyze_campaign_redesign_d(
+                td, meta=meta, snapshots=snaps, sigkill_record=failed_rec
+            )
+            self.assertEqual(rep_failed["status"], "UNRUN")
+            self.assertEqual(rep_failed["decision"]["outcome"], "UNRUN")
+            self.assertIn("failed=1", rep_failed["sigkill_gate"]["reason"])
+
+            # 4. Required check has non-zero exit_code -> UNRUN.
+            rc_rec = _make_sigkill_ok()
+            checks_rc = list(rc_rec["checks"])
+            checks_rc[2] = dict(checks_rc[2], exit_code=101)
+            rc_rec["checks"] = checks_rc
+            rep_rc = aard.analyze_campaign_redesign_d(
+                td, meta=meta, snapshots=snaps, sigkill_record=rc_rec
+            )
+            self.assertEqual(rep_rc["status"], "UNRUN")
+            self.assertEqual(rep_rc["decision"]["outcome"], "UNRUN")
+            self.assertIn("exit_code=101", rep_rc["sigkill_gate"]["reason"])
+
+    def test_parse_cargo_test_results_zero_match_filtered_multi_binary_and_failed(
+        self,
+    ) -> None:
+        # Case 1: 0 passed; 0 failed; 0 filtered out.
+        sample_zero = (
+            "running 0 tests\n\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; "
+            "0 filtered out; finished in 0.00s\n"
+        )
+        c0 = aard.parse_cargo_test_results(sample_zero)
+        self.assertEqual(
+            c0,
+            {
+                "passed": 0,
+                "failed": 0,
+                "ignored": 0,
+                "measured": 0,
+                "filtered_out": 0,
+                "summary_lines": 1,
+            },
+        )
+
+        # Case 2: 0 passed; 0 failed; N filtered out (substring/exact matched nothing).
+        sample_filtered = (
+            "     Running tests/server_integration.rs (target/debug/deps/server_integration-abc)\n\n"
+            "running 0 tests\n\n"
+            "test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; "
+            "42 filtered out; finished in 0.00s\n"
+        )
+        cf = aard.parse_cargo_test_results(sample_filtered)
+        self.assertEqual(cf["passed"], 0)
+        self.assertEqual(cf["failed"], 0)
+        self.assertEqual(cf["filtered_out"], 42)
+        self.assertEqual(cf["summary_lines"], 1)
+
+        # Case 3: Multi-binary sum across lib + integration binary.
+        sample_multi = (
+            "running 1 test\n"
+            "test router::tests::a ... ok\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+            "63 filtered out; finished in 0.12s\n"
+            "running 2 tests\n"
+            "test b ... ok\n"
+            "test c ... ok\n"
+            "test result: ok. 2 passed; 0 failed; 1 ignored; 0 measured; "
+            "10 filtered out; finished in 0.34s\n"
+        )
+        cm = aard.parse_cargo_test_results(sample_multi)
+        self.assertEqual(cm["passed"], 3)
+        self.assertEqual(cm["failed"], 0)
+        self.assertEqual(cm["ignored"], 1)
+        self.assertEqual(cm["filtered_out"], 73)
+        self.assertEqual(cm["summary_lines"], 2)
+
+        # Case 4: Failing test binary.
+        sample_fail = (
+            "running 1 test\n"
+            "test sigkill_zero_acked_write_loss_under_everysec_and_no ... FAILED\n"
+            "test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; "
+            "15 filtered out; finished in 0.45s\n"
+        )
+        cx = aard.parse_cargo_test_results(sample_fail)
+        self.assertEqual(cx["passed"], 0)
+        self.assertEqual(cx["failed"], 1)
+        self.assertEqual(cx["filtered_out"], 15)
+
+    def test_runner_check_specs_match_analyzer_required_checks(self) -> None:
+        runner_path = os.path.join(SCRIPTS_DIR, "bench_aof_redesign_d.sh")
+        with open(runner_path, encoding="utf-8") as f:
+            runner_text = f.read()
+        for name, pkg, target, exact_path in aard.REQUIRED_SIGKILL_GATE_CHECKS:
+            expected_spec = f'"{name}|{pkg}|{target}|{exact_path}"'
+            self.assertIn(expected_spec, runner_text)
+        self.assertNotIn('"handle_resp_conn"', runner_text)
 
 
 if __name__ == "__main__":

@@ -275,7 +275,10 @@ if [[ "$FREE_GIB" -lt "$MIN_FREE_GIB" ]]; then
 fi
 
 # Mandatory pre-timing SIGKILL & durability correctness gate on REDESIGN_D_SHA
-# (results/phase4/aof_redesign_d_prereg.md §3). Must pass before any timed cell.
+# (results/phase4/aof_redesign_d_prereg.md §3). Runs each required check by exact
+# test path (`-- --exact`) against its explicit package/target, parses cargo's
+# "test result:" lines via analyze_aof_redesign_d.parse_cargo_test_results, and
+# requires exit_code == 0, passed >= 1, and failed == 0 per check (AGENTS.md §8.1).
 run_sigkill_correctness_gate() {
   local wt="$ART_DIR/wt_sigkill_gate"
   local target_dir="$ART_DIR/cargo_target_sigkill_gate"
@@ -284,43 +287,90 @@ run_sigkill_correctness_gate() {
   rm -rf "$wt" "$target_dir"
   git worktree add --detach -q "$wt" "$REDESIGN_D_SHA"
 
-  local checks=(
-    "sigkill_zero_acked_write_loss_under_everysec_and_no"
-    "tcp_aof_no_idle_tick_survives_sigkill"
-    "tcp_aof_eviction_sigkill_recovery_across_fsync_policies"
-    "aof_fault_latch"
-    "aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx"
-    "peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay"
-    "handle_resp_conn"
+  # Spec format: name|package|target_args|exact_test_path
+  # Mirrors REQUIRED_SIGKILL_GATE_CHECKS in scripts/analyze_aof_redesign_d.py.
+  local check_specs=(
+    "sigkill_zero_acked_write_loss|expanse-kv|--test server_integration|sigkill_zero_acked_write_loss_under_everysec_and_no"
+    "tcp_aof_no_idle_tick_sigkill|expanse-kv|--test server_integration|tcp_aof_no_idle_tick_survives_sigkill"
+    "tcp_aof_eviction_sigkill|expanse-kv|--test server_integration|tcp_aof_eviction_sigkill_recovery_across_fsync_policies"
+    "aof_fault_latch_append_recovery|expanse-kv|--lib|router::tests::aof_fault_latch_prevents_mid_log_gap_on_append_failure_and_recovers"
+    "aof_fault_latch_sync_everysec|expanse-kv|--lib|router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync"
+    "aof_multi_exec_framing|expanse-kv|--lib|router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx"
+    "bgrewriteaof_concurrent_incr|expanse-kv|--test server_integration|peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay"
+    "tls_finalize_batch_aof_parity|expanse-kv|--test server_integration|tls_finalize_batch_aof_survives_sigkill"
   )
   local all_ok=1
-  local results_lines=""
+  local results_jsonl="$ART_DIR/logs/sigkill_checks.jsonl"
   : >"$gate_log"
-  for chk in "${checks[@]}"; do
-    echo "[sigkill-gate] Running cargo test --locked -p expanse-kv ${chk}..." | tee -a "$gate_log"
+  : >"$results_jsonl"
+
+  for spec in "${check_specs[@]}"; do
+    IFS='|' read -r chk_name chk_pkg chk_target chk_path <<<"$spec"
+    local tmp_out
+    tmp_out="$(mktemp)"
+    echo "[sigkill-gate] Running cargo test --locked -p ${chk_pkg} ${chk_target} ${chk_path} -- --exact --nocapture" | tee -a "$gate_log"
     local rc=0
-    (cd "$wt" && CARGO_TARGET_DIR="$target_dir" cargo test --locked -p expanse-kv "$chk" -- --nocapture >>"$gate_log" 2>&1) || rc=$?
-    results_lines+="${chk}|${rc}"$'\n'
-    if [[ "$rc" -ne 0 ]]; then
+    # shellcheck disable=SC2086
+    (cd "$wt" && CARGO_TARGET_DIR="$target_dir" cargo test --locked -p "$chk_pkg" $chk_target "$chk_path" -- --exact --nocapture >"$tmp_out" 2>&1) || rc=$?
+    cat "$tmp_out" >>"$gate_log"
+
+    local parse_ok=0
+    python3 - "$REPO_ROOT/scripts" "$results_jsonl" "$chk_name" "$chk_pkg" "$chk_target" "$chk_path" "$rc" "$tmp_out" <<'PY' || parse_ok=1
+import json, sys
+scripts_dir, out_jsonl, name, pkg, target, exact_path, rc_s, tmp_out = sys.argv[1:]
+sys.path.insert(0, scripts_dir)
+import analyze_aof_redesign_d as aard
+with open(tmp_out, encoding="utf-8", errors="replace") as f:
+    text = f.read()
+counts = aard.parse_cargo_test_results(text)
+rc = int(rc_s)
+ok = (rc == 0) and (counts["passed"] >= 1) and (counts["failed"] == 0)
+rec = {
+    "name": name,
+    "package": pkg,
+    "target": target,
+    "exact_path": exact_path,
+    "passed": counts["passed"],
+    "failed": counts["failed"],
+    "ignored": counts["ignored"],
+    "exit_code": rc,
+    "ok": ok,
+}
+with open(out_jsonl, "a", encoding="utf-8") as f:
+    f.write(json.dumps(rec) + "\n")
+sys.exit(0 if ok else 1)
+PY
+    rm -f "$tmp_out"
+    if [[ "$parse_ok" -ne 0 ]]; then
       all_ok=0
-      echo "[sigkill-gate] FAILED check ${chk} (rc=${rc})" >&2
+      echo "[sigkill-gate] FAILED check ${chk_name} (${chk_path}, rc=${rc}; requires rc==0, passed>=1, failed==0)" >&2
     fi
   done
 
   rm -rf "$target_dir"
   git worktree remove --force "$wt"
 
-  python3 - "$gate_json" "$REDESIGN_D_SHA" "$all_ok" "$results_lines" <<'PY'
+  python3 - "$gate_json" "$REDESIGN_D_SHA" "$all_ok" "$results_jsonl" <<'PY'
 import json, sys
-out_path, commit_sha, all_ok_s, raw_lines = sys.argv[1:]
+out_path, commit_sha, all_ok_s, results_jsonl = sys.argv[1:]
 checks = []
-for line in raw_lines.splitlines():
-    if not line.strip():
-        continue
-    name, rc_s = line.split("|", 1)
-    checks.append({"name": name, "exit_code": int(rc_s), "passed": int(rc_s) == 0})
+with open(results_jsonl, encoding="utf-8") as f:
+    for line in f:
+        line = line.strip()
+        if line:
+            checks.append(json.loads(line))
 payload = {
-    "passed": (all_ok_s == "1") and bool(checks) and all(c["passed"] for c in checks),
+    "passed": (
+        (all_ok_s == "1")
+        and bool(checks)
+        and all(
+            c.get("ok") is True
+            and c.get("exit_code") == 0
+            and int(c.get("passed", 0)) >= 1
+            and int(c.get("failed", 1)) == 0
+            for c in checks
+        )
+    ),
     "commit": commit_sha,
     "checks": checks,
 }

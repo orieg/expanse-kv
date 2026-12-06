@@ -75,11 +75,105 @@ LOCKED_CLIENT_SHA: str = "8beaa165018716ca15106654d5fe3cebed58bac0"
 REQUIRED_BINARY_SHA_KEYS: tuple[str, ...] = ("client", "main", "main_null", "redesign_d")
 DISTINCT_SERVER_SHA_KEYS: tuple[str, ...] = ("main", "redesign_d")
 
+# Required pre-timing SIGKILL and durability checks (frozen at lock; matches
+# results/phase4/aof_redesign_d_prereg.md §3.2 and scripts/bench_aof_redesign_d.sh).
+# Each tuple is (check_name, package, target_args, exact_test_path).
+REQUIRED_SIGKILL_GATE_CHECKS: tuple[tuple[str, str, str, str], ...] = (
+    (
+        "sigkill_zero_acked_write_loss",
+        "expanse-kv",
+        "--test server_integration",
+        "sigkill_zero_acked_write_loss_under_everysec_and_no",
+    ),
+    (
+        "tcp_aof_no_idle_tick_sigkill",
+        "expanse-kv",
+        "--test server_integration",
+        "tcp_aof_no_idle_tick_survives_sigkill",
+    ),
+    (
+        "tcp_aof_eviction_sigkill",
+        "expanse-kv",
+        "--test server_integration",
+        "tcp_aof_eviction_sigkill_recovery_across_fsync_policies",
+    ),
+    (
+        "aof_fault_latch_append_recovery",
+        "expanse-kv",
+        "--lib",
+        "router::tests::aof_fault_latch_prevents_mid_log_gap_on_append_failure_and_recovers",
+    ),
+    (
+        "aof_fault_latch_sync_everysec",
+        "expanse-kv",
+        "--lib",
+        "router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync",
+    ),
+    (
+        "aof_multi_exec_framing",
+        "expanse-kv",
+        "--lib",
+        "router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx",
+    ),
+    (
+        "bgrewriteaof_concurrent_incr",
+        "expanse-kv",
+        "--test server_integration",
+        "peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay",
+    ),
+    (
+        "tls_finalize_batch_aof_parity",
+        "expanse-kv",
+        "--test server_integration",
+        "tls_finalize_batch_aof_survives_sigkill",
+    ),
+)
+
 _HEX40_RE = re.compile(r"^[0-9a-f]{40}$")
+_CARGO_RESULT_RE = re.compile(
+    r"test result:\s+(?:ok|FAILED)\.\s+"
+    r"(\d+)\s+passed;\s+(\d+)\s+failed;\s+(\d+)\s+ignored;\s+"
+    r"(\d+)\s+measured;\s+(\d+)\s+filtered out"
+)
+
+
+def parse_cargo_test_results(output: str) -> dict[str, int]:
+    """Sum ``test result:`` counts across all test binaries in ``cargo test`` output.
+
+    Returns ``{"passed", "failed", "ignored", "measured", "filtered_out",
+    "summary_lines"}``. When ``cargo test`` matches zero tests (exiting 0 with
+    ``0 passed; 0 failed; ...; N filtered out``), ``passed`` is 0 so callers
+    fail closed rather than treating a zero-test run as PASS (AGENTS.md §8.1).
+    """
+    passed = 0
+    failed = 0
+    ignored = 0
+    measured = 0
+    filtered_out = 0
+    summary_lines = 0
+    for m in _CARGO_RESULT_RE.finditer(output):
+        passed += int(m.group(1))
+        failed += int(m.group(2))
+        ignored += int(m.group(3))
+        measured += int(m.group(4))
+        filtered_out += int(m.group(5))
+        summary_lines += 1
+    return {
+        "passed": passed,
+        "failed": failed,
+        "ignored": ignored,
+        "measured": measured,
+        "filtered_out": filtered_out,
+        "summary_lines": summary_lines,
+    }
 
 
 def _is_valid_sha40(value: object) -> bool:
     return isinstance(value, str) and bool(_HEX40_RE.match(value))
+
+
+def _is_nonneg_int(value: object) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 0
 
 
 def load_sigkill_gate(sigkill_json: str | None) -> tuple[dict[str, Any] | None, str | None]:
@@ -103,7 +197,14 @@ def validate_sigkill_gate(
     expected_commit: str | None,
     load_error: str | None = None,
 ) -> dict[str, Any]:
-    """Validate pre-timing SIGKILL correctness gate record (fail-closed)."""
+    """Validate pre-timing SIGKILL correctness gate record (fail-closed).
+
+    Requires:
+      - sigkill_record.passed is True
+      - sigkill_record.commit is a 40-hex SHA matching expected_commit
+      - every required check in REQUIRED_SIGKILL_GATE_CHECKS is present with
+        matching exact_path, passed >= 1, failed == 0, and exit_code == 0.
+    """
     if load_error is not None:
         return {"passed": False, "reason": load_error, "record": None}
     if not isinstance(sigkill_record, dict):
@@ -131,7 +232,65 @@ def validate_sigkill_gate(
             ),
             "record": sigkill_record,
         }
-    return {"passed": True, "reason": "pre-timing SIGKILL correctness gate passed", "record": sigkill_record}
+
+    raw_checks = sigkill_record.get("checks")
+    if not isinstance(raw_checks, list) or not raw_checks:
+        return {
+            "passed": False,
+            "reason": "sigkill_gate.checks missing or empty",
+            "record": sigkill_record,
+        }
+
+    by_name: dict[str, dict[str, Any]] = {}
+    for entry in raw_checks:
+        if not isinstance(entry, dict) or not isinstance(entry.get("name"), str):
+            return {
+                "passed": False,
+                "reason": "sigkill_gate.checks contains malformed entry",
+                "record": sigkill_record,
+            }
+        name = entry["name"]
+        if name in by_name:
+            return {
+                "passed": False,
+                "reason": f"sigkill_gate.checks contains duplicate entry {name!r}",
+                "record": sigkill_record,
+            }
+        by_name[name] = entry
+
+    failures: list[str] = []
+    for req_name, _req_pkg, _req_target, req_path in REQUIRED_SIGKILL_GATE_CHECKS:
+        entry = by_name.get(req_name)
+        if entry is None:
+            failures.append(f"missing required check {req_name!r}")
+            continue
+        got_path = entry.get("exact_path")
+        if got_path != req_path:
+            failures.append(
+                f"{req_name}: exact_path={got_path!r} != required {req_path!r}"
+            )
+            continue
+        c_passed = entry.get("passed")
+        c_failed = entry.get("failed")
+        c_rc = entry.get("exit_code")
+        if not _is_nonneg_int(c_passed) or int(c_passed) < 1:
+            failures.append(f"{req_name}: passed={c_passed!r} (required >= 1)")
+        if not _is_nonneg_int(c_failed) or int(c_failed) != 0:
+            failures.append(f"{req_name}: failed={c_failed!r} (required == 0)")
+        if not isinstance(c_rc, int) or isinstance(c_rc, bool) or c_rc != 0:
+            failures.append(f"{req_name}: exit_code={c_rc!r} (required == 0)")
+
+    if failures:
+        return {
+            "passed": False,
+            "reason": "sigkill_gate check failure(s): " + "; ".join(failures),
+            "record": sigkill_record,
+        }
+    return {
+        "passed": True,
+        "reason": f"pre-timing SIGKILL correctness gate passed ({len(REQUIRED_SIGKILL_GATE_CHECKS)}/{len(REQUIRED_SIGKILL_GATE_CHECKS)} required checks)",
+        "record": sigkill_record,
+    }
 
 
 def _check_arm_commits_required(meta: dict[str, Any] | None) -> tuple[str | None, list[str]]:
