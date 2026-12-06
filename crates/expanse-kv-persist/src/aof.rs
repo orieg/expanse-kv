@@ -380,6 +380,160 @@ impl AofWriter {
     }
 }
 
+/// Unbuffered append-only AOF file handle for callers that manage their own
+/// staging buffer outside the I/O lock (Redesign D, `#139` / `#84`).
+///
+/// Unlike [`AofWriter`], `AofFile` holds no user-space `BufWriter`: each call
+/// to [`AofFile::write_all_to_page_cache`] writes the caller-provided slice
+/// directly to the OS page cache (`write(2)`), allowing callers to swap a
+/// `Vec<u8>` staging buffer under a short memory lock and execute `write(2)`
+/// under a separate I/O lock.
+pub struct AofFile {
+    path: PathBuf,
+    file: File,
+    policy: FsyncPolicy,
+    last_sync: Instant,
+    bytes_written: u64,
+    flushes_total: u64,
+    syncs_total: u64,
+    dirty: bool,
+}
+
+impl AofFile {
+    /// Opens or creates an AOF file at `path` in append mode without user-space
+    /// buffering.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] if the file cannot be opened or created.
+    pub fn open(path: impl AsRef<Path>, policy: FsyncPolicy) -> Result<Self, AofError> {
+        let path_buf = path.as_ref().to_path_buf();
+        let file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path_buf)?;
+        Ok(Self::from_parts(path_buf, file, policy))
+    }
+
+    fn from_parts(path: PathBuf, file: File, policy: FsyncPolicy) -> Self {
+        Self {
+            path,
+            file,
+            policy,
+            last_sync: Instant::now(),
+            bytes_written: 0,
+            flushes_total: 0,
+            syncs_total: 0,
+            dirty: false,
+        }
+    }
+
+    /// Writes `bytes` directly to the OS page cache via `write(2)` without
+    /// calling `sync_data()`.
+    ///
+    /// Empty slices are a no-op (leaving `flushes_total` and `dirty` unchanged).
+    /// Non-empty writes set `dirty = true` so subsequent `EverySec` ticks or
+    /// shutdown syncs know un-fsynced bytes exist in the page cache.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on write failure (including short writes).
+    pub fn write_all_to_page_cache(&mut self, bytes: &[u8]) -> Result<(), AofError> {
+        if bytes.is_empty() {
+            return Ok(());
+        }
+        self.file.write_all(bytes)?;
+        self.bytes_written += bytes.len() as u64;
+        self.flushes_total += 1;
+        self.dirty = true;
+        Ok(())
+    }
+
+    /// Calls `File::sync_data()` if any writes have been pushed to the page
+    /// cache since the last sync, clearing `dirty`.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] if `sync_data()` fails.
+    pub fn sync_data_if_dirty(&mut self) -> Result<(), AofError> {
+        if self.dirty {
+            self.file.sync_data()?;
+            self.syncs_total += 1;
+            self.last_sync = Instant::now();
+            self.dirty = false;
+        }
+        Ok(())
+    }
+
+    /// Unconditionally calls `File::sync_data()`, clearing `dirty`.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] if `sync_data()` fails.
+    pub fn sync_data(&mut self) -> Result<(), AofError> {
+        self.file.sync_data()?;
+        self.syncs_total += 1;
+        self.last_sync = Instant::now();
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Unconditionally calls `File::sync_all()` (graceful shutdown), clearing
+    /// `dirty`.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] if `sync_all()` fails.
+    pub fn sync_all(&mut self) -> Result<(), AofError> {
+        self.file.sync_all()?;
+        self.syncs_total += 1;
+        self.last_sync = Instant::now();
+        self.dirty = false;
+        Ok(())
+    }
+
+    /// Returns the filesystem path of this AOF file.
+    #[must_use]
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Returns the configured [`FsyncPolicy`].
+    #[must_use]
+    pub const fn policy(&self) -> FsyncPolicy {
+        self.policy
+    }
+
+    /// Returns `true` if bytes have been written to the page cache since the
+    /// last fsync.
+    #[must_use]
+    pub const fn is_dirty(&self) -> bool {
+        self.dirty
+    }
+
+    /// Returns the total number of non-empty `write_all_to_page_cache` calls
+    /// completed on this handle.
+    #[must_use]
+    pub const fn flushes_total(&self) -> u64 {
+        self.flushes_total
+    }
+
+    /// Returns the total number of `sync_data`/`sync_all` calls completed on
+    /// this handle.
+    #[must_use]
+    pub const fn syncs_total(&self) -> u64 {
+        self.syncs_total
+    }
+
+    /// Returns the total number of bytes written to the OS page cache since
+    /// this handle opened.
+    #[must_use]
+    pub const fn bytes_written(&self) -> u64 {
+        self.bytes_written
+    }
+
+    /// Returns the timestamp of the most recent sync (or open).
+    #[must_use]
+    pub const fn last_sync(&self) -> Instant {
+        self.last_sync
+    }
+}
+
 /// Replays all complete RESP commands from `path`, invoking `on_command` for
 /// each command in order.
 ///
@@ -650,7 +804,7 @@ where
     F: FnMut(&mut AofRewriteSink) -> Result<(), AofError>,
 {
     let target = target_path.as_ref();
-    let (total, _writer) = rewrite_aof_atomic_inner(target, None, write_commands)?;
+    let (total, _writer) = rewrite_aof_atomic_inner(target, false, write_commands)?;
     crate::sync_parent_dir(target)?;
     Ok(total)
 }
@@ -679,21 +833,63 @@ pub fn rewrite_aof_atomic_and_open<F>(
 where
     F: FnMut(&mut AofRewriteSink) -> Result<(), AofError>,
 {
-    let (total, writer_opt) =
-        rewrite_aof_atomic_inner(target_path.as_ref(), Some(policy), write_commands)?;
-    let writer = writer_opt.ok_or_else(|| {
+    let target = target_path.as_ref();
+    let (total, file_opt) = rewrite_aof_atomic_inner(target, true, write_commands)?;
+    let append_file = file_opt.ok_or_else(|| {
         AofError::Io(io::Error::other(
-            "rewrite_aof_atomic_inner did not return an AofWriter",
+            "rewrite_aof_atomic_inner did not return a File",
         ))
     })?;
+    let writer = AofWriter {
+        path: target.to_path_buf(),
+        writer: BufWriter::with_capacity(256 * 1024, append_file),
+        policy,
+        last_sync: Instant::now(),
+        scratch: Vec::with_capacity(256),
+        commands_appended: 0,
+        bytes_appended: 0,
+        flushes_total: 0,
+        syncs_total: 0,
+        dirty: false,
+    };
     Ok((total, writer))
+}
+
+/// Atomically rewrites `target_path` and opens the replacement unbuffered
+/// [`AofFile`] handle *before* the rename replaces `target_path`.
+///
+/// Mirrors [`rewrite_aof_atomic_and_open`] for callers using the split
+/// buffer-swap [`AofFile`] API. Callers should install the returned [`AofFile`]
+/// immediately and then call [`crate::sync_parent_dir`] on `target_path`.
+///
+/// # Errors
+/// Returns [`AofError::Io`] on write, flush, sync, open, or rename failure.
+pub fn rewrite_aof_atomic_and_open_file<F>(
+    target_path: impl AsRef<Path>,
+    policy: FsyncPolicy,
+    write_commands: F,
+) -> Result<(u64, AofFile), AofError>
+where
+    F: FnMut(&mut AofRewriteSink) -> Result<(), AofError>,
+{
+    let target = target_path.as_ref();
+    let (total, file_opt) = rewrite_aof_atomic_inner(target, true, write_commands)?;
+    let append_file = file_opt.ok_or_else(|| {
+        AofError::Io(io::Error::other(
+            "rewrite_aof_atomic_inner did not return a File",
+        ))
+    })?;
+    Ok((
+        total,
+        AofFile::from_parts(target.to_path_buf(), append_file, policy),
+    ))
 }
 
 fn rewrite_aof_atomic_inner<F>(
     target: &Path,
-    reopen_policy: Option<FsyncPolicy>,
+    reopen_append: bool,
     mut write_commands: F,
-) -> Result<(u64, Option<AofWriter>), AofError>
+) -> Result<(u64, Option<File>), AofError>
 where
     F: FnMut(&mut AofRewriteSink) -> Result<(), AofError>,
 {
@@ -727,23 +923,10 @@ where
 
     // Open the replacement append handle on `tmp_path` BEFORE renaming so an
     // open error leaves `target` and the caller's old writer untouched.
-    let reopened = match reopen_policy {
-        Some(policy) => {
-            let append_file = OpenOptions::new().append(true).open(&tmp_path)?;
-            Some(AofWriter {
-                path: target.to_path_buf(),
-                writer: BufWriter::with_capacity(256 * 1024, append_file),
-                policy,
-                last_sync: Instant::now(),
-                scratch: Vec::with_capacity(256),
-                commands_appended: 0,
-                bytes_appended: 0,
-                flushes_total: 0,
-                syncs_total: 0,
-                dirty: false,
-            })
-        }
-        None => None,
+    let reopened = if reopen_append {
+        Some(OpenOptions::new().append(true).open(&tmp_path)?)
+    } else {
+        None
     };
 
     std::fs::rename(&tmp_path, target)?;
@@ -1177,6 +1360,73 @@ mod tests {
         w.flush_and_sync().unwrap();
         assert!(!w.is_dirty());
         assert_eq!(w.syncs_total(), 1);
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn aof_file_split_api_writes_syncs_and_atomic_rewrites() {
+        let path = unique_temp_path("aof-file-split");
+        let mut f = AofFile::open(&path, FsyncPolicy::EverySec).unwrap();
+        assert_eq!(f.path(), path.as_path());
+        assert_eq!(f.policy(), FsyncPolicy::EverySec);
+        assert!(!f.is_dirty());
+        assert_eq!(f.flushes_total(), 0);
+        assert_eq!(f.syncs_total(), 0);
+
+        // Empty slice is a no-op.
+        f.write_all_to_page_cache(&[]).unwrap();
+        assert!(!f.is_dirty());
+        assert_eq!(f.flushes_total(), 0);
+
+        // Non-empty slice writes directly to OS page cache without syncing.
+        let mut buf = Vec::new();
+        encode_aof_command(&[b"SET", b"split_k", b"split_v"], &mut buf);
+        f.write_all_to_page_cache(&buf).unwrap();
+        assert!(f.is_dirty());
+        assert_eq!(f.flushes_total(), 1);
+        assert_eq!(f.syncs_total(), 0);
+        assert_eq!(f.bytes_written(), buf.len() as u64);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), buf.len() as u64);
+
+        // sync_data_if_dirty syncs once and clears dirty; second call is no-op.
+        f.sync_data_if_dirty().unwrap();
+        assert!(!f.is_dirty());
+        assert_eq!(f.syncs_total(), 1);
+        f.sync_data_if_dirty().unwrap();
+        assert_eq!(f.syncs_total(), 1);
+
+        // Atomic rewrite + open replacement AofFile preserves live state and accepts new appends.
+        let (written, mut f2) = rewrite_aof_atomic_and_open_file(&path, FsyncPolicy::No, |sink| {
+            sink.write_command(&[b"SET", b"split_k", b"rewritten"])
+        })
+        .unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(f2.policy(), FsyncPolicy::No);
+        assert!(!f2.is_dirty());
+
+        buf.clear();
+        encode_aof_command(&[b"SET", b"after_rw", b"ok"], &mut buf);
+        f2.write_all_to_page_cache(&buf).unwrap();
+        assert!(f2.is_dirty());
+        f2.sync_all().unwrap();
+        assert!(!f2.is_dirty());
+
+        let mut replayed: Vec<Vec<Vec<u8>>> = Vec::new();
+        let stats = replay_aof(&path, false, |args| {
+            replayed.push(args.iter().map(|a| a.to_vec()).collect());
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(stats.commands_replayed, 2);
+        assert_eq!(
+            replayed[0],
+            vec![b"SET".to_vec(), b"split_k".to_vec(), b"rewritten".to_vec()]
+        );
+        assert_eq!(
+            replayed[1],
+            vec![b"SET".to_vec(), b"after_rw".to_vec(), b"ok".to_vec()]
+        );
 
         let _ = std::fs::remove_file(&path);
     }

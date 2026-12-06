@@ -14,8 +14,8 @@ use expanse_kv_engine::{
     Engine, EngineError, EngineReader, EvictionPolicy, KeyType, LexBound, ScoreBound, SetOptions,
 };
 use expanse_kv_persist::aof::{
-    AofError, AofWriter, FsyncPolicy, encode_aof_command, is_aof_mutating_command, replay_aof,
-    rewrite_aof_atomic_and_open,
+    AofError, AofFile, FsyncPolicy, encode_aof_command, is_aof_mutating_command, replay_aof,
+    rewrite_aof_atomic_and_open_file,
 };
 use expanse_kv_persist::snapshot::{SnapshotRecord, load_snapshot, save_snapshot_atomic};
 use expanse_kv_persist::sync_parent_dir;
@@ -143,10 +143,18 @@ const AOF_KEY_STRIPES: usize = 64;
 
 /// Striped per-key mutex array enforcing exact `apply order == AOF append order`
 /// for concurrent single-key and multi-key mutations without serializing writes
-/// to distinct keys under the global `aof_mutex`.
+/// to distinct keys under the global AOF locks.
 ///
 /// Global deadlock-free lock hierarchy:
-/// `tx_gate -> aof_key_locks[0..63] (ascending) -> aof_mutex -> shard mutation_lock`.
+/// `tx_gate -> aof_key_locks[0..63] (ascending) -> io_mutex -> buf_mutex -> shard mutation_lock`.
+///
+/// Notes:
+/// - `commit_aof_raw_ordered` acquires only `buf_mutex` (pure memory, zero
+///   syscalls); under `FsyncPolicy::Always`, it releases `buf_mutex` before
+///   calling `flush_aof_up_to(..., true)` which acquires `io_mutex -> buf_mutex`.
+/// - `flush_aof_up_to`, `sync_aof_if_dirty`, `flush_aof`, and `rewrite_aof_inner`
+///   always acquire `io_mutex` before `buf_mutex` and drop `buf_mutex` before
+///   issuing `write(2)` or `sync_data()`.
 pub struct AofKeyGate {
     stripes: [CachePadded<Mutex<()>>; AOF_KEY_STRIPES],
 }
@@ -229,7 +237,25 @@ type AofIoFaultHook =
 #[cfg(test)]
 type AofEvictAfterPeekHook = std::sync::Arc<dyn Fn(&[u8]) + Send + Sync>;
 
+#[cfg(test)]
+type AofBeforeSwapHook = std::sync::Arc<dyn Fn() + Send + Sync>;
+
 const AOF_FAULTED_ERR: &[u8] = b"ERR AOF is in error state; run BGREWRITEAOF to recover";
+
+/// Recorded span of one AOF-mutating command's reply inside a connection's
+/// outbound `write_buf` so [`ServerState::finalize_batch_aof`] can rewrite any
+/// un-flushed reply (`seq_token > flushed_seq`) to `-ERR` if the batch-end
+/// page-cache flush fails (`#93`, `#84`, `#139`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PendingAofReply {
+    /// Byte offset where this command's reply starts in `write_buf`.
+    pub reply_start: usize,
+    /// Byte offset where this command's reply ends in `write_buf`.
+    pub reply_end: usize,
+    /// Exclusive AOF sequence token (`seq + 1`) that must reach the OS page
+    /// cache before this reply may leave the server.
+    pub seq_token: u64,
+}
 
 /// Maximum keys per chunked `DEL` AOF frame emitted for eviction deletes so a
 /// single RESP array never exceeds parser argument or frame size limits.
@@ -373,36 +399,73 @@ enum AofLogMode<'a> {
     InTx(&'a mut (Vec<u8>, u64)),
 }
 
-/// Sequenced AOF commit state pairing [`AofWriter`] with a small reorder
-/// buffer so mutations execute in parallel across [`AofKeyGate`] stripes while
-/// emitting to the single AOF stream in strict pre-visibility global sequence
-/// order (preserving both same-key and cross-key causal order, plus coalesced
-/// group commit under [`FsyncPolicy::Always`]).
-pub struct AofCommitState {
-    writer: AofWriter,
+/// In-memory sequenced AOF staging buffer guarded by `buf_mutex` (`ServerState::aof`).
+///
+/// Pure memory, zero syscalls: workers append pre-encoded RESP frames into
+/// `staging` in strict pre-visibility global sequence order without ever
+/// executing `write(2)` or `sync_data()` while holding `buf_mutex` (Redesign D,
+/// `#139` / `#84`).
+pub struct AofBufferState {
+    #[cfg(test)]
+    path: PathBuf,
+    staging: Vec<u8>,
     next_emit_seq: u64,
     pending: BTreeMap<u64, Option<(Vec<u8>, u64, bool)>>,
     waiter_results: BTreeMap<u64, Result<(), String>>,
-    /// Latched error state set on the first AOF append, short-write, or fsync
-    /// failure so no subsequent command appends past a gap or partial frame.
-    /// Cleared only after a successful `BGREWRITEAOF` atomically rewrites and
-    /// reopens a clean AOF file.
+    /// Latched error state set on the first AOF append, buffer-swap `write(2)`,
+    /// short-write, or `sync_data()` failure so no subsequent command appends
+    /// past a gap or partial frame. Cleared only after a successful
+    /// `BGREWRITEAOF` atomically rewrites and reopens a clean AOF file.
     faulted: Option<String>,
     /// Number of threads currently blocked in `aof_cond.wait(...)` inside
-    /// `commit_aof_raw_ordered` or `rewrite_aof_inner`. Guarded by `aof_mutex`
+    /// `commit_aof_raw_ordered` or `rewrite_aof_inner`. Guarded by `buf_mutex`
     /// so `notify_all()` is skipped when zero threads are waiting.
     waiters: usize,
 }
 
-impl AofCommitState {
-    fn new(writer: AofWriter) -> Self {
+impl AofBufferState {
+    fn new(_path: PathBuf) -> Self {
         Self {
-            writer,
+            #[cfg(test)]
+            path: _path,
+            staging: Vec::with_capacity(256 * 1024),
             next_emit_seq: 0,
             pending: BTreeMap::new(),
             waiter_results: BTreeMap::new(),
             faulted: None,
             waiters: 0,
+        }
+    }
+}
+
+/// Serialized AOF file I/O state guarded by `io_mutex` (`ServerState::aof_io`).
+///
+/// Holds the unbuffered [`AofFile`], the reusable `flush_buf` swapped with
+/// `AofBufferState`'s staging buffer under a brief `buf_mutex` hold, and the exact
+/// `flushed_seq` / `synced_seq` watermarks (mirrored atomically on
+/// `ServerState` for lock-free fast-path follower checks).
+///
+/// Design notes (`#139`):
+/// - A follower blocking on `std::sync::Mutex` (`io_mutex`) stalls its
+///   `current_thread` worker during another worker's `write(2)` (same blocking
+///   model as prior `aof_mutex`).
+/// - `sync_data()` stays under `io_mutex` in this first version.
+/// - A short write after the swap leaves a partial frame handled by
+///   incomplete-tail discard (`#95`) plus the latched fault (`#93`).
+pub struct AofIoState {
+    file: AofFile,
+    flushed_seq: u64,
+    synced_seq: u64,
+    flush_buf: Vec<u8>,
+}
+
+impl AofIoState {
+    fn new(file: AofFile) -> Self {
+        Self {
+            file,
+            flushed_seq: 0,
+            synced_seq: 0,
+            flush_buf: Vec::with_capacity(256 * 1024),
         }
     }
 }
@@ -430,34 +493,43 @@ impl<'a> AofSeqTicket<'a> {
         }
     }
 
-    fn commit(mut self, args: &[&[u8]], encode_buf: &mut Vec<u8>) -> Result<(), String> {
+    fn commit(mut self, args: &[&[u8]], encode_buf: &mut Vec<u8>) -> Result<Option<u64>, String> {
         let Some(seq) = self.seq.take() else {
-            return Ok(());
-        };
-        self.state.commit_aof_ordered(seq, Some((args, encode_buf)))
-    }
-
-    fn commit_raw(mut self, pre_encoded: &[u8], cmd_count: u64) -> Result<(), String> {
-        let Some(seq) = self.seq.take() else {
-            return Ok(());
+            return Ok(None);
         };
         self.state
-            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), true)
+            .commit_aof_ordered(seq, Some((args, encode_buf)))?;
+        Ok(Some(seq + 1))
+    }
+
+    fn commit_raw(mut self, pre_encoded: &[u8], cmd_count: u64) -> Result<Option<u64>, String> {
+        let Some(seq) = self.seq.take() else {
+            return Ok(None);
+        };
+        self.state
+            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), true)?;
+        Ok(Some(seq + 1))
     }
 
     /// Appends `pre_encoded` in strict global sequence order without forcing an
     /// immediate `fdatasync` under [`FsyncPolicy::Always`].
     ///
     /// Used by concurrent eviction (`evict_concurrent_step`) so a victim `DEL`
-    /// rides in the AOF `BufWriter` ahead of the causing write and shares the
-    /// causing write's single `fdatasync` under `Always`. If an append error
-    /// occurs, `st.faulted` is latched and `Err` is returned immediately.
-    fn commit_raw_buffered(mut self, pre_encoded: &[u8], cmd_count: u64) -> Result<(), String> {
+    /// rides in the AOF staging buffer ahead of the causing write and shares
+    /// the causing write's single `fdatasync` under `Always` (or batch-end
+    /// `write(2)` under `EverySec`/`No`). If an append error occurs,
+    /// `buf.faulted` is latched and `Err` is returned immediately.
+    fn commit_raw_buffered(
+        mut self,
+        pre_encoded: &[u8],
+        cmd_count: u64,
+    ) -> Result<Option<u64>, String> {
         let Some(seq) = self.seq.take() else {
-            return Ok(());
+            return Ok(None);
         };
         self.state
-            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), false)
+            .commit_aof_raw_ordered(seq, Some((pre_encoded, cmd_count)), false)?;
+        Ok(Some(seq + 1))
     }
 }
 
@@ -477,15 +549,23 @@ pub struct ServerState {
     pub metrics: ServerMetrics,
     /// Optional password required before executing commands.
     pub requirepass: Option<Vec<u8>>,
-    /// Optional sequenced Append-Only File commit state protected by a mutex.
-    pub aof: Option<Mutex<AofCommitState>>,
+    /// Optional in-memory sequenced AOF staging buffer (`buf_mutex`; zero syscalls).
+    pub aof: Option<Mutex<AofBufferState>>,
+    /// Optional serialized AOF file I/O state (`io_mutex`; `write(2)` / `sync_data()` / rewrite).
+    pub aof_io: Option<Mutex<AofIoState>>,
     /// Condition variable waking ordered AOF waiters once their sequence slot
-    /// has been emitted (and fsynced under `FsyncPolicy::Always`).
+    /// has been emitted into `AofBufferState::staging`.
     pub aof_cond: Condvar,
     /// Monotonic pre-visibility sequence counter for ordered AOF emission.
     pub aof_next_seq: AtomicU64,
-    /// Fast-path mirror of `AofCommitState::faulted.is_some()`, updated under
-    /// `aof_mutex` (`Release`) and checked before mutating commands (`Acquire`)
+    /// Exclusive sequence watermark already written to the OS page cache
+    /// (`Release` after `write(2)` succeeds, `Acquire` on lock-free follower fast path).
+    pub aof_flushed_seq: AtomicU64,
+    /// Exclusive sequence watermark already `sync_data()`-durable on disk
+    /// (`Release` after `sync_data()` succeeds, `Acquire` on `Always` follower fast path).
+    pub aof_synced_seq: AtomicU64,
+    /// Fast-path mirror of `AofBufferState::faulted.is_some()`, updated under
+    /// `buf_mutex` (`Release`) and checked before mutating commands (`Acquire`)
     /// so writes fail closed once an AOF I/O error occurs until `BGREWRITEAOF`
     /// recovers a clean log.
     pub aof_faulted: AtomicBool,
@@ -538,6 +618,11 @@ pub struct ServerState {
     /// `commit_aof_raw_ordered` (asserted zero on uncontended commits).
     #[cfg(test)]
     aof_notify_all_count: AtomicU64,
+    /// Test-only hook invoked inside `flush_aof_up_to` after acquiring
+    /// `io_mutex` and before swapping `buf_mutex` to deterministically test
+    /// leader-follower group commit.
+    #[cfg(test)]
+    aof_before_swap_hook: Option<AofBeforeSwapHook>,
 }
 
 impl ServerState {
@@ -553,8 +638,11 @@ impl ServerState {
             metrics: ServerMetrics::default(),
             requirepass: None,
             aof: None,
+            aof_io: None,
             aof_cond: Condvar::new(),
             aof_next_seq: AtomicU64::new(0),
+            aof_flushed_seq: AtomicU64::new(0),
+            aof_synced_seq: AtomicU64::new(0),
             aof_faulted: AtomicBool::new(false),
             aof_fsync: config.fsync_policy,
             snapshot_path: None,
@@ -575,6 +663,8 @@ impl ServerState {
             aof_io_fault_hook: None,
             #[cfg(test)]
             aof_notify_all_count: AtomicU64::new(0),
+            #[cfg(test)]
+            aof_before_swap_hook: None,
         };
 
         let has_existing_aof = config.aof_path.as_ref().is_some_and(|p| p.exists());
@@ -650,7 +740,7 @@ impl ServerState {
             .map_err(|e| format!("failed to load snapshot `{}`: {e}", snap_path.display()))?;
         }
 
-        let aof = match &config.aof_path {
+        let aof_pair = match &config.aof_path {
             Some(path) => {
                 let mut replay_evicted: Vec<Vec<u8>> = Vec::new();
                 if path.exists() {
@@ -714,7 +804,7 @@ impl ServerState {
                         );
                     }
                 }
-                let mut writer = AofWriter::open(path, config.fsync_policy)
+                let mut aof_file = AofFile::open(path, config.fsync_policy)
                     .map_err(|e| format!("failed to open AOF `{}`: {e}", path.display()))?;
 
                 // Close the two-restart replay gap: if replaying an older log
@@ -753,9 +843,9 @@ impl ServerState {
                         encode_aof_command(&[b"EXEC"], &mut reconcile_buf);
                     }
                     if !reconcile_buf.is_empty() {
-                        writer
-                            .append_raw_buffered(&reconcile_buf)
-                            .and_then(|()| writer.flush_and_sync())
+                        aof_file
+                            .write_all_to_page_cache(&reconcile_buf)
+                            .and_then(|()| aof_file.sync_all())
                             .map_err(|e| {
                                 format!(
                                     "failed to persist replay eviction reconciliation to AOF `{}`: {e}",
@@ -769,9 +859,16 @@ impl ServerState {
                 // is active (leaving AOF-off servers on the unchanged inline
                 // eviction path with zero extra overhead).
                 temp.engine.set_defer_eviction(true);
-                Some(Mutex::new(AofCommitState::new(writer)))
+                Some((
+                    Mutex::new(AofBufferState::new(path.clone())),
+                    Mutex::new(AofIoState::new(aof_file)),
+                ))
             }
             None => None,
+        };
+        let (aof, aof_io) = match aof_pair {
+            Some((buf_m, io_m)) => (Some(buf_m), Some(io_m)),
+            None => (None, None),
         };
 
         Ok(Self {
@@ -779,8 +876,11 @@ impl ServerState {
             metrics: ServerMetrics::default(),
             requirepass: config.requirepass.as_ref().map(|s| s.as_bytes().to_vec()),
             aof,
+            aof_io,
             aof_cond: Condvar::new(),
             aof_next_seq: AtomicU64::new(0),
+            aof_flushed_seq: AtomicU64::new(0),
+            aof_synced_seq: AtomicU64::new(0),
             aof_faulted: AtomicBool::new(false),
             aof_fsync: config.fsync_policy,
             snapshot_path: config.snapshot_path.clone(),
@@ -801,17 +901,20 @@ impl ServerState {
             aof_io_fault_hook: None,
             #[cfg(test)]
             aof_notify_all_count: AtomicU64::new(0),
+            #[cfg(test)]
+            aof_before_swap_hook: None,
         })
     }
 
     /// Periodically flushes (and under `FsyncPolicy::EverySec`, fsyncs)
     /// buffered AOF writes.
     ///
-    /// - Under `FsyncPolicy::EverySec`: flushes and calls `sync_data()` when
-    ///   `dirty` is set.
-    /// - Under `FsyncPolicy::No`: flushes buffered user-space bytes to the OS
-    ///   page cache (`write(2)` only, no `sync_data()`) when un-flushed bytes
-    ///   exist in `BufWriter`, leaving `dirty` unchanged.
+    /// - Under `FsyncPolicy::EverySec`: swaps any pending staging bytes into
+    ///   the OS page cache and calls `sync_data()` under `io_mutex` when
+    ///   `dirty` is set (p99 is reported on every cell so its cost is visible).
+    /// - Under `FsyncPolicy::No`: swaps and writes buffered staging bytes to
+    ///   the OS page cache (`write(2)` only, no `sync_data()`) when non-empty,
+    ///   leaving `dirty` unchanged and advancing `flushed_seq`.
     /// - Under `FsyncPolicy::Always`: no-op (writes already flush and fsync
     ///   before replying).
     ///
@@ -821,65 +924,119 @@ impl ServerState {
         if self.aof_faulted.load(Ordering::Acquire) {
             return;
         }
-        let Some(aof_mutex) = &self.aof else {
+        let (Some(buf_mutex), Some(io_mutex)) = (&self.aof, &self.aof_io) else {
             return;
         };
         match self.aof_fsync {
             FsyncPolicy::EverySec => {
-                if let Ok(mut guard) = aof_mutex.lock()
-                    && guard.faulted.is_none()
-                {
-                    #[cfg(test)]
-                    let injected = if let Some(ref hook) = self.aof_io_fault_hook {
-                        hook(AofIoOp::Sync, guard.writer.path(), &[])
-                            .map_err(|e| format!("ERR AOF sync failed: {e}"))
-                    } else {
-                        Ok(())
-                    };
-                    #[cfg(not(test))]
-                    let injected: Result<(), String> = Ok(());
+                let Ok(mut io) = io_mutex.lock() else {
+                    return;
+                };
+                if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex) {
+                    self.latch_aof_fault(buf_mutex, msg);
+                    return;
+                }
+                if !io.file.is_dirty() {
+                    return;
+                }
+                #[cfg(test)]
+                let injected = if let Some(ref hook) = self.aof_io_fault_hook {
+                    hook(AofIoOp::Sync, io.file.path(), &[])
+                        .map_err(|e| format!("ERR AOF sync failed: {e}"))
+                } else {
+                    Ok(())
+                };
+                #[cfg(not(test))]
+                let injected: Result<(), String> = Ok(());
 
-                    let res = injected.and_then(|()| {
-                        guard
-                            .writer
-                            .sync_if_dirty()
-                            .map_err(|e| format!("ERR AOF sync failed: {e}"))
-                    });
-                    if let Err(msg) = res {
-                        guard.faulted = Some(msg);
-                        self.aof_faulted.store(true, Ordering::Release);
+                let res = injected.and_then(|()| {
+                    io.file
+                        .sync_data_if_dirty()
+                        .map_err(|e| format!("ERR AOF sync failed: {e}"))
+                });
+                match res {
+                    Ok(()) => {
+                        io.synced_seq = io.flushed_seq;
+                        self.aof_synced_seq.store(io.synced_seq, Ordering::Release);
+                    }
+                    Err(msg) => {
+                        self.latch_aof_fault(buf_mutex, msg);
                     }
                 }
             }
             FsyncPolicy::No => {
-                if let Ok(mut guard) = aof_mutex.lock()
-                    && guard.faulted.is_none()
-                    && guard.writer.has_buffered_bytes()
-                {
-                    #[cfg(test)]
-                    let injected = if let Some(ref hook) = self.aof_io_fault_hook {
-                        hook(AofIoOp::Flush, guard.writer.path(), &[])
-                            .map_err(|e| format!("ERR AOF flush failed: {e}"))
-                    } else {
-                        Ok(())
-                    };
-                    #[cfg(not(test))]
-                    let injected: Result<(), String> = Ok(());
-
-                    let res = injected.and_then(|()| {
-                        guard
-                            .writer
-                            .flush_buffered_to_page_cache()
-                            .map_err(|e| format!("ERR AOF flush failed: {e}"))
-                    });
-                    if let Err(msg) = res {
-                        guard.faulted = Some(msg);
-                        self.aof_faulted.store(true, Ordering::Release);
-                    }
+                let Ok(mut io) = io_mutex.lock() else {
+                    return;
+                };
+                if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex) {
+                    self.latch_aof_fault(buf_mutex, msg);
                 }
             }
             FsyncPolicy::Always => {}
         }
+    }
+
+    fn latch_aof_fault(&self, buf_mutex: &Mutex<AofBufferState>, msg: String) {
+        if let Ok(mut buf) = buf_mutex.lock()
+            && buf.faulted.is_none()
+        {
+            buf.faulted = Some(msg);
+        }
+        self.aof_faulted.store(true, Ordering::Release);
+    }
+
+    /// Swaps `buf.staging` into `io.flush_buf` under a brief `buf_mutex` hold,
+    /// releases `buf_mutex`, and writes `io.flush_buf` to the OS page cache
+    /// (`write(2)`) while holding only `io_mutex`.
+    ///
+    /// Lock order: caller holds `io_mutex`; acquires and drops `buf_mutex`
+    /// before performing any I/O. Advances `io.flushed_seq` and
+    /// `self.aof_flushed_seq` only after `write_all_to_page_cache` succeeds.
+    fn swap_and_write_under_io(
+        &self,
+        io: &mut AofIoState,
+        buf_mutex: &Mutex<AofBufferState>,
+    ) -> Result<(), String> {
+        io.flush_buf.clear();
+        let snap_seq = {
+            let mut buf = buf_mutex
+                .lock()
+                .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
+            if let Some(ref fault) = buf.faulted {
+                return Err(fault.clone());
+            }
+            let snap_seq = buf.next_emit_seq;
+            if !buf.staging.is_empty() {
+                std::mem::swap(&mut buf.staging, &mut io.flush_buf);
+            }
+            snap_seq
+        };
+
+        if !io.flush_buf.is_empty() {
+            #[cfg(test)]
+            let injected = if let Some(ref hook) = self.aof_io_fault_hook {
+                hook(AofIoOp::Flush, io.file.path(), &io.flush_buf)
+                    .map_err(|e| format!("ERR AOF flush failed: {e}"))
+            } else {
+                Ok(())
+            };
+            #[cfg(not(test))]
+            let injected: Result<(), String> = Ok(());
+
+            let res = injected.and_then(|()| {
+                io.file
+                    .write_all_to_page_cache(&io.flush_buf)
+                    .map_err(|e| format!("ERR AOF flush failed: {e}"))
+            });
+            io.flush_buf.clear();
+            res?;
+        }
+
+        if snap_seq > io.flushed_seq {
+            io.flushed_seq = snap_seq;
+            self.aof_flushed_seq.store(snap_seq, Ordering::Release);
+        }
+        Ok(())
     }
 
     /// Saves a CRC64-checksummed binary snapshot atomically to `self.snapshot_path`.
@@ -980,7 +1137,7 @@ impl ServerState {
     }
 
     fn rewrite_aof_inner(&self, in_tx: bool) -> Result<(), String> {
-        let Some(aof_mutex) = &self.aof else {
+        let (Some(buf_mutex), Some(io_mutex)) = (&self.aof, &self.aof_io) else {
             return Err("ERR AOF not configured (--aof)".to_string());
         };
         // Hold exclusive tx_gate (unless already held by EXEC) so concurrent
@@ -990,27 +1147,39 @@ impl ServerState {
         } else {
             None
         };
-        let mut guard = aof_mutex
-            .lock()
-            .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
         // Drain any in-flight AOF sequence tickets that already released
         // `tx_gate` before committing (e.g. the eviction slow path) so they
-        // finish appending to the old AOF before we scan and swap writers.
-        while guard.next_emit_seq < self.aof_next_seq.load(Ordering::Acquire) {
-            guard.waiters += 1;
-            let wait_res = self.aof_cond.wait(guard);
-            match wait_res {
-                Ok(mut g) => {
-                    g.waiters = g.waiters.saturating_sub(1);
-                    guard = g;
+        // finish emitting before we acquire `io_mutex -> buf_mutex` and swap
+        // the underlying AOF file.
+        {
+            let mut buf = buf_mutex
+                .lock()
+                .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
+            while buf.next_emit_seq < self.aof_next_seq.load(Ordering::Acquire) {
+                buf.waiters += 1;
+                let wait_res = self.aof_cond.wait(buf);
+                match wait_res {
+                    Ok(mut g) => {
+                        g.waiters = g.waiters.saturating_sub(1);
+                        buf = g;
+                    }
+                    Err(_) => return Err("ERR AOF buffer mutex poisoned".to_string()),
                 }
-                Err(_) => return Err("ERR AOF mutex poisoned".to_string()),
             }
         }
-        let target_path = guard.writer.path().to_path_buf();
+        // Acquire `io_mutex` then `buf_mutex` in strict lock order so no
+        // in-flight buffer-swap `write(2)` can race with the file replacement.
+        let mut io = io_mutex
+            .lock()
+            .map_err(|_| "ERR AOF I/O mutex poisoned".to_string())?;
+        let mut buf = buf_mutex
+            .lock()
+            .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
+
+        let target_path = io.file.path().to_path_buf();
         let now_ms = self.engine.now_ms();
-        let (_written, new_writer) =
-            rewrite_aof_atomic_and_open(&target_path, self.aof_fsync, |sink| {
+        let (_written, new_file) =
+            rewrite_aof_atomic_and_open_file(&target_path, self.aof_fsync, |sink| {
                 let mut cursor: Option<Vec<u8>> = None;
                 loop {
                     let page = self.engine.scan(cursor.as_deref(), b"", 256);
@@ -1089,16 +1258,19 @@ impl ServerState {
             })
             .map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
 
-        // Install the pre-opened replacement writer immediately after rename so
-        // `guard.writer` never stays attached to the unlinked old inode.
-        guard.writer = new_writer;
+        // Install the pre-opened replacement file immediately after rename so
+        // `io.file` never stays attached to the unlinked old inode, and clear
+        // any stale un-flushed staging bytes superseded by the full live scan.
+        io.file = new_file;
+        buf.staging.clear();
+        io.flush_buf.clear();
 
         // Fsync the parent directory so the atomic rename is durable across
         // power loss; any post-rename error latches the AOF fault state so
         // subsequent writes never succeed on an unverified log.
         if let Err(e) = sync_parent_dir(&target_path) {
             let msg = format!("ERR AOF rewrite parent-dir sync failed: {e}");
-            guard.faulted = Some(msg.clone());
+            buf.faulted = Some(msg.clone());
             self.aof_faulted.store(true, Ordering::Release);
             return Err(msg);
         }
@@ -1107,15 +1279,21 @@ impl ServerState {
             && let Err(e) = hook(AofIoOp::PostRename, &target_path, &[])
         {
             let msg = format!("ERR AOF rewrite finalization failed: {e}");
-            guard.faulted = Some(msg.clone());
+            buf.faulted = Some(msg.clone());
             self.aof_faulted.store(true, Ordering::Release);
             return Err(msg);
         }
 
         // AOF now contains a fresh, complete snapshot of live in-memory state;
-        // clear any latched AOF error state so writes resume cleanly.
-        guard.faulted = None;
+        // clear any latched AOF error state and advance flushed/synced
+        // watermarks so subsequent writes resume cleanly.
+        buf.faulted = None;
         self.aof_faulted.store(false, Ordering::Release);
+        io.flushed_seq = buf.next_emit_seq;
+        io.synced_seq = buf.next_emit_seq;
+        self.aof_flushed_seq
+            .store(io.flushed_seq, Ordering::Release);
+        self.aof_synced_seq.store(io.synced_seq, Ordering::Release);
         Ok(())
     }
 
@@ -1125,21 +1303,161 @@ impl ServerState {
     /// Returns an error string if the AOF is in a latched error state or if
     /// flushing or fsyncing fails.
     pub fn flush_aof(&self) -> Result<(), String> {
-        if let Some(aof_mutex) = &self.aof {
-            let mut guard = aof_mutex
+        if let (Some(buf_mutex), Some(io_mutex)) = (&self.aof, &self.aof_io) {
+            let mut io = io_mutex
                 .lock()
-                .map_err(|_| "AOF mutex poisoned".to_string())?;
-            if let Some(ref fault) = guard.faulted {
-                return Err(fault.clone());
-            }
-            if let Err(e) = guard.writer.flush_and_sync() {
-                let msg = format!("AOF flush failed: {e}");
-                guard.faulted = Some(msg.clone());
-                self.aof_faulted.store(true, Ordering::Release);
+                .map_err(|_| "AOF I/O mutex poisoned".to_string())?;
+            if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex) {
+                self.latch_aof_fault(buf_mutex, msg.clone());
                 return Err(msg);
             }
+            if let Err(e) = io.file.sync_all() {
+                let msg = format!("AOF flush failed: {e}");
+                self.latch_aof_fault(buf_mutex, msg.clone());
+                return Err(msg);
+            }
+            io.synced_seq = io.flushed_seq;
+            self.aof_synced_seq.store(io.synced_seq, Ordering::Release);
         }
         Ok(())
+    }
+
+    /// Leader-follower buffer-swap flush ensuring all AOF bytes with sequence
+    /// `< target_seq` have reached the OS page cache (`sync_data = false`) or
+    /// durable storage (`sync_data = true`, used under `FsyncPolicy::Always`).
+    ///
+    /// - Lock-free fast path: returns `Ok(())` immediately if `!aof_faulted`
+    ///   and the atomic watermark (`aof_flushed_seq` / `aof_synced_seq`) is
+    ///   already `>= target_seq`.
+    /// - Slow path (leader-follower group commit): acquires `io_mutex`; if a
+    ///   prior leader already advanced `flushed_seq` (and `synced_seq` when
+    ///   `sync_data` is true) to `>= target_seq`, skips `write(2)` and returns
+    ///   immediately. Otherwise swaps `buf.staging` under a brief `buf_mutex`
+    ///   hold, releases `buf_mutex`, and executes `write(2)` (and `sync_data()`
+    ///   when requested) holding only `io_mutex`.
+    fn flush_aof_up_to(&self, target_seq: u64, sync_data: bool) -> Result<(), (String, u64)> {
+        let (Some(buf_mutex), Some(io_mutex)) = (&self.aof, &self.aof_io) else {
+            return Ok(());
+        };
+        if !self.aof_faulted.load(Ordering::Acquire) {
+            let watermark = if sync_data {
+                self.aof_synced_seq.load(Ordering::Acquire)
+            } else {
+                self.aof_flushed_seq.load(Ordering::Acquire)
+            };
+            if watermark >= target_seq {
+                return Ok(());
+            }
+        }
+
+        let mut io = io_mutex
+            .lock()
+            .map_err(|_| ("ERR AOF I/O mutex poisoned".to_string(), 0))?;
+
+        let already_covered = if sync_data {
+            io.synced_seq >= target_seq
+        } else {
+            io.flushed_seq >= target_seq
+        };
+        if already_covered && !self.aof_faulted.load(Ordering::Acquire) {
+            return Ok(());
+        }
+
+        #[cfg(test)]
+        if let Some(ref hook) = self.aof_before_swap_hook {
+            hook();
+        }
+
+        if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex) {
+            let flushed_before = io.flushed_seq;
+            self.latch_aof_fault(buf_mutex, msg.clone());
+            return Err((msg, flushed_before));
+        }
+
+        if sync_data && io.synced_seq < io.flushed_seq {
+            #[cfg(test)]
+            let injected = if let Some(ref hook) = self.aof_io_fault_hook {
+                hook(AofIoOp::Sync, io.file.path(), &[])
+                    .map_err(|e| format!("ERR AOF append failed: {e}"))
+            } else {
+                Ok(())
+            };
+            #[cfg(not(test))]
+            let injected: Result<(), String> = Ok(());
+
+            let res = injected.and_then(|()| {
+                io.file
+                    .sync_data()
+                    .map_err(|e| format!("ERR AOF append failed: {e}"))
+            });
+            match res {
+                Ok(()) => {
+                    io.synced_seq = io.flushed_seq;
+                    self.aof_synced_seq.store(io.synced_seq, Ordering::Release);
+                }
+                Err(msg) => {
+                    let synced_before = io.synced_seq;
+                    self.latch_aof_fault(buf_mutex, msg.clone());
+                    return Err((msg, synced_before));
+                }
+            }
+        }
+
+        Ok(())
+    }
+
+    /// Flushes this connection's batch of buffered AOF writes to the OS page
+    /// cache (`write(2)`) once before any reply bytes in `write_buf` leave the
+    /// server (both TCP and TLS paths).
+    ///
+    /// - Under `FsyncPolicy::Always`, each command already flushed and synced
+    ///   inside `commit_aof_raw_ordered`, so this simply clears
+    ///   `pending_aof_replies`.
+    /// - Under `FsyncPolicy::EverySec` and `FsyncPolicy::No`, calls
+    ///   `flush_aof_up_to(max_seq, false)` once per batch (`EverySec` `fsync`
+    ///   runs on the 1 s background tick). On failure, `aof_faulted` latches
+    ///   and every un-flushed non-error reply (`seq_token > flushed_seq`) is
+    ///   rewritten to `-ERR ...`, keeping reads, already-errored replies, and
+    ///   reply order intact (`#93`, `#84`, `#139`).
+    pub fn finalize_batch_aof(&self, conn: &mut ConnState, write_buf: &mut Vec<u8>) {
+        if self.aof.is_none() || self.aof_fsync == FsyncPolicy::Always {
+            conn.pending_aof_replies.clear();
+            return;
+        }
+        if conn.pending_aof_replies.is_empty() {
+            return;
+        }
+
+        let max_seq = conn
+            .pending_aof_replies
+            .iter()
+            .map(|r| r.seq_token)
+            .max()
+            .unwrap_or(0);
+
+        if let Err((err_msg, flushed_seq)) = self.flush_aof_up_to(max_seq, false) {
+            let mut rebuilt = Vec::with_capacity(write_buf.len() + 64);
+            let mut cursor = 0usize;
+            for entry in &conn.pending_aof_replies {
+                if entry.reply_start > cursor {
+                    rebuilt.extend_from_slice(&write_buf[cursor..entry.reply_start]);
+                }
+                let already_error = write_buf.get(entry.reply_start) == Some(&b'-');
+                if entry.seq_token <= flushed_seq || already_error {
+                    rebuilt.extend_from_slice(&write_buf[entry.reply_start..entry.reply_end]);
+                } else {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(err_msg.as_bytes(), &mut rebuilt);
+                }
+                cursor = entry.reply_end;
+            }
+            if cursor < write_buf.len() {
+                rebuilt.extend_from_slice(&write_buf[cursor..]);
+            }
+            *write_buf = rebuilt;
+        }
+
+        conn.pending_aof_replies.clear();
     }
 
     /// Dispatches one parsed RESP command using a caller-reused [`EngineReader`],
@@ -1192,6 +1510,7 @@ impl ServerState {
                     if outcome == SetOutcome::EvictionNeeded {
                         let base_shard =
                             args.get(1).map_or(0, |k| self.engine.shard_idx_for_key(k));
+                        let mut last_evict_tok: Option<u64> = None;
                         for attempt in 0..CONCURRENT_EVICT_MAX_ATTEMPTS {
                             out.truncate(reply_start);
                             match self.evict_concurrent_round(
@@ -1199,13 +1518,23 @@ impl ServerState {
                                 conn.worker_stripe,
                                 &mut conn.aof_encode_buf,
                             ) {
-                                Ok(true) => {
+                                Ok((true, ev_tok)) => {
+                                    if let Some(tok) = ev_tok {
+                                        last_evict_tok =
+                                            Some(last_evict_tok.map_or(tok, |prev| prev.max(tok)));
+                                    }
                                     outcome = self.dispatch_set_once(args, conn, reader, out);
                                     if outcome != SetOutcome::EvictionNeeded {
                                         break;
                                     }
                                 }
-                                Ok(false) => break,
+                                Ok((false, ev_tok)) => {
+                                    if let Some(tok) = ev_tok {
+                                        last_evict_tok =
+                                            Some(last_evict_tok.map_or(tok, |prev| prev.max(tok)));
+                                    }
+                                    break;
+                                }
                                 Err(e) => {
                                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                                     encode_simple_error(e.as_bytes(), out);
@@ -1216,6 +1545,13 @@ impl ServerState {
                         if outcome == SetOutcome::EvictionNeeded {
                             out.truncate(reply_start);
                             self.dispatch_with_eviction_slow_path(args, conn, reader, out);
+                        } else if outcome == SetOutcome::NoOp
+                            && let Some(ev_tok) = last_evict_tok
+                        {
+                            // Causing write was a no-op (e.g. SET NX) after a
+                            // buffered victim `DEL`; track it so the batch-end
+                            // flush pushes the victim DEL and rewrites on error.
+                            conn.record_pending_aof(reply_start, out.len(), ev_tok);
                         }
                     }
                     return;
@@ -1334,10 +1670,16 @@ impl ServerState {
                         encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
                         conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
                         encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
-                        if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
-                            out.truncate(reply_start);
-                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            encode_simple_error(e.as_bytes(), out);
+                        match seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
+                            Ok(Some(seq_token)) => {
+                                conn.record_pending_aof(reply_start, out.len(), seq_token);
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                out.truncate(reply_start);
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(e.as_bytes(), out);
+                            }
                         }
                     }
                 } else {
@@ -1371,15 +1713,21 @@ impl ServerState {
                             "pre-eviction under tx_gate.write() must not return EvictionNeeded"
                         );
                     }
+                    let mut deferred_seq_token: Option<u64> = None;
                     if tx_aof_sink.1 > 0 {
                         conn.aof_encode_buf.clear();
                         encode_aof_command(&[b"MULTI"], &mut conn.aof_encode_buf);
                         conn.aof_encode_buf.extend_from_slice(&tx_aof_sink.0);
                         encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
-                        if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
-                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            encode_simple_error(e.as_bytes(), out);
-                            return;
+                        match seq_ticket.commit_raw(&conn.aof_encode_buf, tx_aof_sink.1) {
+                            Ok(tok) => {
+                                deferred_seq_token = tok;
+                            }
+                            Err(e) => {
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(e.as_bytes(), out);
+                                return;
+                            }
                         }
                     } else {
                         drop(seq_ticket);
@@ -1420,6 +1768,9 @@ impl ServerState {
                     encode_array_header(replies.len(), out);
                     for reply in &replies {
                         out.extend_from_slice(reply);
+                    }
+                    if let Some(seq_token) = deferred_seq_token {
+                        conn.record_pending_aof(reply_start, out.len(), seq_token);
                     }
                 }
                 return;
@@ -1509,184 +1860,134 @@ impl ServerState {
         encoded_opt: Option<(&[u8], u64)>,
         sync_if_always: bool,
     ) -> Result<(), String> {
-        let Some(aof_mutex) = &self.aof else {
+        let Some(buf_mutex) = &self.aof else {
             return Ok(());
         };
 
-        let mut st = aof_mutex
-            .lock()
-            .map_err(|_| "ERR AOF mutex poisoned".to_string())?;
+        let own_result: Result<(), String> = {
+            let mut st = buf_mutex
+                .lock()
+                .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
 
-        if seq != st.next_emit_seq {
-            st.pending.insert(
-                seq,
-                encoded_opt.map(|(b, c)| (b.to_vec(), c, sync_if_always)),
-            );
-            while st.next_emit_seq <= seq {
-                st.waiters += 1;
-                let wait_res = self.aof_cond.wait(st);
-                match wait_res {
-                    Ok(mut g) => {
-                        g.waiters = g.waiters.saturating_sub(1);
-                        st = g;
+            if seq != st.next_emit_seq {
+                st.pending.insert(
+                    seq,
+                    encoded_opt.map(|(b, c)| (b.to_vec(), c, sync_if_always)),
+                );
+                while st.next_emit_seq <= seq {
+                    st.waiters += 1;
+                    let wait_res = self.aof_cond.wait(st);
+                    match wait_res {
+                        Ok(mut g) => {
+                            g.waiters = g.waiters.saturating_sub(1);
+                            st = g;
+                        }
+                        Err(_) => return Err("ERR AOF buffer mutex poisoned".to_string()),
                     }
-                    Err(_) => return Err("ERR AOF mutex poisoned".to_string()),
                 }
-            }
-            return st.waiter_results.remove(&seq).unwrap_or(Ok(()));
-        }
-
-        // Fast path: our sequence is next in line. Emit ourselves + drain any
-        // contiguous ready waiters in one coalesced batch. Once an I/O fault
-        // latches, stop writing immediately so no later frame appends past a
-        // gap or partial frame, while still advancing `next_emit_seq` so
-        // waiting threads wake cleanly.
-        let mut wrote_any = false;
-        let mut needs_sync = false;
-        let mut appended_count = 0u64;
-        let append_entry = |st: &mut AofCommitState,
-                            bytes: &[u8],
-                            cmd_count: u64,
-                            entry_sync: bool,
-                            wrote_any: &mut bool,
-                            needs_sync: &mut bool,
-                            appended_count: &mut u64|
-         -> Result<(), String> {
-            if let Some(ref fault) = st.faulted {
-                return Err(fault.clone());
-            }
-            #[cfg(test)]
-            if let Some(ref hook) = self.aof_io_fault_hook
-                && let Err(e) = hook(AofIoOp::Append, st.writer.path(), bytes)
-            {
-                let msg = format!("ERR AOF append failed: {e}");
-                st.faulted = Some(msg.clone());
-                self.aof_faulted.store(true, Ordering::Release);
-                return Err(msg);
-            }
-            match st.writer.append_raw_buffered(bytes) {
-                Ok(()) => {
-                    *wrote_any = true;
-                    if entry_sync {
-                        *needs_sync = true;
+                st.waiter_results.remove(&seq).unwrap_or(Ok(()))
+            } else {
+                // Fast path: our sequence is next in line. Append into the
+                // in-memory `staging: Vec<u8>` buffer (zero syscalls under
+                // `buf_mutex`) and drain any contiguous ready waiters. Once an
+                // I/O fault latches, stop appending immediately so no later
+                // frame appends past a gap or partial frame, while still
+                // advancing `next_emit_seq` so waiting threads wake cleanly.
+                let mut appended_count = 0u64;
+                let append_entry = |st: &mut AofBufferState,
+                                    bytes: &[u8],
+                                    cmd_count: u64,
+                                    appended_count: &mut u64|
+                 -> Result<(), String> {
+                    if let Some(ref fault) = st.faulted {
+                        return Err(fault.clone());
                     }
+                    #[cfg(test)]
+                    if let Some(ref hook) = self.aof_io_fault_hook
+                        && let Err(e) = hook(AofIoOp::Append, &st.path, bytes)
+                    {
+                        let msg = format!("ERR AOF append failed: {e}");
+                        st.faulted = Some(msg.clone());
+                        self.aof_faulted.store(true, Ordering::Release);
+                        return Err(msg);
+                    }
+                    st.staging.extend_from_slice(bytes);
                     *appended_count += cmd_count;
                     Ok(())
+                };
+
+                let mut res = if let Some((bytes, count)) = encoded_opt {
+                    append_entry(&mut st, bytes, count, &mut appended_count)
+                } else {
+                    Ok(())
+                };
+                st.next_emit_seq = seq + 1;
+
+                let mut drained_seqs: Vec<(u64, Result<(), String>)> = Vec::new();
+                loop {
+                    let cur_seq = st.next_emit_seq;
+                    let Some(next_payload) = st.pending.remove(&cur_seq) else {
+                        break;
+                    };
+                    let dres = if let Some((bytes, count, _entry_sync)) = next_payload {
+                        append_entry(&mut st, &bytes, count, &mut appended_count)
+                    } else {
+                        Ok(())
+                    };
+                    drained_seqs.push((cur_seq, dres));
+                    st.next_emit_seq = cur_seq + 1;
                 }
-                Err(e) => {
-                    let msg = format!("ERR AOF append failed: {e}");
-                    st.faulted = Some(msg.clone());
-                    self.aof_faulted.store(true, Ordering::Release);
-                    Err(msg)
+
+                if appended_count > 0 {
+                    self.metrics
+                        .aof_appends_total
+                        .fetch_add(appended_count, Ordering::Relaxed);
                 }
-            }
-        };
 
-        let mut own_result = if let Some((bytes, count)) = encoded_opt {
-            append_entry(
-                &mut st,
-                bytes,
-                count,
-                sync_if_always,
-                &mut wrote_any,
-                &mut needs_sync,
-                &mut appended_count,
-            )
-        } else {
-            Ok(())
-        };
-        st.next_emit_seq = seq + 1;
-
-        let mut drained_seqs: Vec<(u64, bool, Result<(), String>)> = Vec::new();
-        loop {
-            let cur_seq = st.next_emit_seq;
-            let Some(next_payload) = st.pending.remove(&cur_seq) else {
-                break;
-            };
-            let (has_payload, res) = if let Some((bytes, count, entry_sync)) = next_payload {
-                (
-                    true,
-                    append_entry(
-                        &mut st,
-                        &bytes,
-                        count,
-                        entry_sync,
-                        &mut wrote_any,
-                        &mut needs_sync,
-                        &mut appended_count,
-                    ),
-                )
-            } else {
-                (false, Ok(()))
-            };
-            drained_seqs.push((cur_seq, has_payload, res));
-            st.next_emit_seq = cur_seq + 1;
-        }
-
-        let should_sync = wrote_any && (self.aof_fsync != FsyncPolicy::Always || needs_sync);
-        let sync_res = if should_sync && st.faulted.is_none() {
-            #[cfg(test)]
-            let injected = if let Some(ref hook) = self.aof_io_fault_hook {
-                hook(AofIoOp::Sync, st.writer.path(), &[])
-                    .map_err(|e| format!("ERR AOF append failed: {e}"))
-            } else {
-                Ok(())
-            };
-            #[cfg(not(test))]
-            let injected: Result<(), String> = Ok(());
-
-            let res = injected.and_then(|()| {
-                st.writer
-                    .apply_fsync_policy()
-                    .map_err(|e| format!("ERR AOF append failed: {e}"))
-            });
-            if let Err(ref e) = res {
-                st.faulted = Some(e.clone());
-                self.aof_faulted.store(true, Ordering::Release);
-            }
-            res
-        } else if wrote_any && self.aof_fsync == FsyncPolicy::Always && needs_sync {
-            // A later entry in this coalesced batch faulted before `Always`
-            // fsync ran; do not acknowledge un-fsynced earlier entries.
-            Err(st
-                .faulted
-                .clone()
-                .unwrap_or_else(|| "ERR AOF append failed".to_string()))
-        } else {
-            Ok(())
-        };
-
-        if appended_count > 0 {
-            self.metrics
-                .aof_appends_total
-                .fetch_add(appended_count, Ordering::Relaxed);
-        }
-
-        if encoded_opt.is_some()
-            && own_result.is_ok()
-            && let Err(ref e) = sync_res
-        {
-            own_result = Err(e.clone());
-        }
-
-        if !drained_seqs.is_empty() {
-            for (dseq, has_payload, mut dres) in drained_seqs {
-                if has_payload
-                    && dres.is_ok()
-                    && let Err(ref e) = sync_res
+                // Under `FsyncPolicy::Always`, if a later entry in this
+                // coalesced batch faulted before `Always` sync runs, do not
+                // acknowledge un-fsynced earlier entries.
+                if self.aof_fsync == FsyncPolicy::Always
+                    && let Some(ref fault) = st.faulted
                 {
-                    dres = Err(e.clone());
+                    if encoded_opt.is_some() && res.is_ok() {
+                        res = Err(fault.clone());
+                    }
+                    for (_dseq, dres) in &mut drained_seqs {
+                        if dres.is_ok() {
+                            *dres = Err(fault.clone());
+                        }
+                    }
                 }
-                st.waiter_results.insert(dseq, dres);
-            }
-        }
-        if st.waiters > 0 {
-            #[cfg(test)]
-            self.aof_notify_all_count.fetch_add(1, Ordering::Relaxed);
-            self.aof_cond.notify_all();
-        }
 
-        own_result
+                if !drained_seqs.is_empty() {
+                    for (dseq, dres) in drained_seqs {
+                        st.waiter_results.insert(dseq, dres);
+                    }
+                }
+                if st.waiters > 0 {
+                    #[cfg(test)]
+                    self.aof_notify_all_count.fetch_add(1, Ordering::Relaxed);
+                    self.aof_cond.notify_all();
+                }
+                res
+            }
+        };
+
+        own_result?;
+
+        // Under `FsyncPolicy::Always`, flush and `sync_data()` via the
+        // leader-follower `io_mutex` path after releasing `buf_mutex`.
+        // Concurrent writers whose frames were swapped by a prior leader
+        // observe `aof_synced_seq >= seq + 1` and skip redundant I/O.
+        if self.aof_fsync == FsyncPolicy::Always
+            && sync_if_always
+            && encoded_opt.is_some()
+            && let Err((msg, _)) = self.flush_aof_up_to(seq + 1, true)
+        {
+            return Err(msg);
+        }
+        Ok(())
     }
 
     /// Runs pre-command headroom eviction while `tx_gate.write()` is already
@@ -1764,10 +2065,16 @@ impl ServerState {
             if let Some(ref hook) = self.aof_pre_append_hook {
                 hook(args);
             }
-            if let Err(e) = seq_ticket.commit_raw(&tx_sink.0, tx_sink.1) {
-                out.truncate(reply_start);
-                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                encode_simple_error(e.as_bytes(), out);
+            match seq_ticket.commit_raw(&tx_sink.0, tx_sink.1) {
+                Ok(Some(seq_token)) => {
+                    conn.record_pending_aof(reply_start, out.len(), seq_token);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    out.truncate(reply_start);
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(e.as_bytes(), out);
+                }
             }
         }
     }
@@ -1814,10 +2121,16 @@ impl ServerState {
             if let Some(ref hook) = self.aof_pre_append_hook {
                 hook(args);
             }
-            if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
-                out.truncate(reply_start);
-                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                encode_simple_error(e.as_bytes(), out);
+            match seq_ticket.commit(args, &mut conn.aof_encode_buf) {
+                Ok(Some(seq_token)) => {
+                    conn.record_pending_aof(reply_start, out.len(), seq_token);
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    out.truncate(reply_start);
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(e.as_bytes(), out);
+                }
             }
         }
         outcome
@@ -1855,7 +2168,7 @@ impl ServerState {
         start_shard: usize,
         worker_stripe: usize,
         encode_buf: &mut Vec<u8>,
-    ) -> Result<Option<bool>, String> {
+    ) -> Result<Option<(bool, u64)>, String> {
         let _rg = self.tx_gate.read(worker_stripe);
         if self.aof_faulted.load(Ordering::Acquire) {
             return Err(String::from_utf8_lossy(AOF_FAULTED_ERR).into_owned());
@@ -1873,7 +2186,7 @@ impl ServerState {
         drop(key_guard);
         if !deleted {
             // Stale pick: dropping `seq_ticket` skips its sequence slot cleanly.
-            return Ok(Some(false));
+            return Ok(Some((false, 0)));
         }
         #[cfg(test)]
         if let Some(ref hook) = self.aof_evict_after_delete_hook {
@@ -1882,53 +2195,58 @@ impl ServerState {
         encode_buf.clear();
         let del_args: [&[u8]; 2] = [b"DEL", candidate.key()];
         encode_aof_command(&del_args, encode_buf);
-        seq_ticket.commit_raw_buffered(encode_buf, 1)?;
+        let tok = seq_ticket.commit_raw_buffered(encode_buf, 1)?.unwrap_or(0);
         self.aof_eviction_concurrent_total
             .fetch_add(1, Ordering::Relaxed);
-        Ok(Some(true))
+        Ok(Some((true, tok)))
     }
 
     /// Runs one bounded concurrent eviction round (up to
     /// [`CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT`] steps), stopping as soon as
     /// `mem_used() <= max_memory`.
     ///
-    /// Returns `Ok(true)` if memory dropped to or below `max_memory` or at
-    /// least one step attempted progress (caller should retry the causing
-    /// command), `Ok(false)` if no evictable candidate exists (caller should
-    /// fall back to `dispatch_with_eviction_slow_path` / `-OOM`), or `Err(msg)`
-    /// if AOF append faulted.
+    /// Returns `Ok((true, max_evict_tok))` if memory dropped to or below
+    /// `max_memory` or at least one step attempted progress (caller should
+    /// retry the causing command), `Ok((false, max_evict_tok))` if no
+    /// evictable candidate exists (caller should fall back to
+    /// `dispatch_with_eviction_slow_path` / `-OOM`), or `Err(msg)` if AOF
+    /// append faulted.
     fn evict_concurrent_round(
         &self,
         start_shard: usize,
         worker_stripe: usize,
         encode_buf: &mut Vec<u8>,
-    ) -> Result<bool, String> {
+    ) -> Result<(bool, Option<u64>), String> {
         let limit = self.engine.max_memory();
         if limit == 0 || self.engine.eviction_policy() == EvictionPolicy::NoEviction {
-            return Ok(false);
+            return Ok((false, None));
         }
         let mut made_progress = false;
+        let mut max_tok: Option<u64> = None;
         for step in 0..CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT {
             if self.engine.mem_used() <= limit {
-                return Ok(true);
+                return Ok((true, max_tok));
             }
             match self.evict_concurrent_step(
                 start_shard.wrapping_add(step),
                 worker_stripe,
                 encode_buf,
             )? {
-                Some(true) => {
+                Some((true, tok)) => {
                     made_progress = true;
+                    if tok > 0 {
+                        max_tok = Some(max_tok.map_or(tok, |prev| prev.max(tok)));
+                    }
                 }
-                Some(false) => {
+                Some((false, _)) => {
                     // Stale pick; keep scanning within bounded budget.
                 }
                 None => {
-                    return Ok(made_progress || self.engine.mem_used() <= limit);
+                    return Ok((made_progress || self.engine.mem_used() <= limit, max_tok));
                 }
             }
         }
-        Ok(made_progress || self.engine.mem_used() <= limit)
+        Ok((made_progress || self.engine.mem_used() <= limit, max_tok))
     }
 
     fn dispatch_direct(
@@ -1951,6 +2269,8 @@ impl ServerState {
             // still needing headroom (large values, OOM) fall back to the
             // exclusive `tx_gate.write()` slow path.
             let mut still_needs_evict = true;
+            let mut last_evict_tok: Option<u64> = None;
+            let pending_before = conn.pending_aof_replies.len();
             if log_aof && self.aof.is_some() && !args.is_empty() {
                 let mut cmd_buf = [0u8; 24];
                 let cmd = uppercase_stack(args[0], &mut cmd_buf);
@@ -1963,7 +2283,11 @@ impl ServerState {
                             conn.worker_stripe,
                             &mut conn.aof_encode_buf,
                         ) {
-                            Ok(true) => {
+                            Ok((true, ev_tok)) => {
+                                if let Some(tok) = ev_tok {
+                                    last_evict_tok =
+                                        Some(last_evict_tok.map_or(tok, |prev| prev.max(tok)));
+                                }
                                 still_needs_evict = self.dispatch_direct_inner(
                                     args,
                                     conn,
@@ -1975,7 +2299,13 @@ impl ServerState {
                                     break;
                                 }
                             }
-                            Ok(false) => break,
+                            Ok((false, ev_tok)) => {
+                                if let Some(tok) = ev_tok {
+                                    last_evict_tok =
+                                        Some(last_evict_tok.map_or(tok, |prev| prev.max(tok)));
+                                }
+                                break;
+                            }
                             Err(e) => {
                                 self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                                 encode_simple_error(e.as_bytes(), out);
@@ -1988,6 +2318,12 @@ impl ServerState {
             if still_needs_evict {
                 out.truncate(reply_start);
                 self.dispatch_with_eviction_slow_path(args, conn, reader, out);
+            } else if conn.pending_aof_replies.len() == pending_before
+                && let Some(ev_tok) = last_evict_tok
+            {
+                // Causing command completed as a no-op after a buffered victim
+                // DEL; track the token so batch-end flush covers it.
+                conn.record_pending_aof(reply_start, out.len(), ev_tok);
             }
         }
     }
@@ -2367,11 +2703,16 @@ impl ServerState {
                             conn.aof_encode_buf.extend_from_slice(&mset_sink.0);
                             encode_aof_command(&[b"EXEC"], &mut conn.aof_encode_buf);
                             drop(_tx_guard);
-                            if let Err(e) = seq_ticket.commit_raw(&conn.aof_encode_buf, mset_sink.1)
-                            {
-                                out.truncate(reply_start);
-                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                                encode_simple_error(e.as_bytes(), out);
+                            match seq_ticket.commit_raw(&conn.aof_encode_buf, mset_sink.1) {
+                                Ok(Some(seq_token)) => {
+                                    conn.record_pending_aof(reply_start, out.len(), seq_token);
+                                }
+                                Ok(None) => {}
+                                Err(e) => {
+                                    out.truncate(reply_start);
+                                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                    encode_simple_error(e.as_bytes(), out);
+                                }
                             }
                             return false;
                         }
@@ -3020,10 +3361,16 @@ impl ServerState {
                 if let Some(ref hook) = self.aof_pre_append_hook {
                     hook(args);
                 }
-                if let Err(e) = seq_ticket.commit(args, &mut conn.aof_encode_buf) {
-                    out.truncate(reply_start);
-                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                    encode_simple_error(e.as_bytes(), out);
+                match seq_ticket.commit(args, &mut conn.aof_encode_buf) {
+                    Ok(Some(seq_token)) => {
+                        conn.record_pending_aof(reply_start, out.len(), seq_token);
+                    }
+                    Ok(None) => {}
+                    Err(e) => {
+                        out.truncate(reply_start);
+                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                        encode_simple_error(e.as_bytes(), out);
+                    }
                 }
             }
         }
@@ -3652,8 +3999,11 @@ pub struct ConnState {
     pub should_close: bool,
     /// Worker stripe index used for [`StripedTxGate`] read locks.
     pub worker_stripe: usize,
-    /// Reusable buffer for pre-encoding AOF RESP frames outside `aof_mutex`.
+    /// Reusable buffer for pre-encoding AOF RESP frames outside `buf_mutex`.
     pub aof_encode_buf: Vec<u8>,
+    /// Replies in the current outbound `write_buf` whose AOF frames must be
+    /// flushed to the OS page cache before replying (`finalize_batch_aof`).
+    pub pending_aof_replies: Vec<PendingAofReply>,
 }
 
 impl ConnState {
@@ -3671,7 +4021,17 @@ impl ConnState {
             should_close: false,
             worker_stripe: 0,
             aof_encode_buf: Vec::new(),
+            pending_aof_replies: Vec::new(),
         }
+    }
+
+    #[inline]
+    fn record_pending_aof(&mut self, reply_start: usize, reply_end: usize, seq_token: u64) {
+        self.pending_aof_replies.push(PendingAofReply {
+            reply_start,
+            reply_end,
+            seq_token,
+        });
     }
 }
 
@@ -4500,7 +4860,9 @@ mod tests {
     fn exec_cmd(state: &ServerState, conn: &mut ConnState, args: &[&[u8]]) -> Vec<u8> {
         let mut reader = state.engine.reader();
         let mut out = Vec::new();
+        conn.pending_aof_replies.clear();
         state.handle_command(args, conn, &mut reader, &mut out);
+        state.finalize_batch_aof(conn, &mut out);
         out
     }
 
@@ -8438,9 +8800,11 @@ mod tests {
             let st1 = Arc::clone(&state);
             let t_evict = std::thread::spawn(move || {
                 let mut buf = Vec::new();
+                let evicted = st1.evict_concurrent_step(0, 0, &mut buf).unwrap();
                 assert_eq!(
-                    st1.evict_concurrent_step(0, 0, &mut buf).unwrap(),
-                    Some(true)
+                    evicted.map(|(deleted, _)| deleted),
+                    Some(true),
+                    "expected concurrent eviction step to delete a victim"
                 );
             });
 
@@ -8795,12 +9159,12 @@ mod tests {
         // Tick on empty buffer does not flush.
         state.sync_aof_if_dirty();
         {
-            let guard = state.aof.as_ref().unwrap().lock().unwrap();
-            assert_eq!(guard.writer.flushes_total(), 0);
-            assert_eq!(guard.writer.syncs_total(), 0);
+            let io = state.aof_io.as_ref().unwrap().lock().unwrap();
+            assert_eq!(io.file.flushes_total(), 0);
+            assert_eq!(io.file.syncs_total(), 0);
         }
 
-        // Small write stays in user-space BufWriter before tick.
+        // Small write stays in in-memory staging Vec before tick/finalize.
         let mut reader = state.engine.reader();
         state.handle_command(
             &[b"SET", b"tick_k", b"tick_v"],
@@ -8818,26 +9182,27 @@ mod tests {
             "fsync=no tick must flush buffered bytes to OS page cache"
         );
         {
-            let guard = state.aof.as_ref().unwrap().lock().unwrap();
-            assert_eq!(guard.writer.flushes_total(), 1);
+            let io = state.aof_io.as_ref().unwrap().lock().unwrap();
+            let buf = state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(io.file.flushes_total(), 1);
             assert_eq!(
-                guard.writer.syncs_total(),
+                io.file.syncs_total(),
                 0,
                 "fsync=no tick must never call sync_data"
             );
             assert!(
-                guard.writer.is_dirty(),
+                io.file.is_dirty(),
                 "fsync=no write(2)-only tick must preserve dirty flag"
             );
-            assert!(!guard.writer.has_buffered_bytes());
+            assert!(buf.staging.is_empty());
         }
 
         // Subsequent tick with no new writes is a no-op.
         state.sync_aof_if_dirty();
         {
-            let guard = state.aof.as_ref().unwrap().lock().unwrap();
-            assert_eq!(guard.writer.flushes_total(), 1);
-            assert_eq!(guard.writer.syncs_total(), 0);
+            let io = state.aof_io.as_ref().unwrap().lock().unwrap();
+            assert_eq!(io.file.flushes_total(), 1);
+            assert_eq!(io.file.syncs_total(), 0);
         }
 
         // Always policy tick remains a no-op (no extra flush or sync).
@@ -8860,17 +9225,17 @@ mod tests {
         );
         assert_eq!(out, b"+OK\r\n");
         let (flushes_before, syncs_before) = {
-            let guard = always_state.aof.as_ref().unwrap().lock().unwrap();
-            (guard.writer.flushes_total(), guard.writer.syncs_total())
+            let io = always_state.aof_io.as_ref().unwrap().lock().unwrap();
+            (io.file.flushes_total(), io.file.syncs_total())
         };
         always_state.sync_aof_if_dirty();
         {
-            let guard = always_state.aof.as_ref().unwrap().lock().unwrap();
-            assert_eq!(guard.writer.flushes_total(), flushes_before);
-            assert_eq!(guard.writer.syncs_total(), syncs_before);
+            let io = always_state.aof_io.as_ref().unwrap().lock().unwrap();
+            assert_eq!(io.file.flushes_total(), flushes_before);
+            assert_eq!(io.file.syncs_total(), syncs_before);
         }
 
-        // EverySec tick still calls sync_if_dirty (syncs_total += 1, clears dirty)
+        // EverySec tick still calls sync_data_if_dirty (syncs_total += 1, clears dirty)
         // and skips when clean.
         let es_path = dir.join("everysec.aof");
         let es_cfg = ServerConfig {
@@ -8884,9 +9249,9 @@ mod tests {
         let mut es_reader = es_state.engine.reader();
         es_state.sync_aof_if_dirty();
         {
-            let guard = es_state.aof.as_ref().unwrap().lock().unwrap();
-            assert_eq!(guard.writer.syncs_total(), 0);
-            assert!(!guard.writer.is_dirty());
+            let io = es_state.aof_io.as_ref().unwrap().lock().unwrap();
+            assert_eq!(io.file.syncs_total(), 0);
+            assert!(!io.file.is_dirty());
         }
         out.clear();
         es_state.handle_command(
@@ -8898,22 +9263,22 @@ mod tests {
         assert_eq!(out, b"+OK\r\n");
         es_state.sync_aof_if_dirty();
         {
-            let guard = es_state.aof.as_ref().unwrap().lock().unwrap();
+            let io = es_state.aof_io.as_ref().unwrap().lock().unwrap();
             assert_eq!(
-                guard.writer.syncs_total(),
+                io.file.syncs_total(),
                 1,
                 "EverySec tick must call sync_data"
             );
             assert!(
-                !guard.writer.is_dirty(),
+                !io.file.is_dirty(),
                 "EverySec tick must clear dirty after sync_data"
             );
         }
         es_state.sync_aof_if_dirty();
         {
-            let guard = es_state.aof.as_ref().unwrap().lock().unwrap();
+            let io = es_state.aof_io.as_ref().unwrap().lock().unwrap();
             assert_eq!(
-                guard.writer.syncs_total(),
+                io.file.syncs_total(),
                 1,
                 "idle EverySec tick on clean writer must not re-sync"
             );
@@ -9032,9 +9397,10 @@ mod tests {
 
         assert!(!state.aof_faulted.load(Ordering::Acquire));
         {
-            let guard = state.aof.as_ref().unwrap().lock().unwrap();
-            assert_eq!(guard.writer.syncs_total(), 0);
-            assert!(!guard.writer.has_buffered_bytes());
+            let io = state.aof_io.as_ref().unwrap().lock().unwrap();
+            let buf = state.aof.as_ref().unwrap().lock().unwrap();
+            assert_eq!(io.file.syncs_total(), 0);
+            assert!(buf.staging.is_empty());
         }
 
         let replayed = ServerState::from_config(&cfg).unwrap();
@@ -9047,6 +9413,238 @@ mod tests {
                     Some(v.as_slice())
                 );
             }
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn aof_redesign_d_short_write_after_swap_leaves_discardable_tail_and_latches_fault() {
+        use std::io::Write;
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-redesign-d-short-write-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+
+        let inject_short = Arc::new(AtomicBool::new(false));
+        let inject_short_hook = Arc::clone(&inject_short);
+        state.aof_io_fault_hook = Some(Arc::new(move |op, path, bytes| {
+            if op == AofIoOp::Flush && inject_short_hook.swap(false, Ordering::SeqCst) {
+                let mut f = std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(path)
+                    .map_err(|e| e.to_string())?;
+                // Simulate a post-swap short write(2) leaving a partial RESP
+                // frame at EOF after buf_mutex has been released.
+                f.write_all(&bytes[..bytes.len() / 2])
+                    .map_err(|e| e.to_string())?;
+                f.sync_data().map_err(|e| e.to_string())?;
+                return Err("injected post-swap short write".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut conn = ConnState::new(true);
+        let mut reader = state.engine.reader();
+        let mut out = Vec::new();
+        state.handle_command(&[b"SET", b"k1", b"v1"], &mut conn, &mut reader, &mut out);
+        state.finalize_batch_aof(&mut conn, &mut out);
+        assert_eq!(out, b"+OK\r\n");
+
+        // Mixed pipelined batch: read (GET k1), write (SET k2 hello_world),
+        // read (PING). Inject a short write during finalize_batch_aof.
+        out.clear();
+        inject_short.store(true, Ordering::SeqCst);
+        state.handle_command(&[b"GET", b"k1"], &mut conn, &mut reader, &mut out);
+        state.handle_command(
+            &[b"SET", b"k2", b"hello_world"],
+            &mut conn,
+            &mut reader,
+            &mut out,
+        );
+        state.handle_command(&[b"PING"], &mut conn, &mut reader, &mut out);
+        state.finalize_batch_aof(&mut conn, &mut out);
+
+        assert_eq!(
+            out, b"$2\r\nv1\r\n-ERR AOF flush failed: injected post-swap short write\r\n+PONG\r\n",
+            "finalize_batch_aof must preserve read replies and rewrite only unflushed write replies"
+        );
+        assert!(state.aof_faulted.load(Ordering::Acquire));
+
+        // Subsequent write MUST be rejected by the fault latch so no valid
+        // frame can ever be appended behind the partial EOF frame.
+        out.clear();
+        state.handle_command(&[b"SET", b"k3", b"v3"], &mut conn, &mut reader, &mut out);
+        state.finalize_batch_aof(&mut conn, &mut out);
+        assert!(
+            out.starts_with(b"-ERR AOF is in error state"),
+            "subsequent write after post-swap short write must fail closed, got {:?}",
+            String::from_utf8_lossy(&out)
+        );
+        drop(reader);
+        drop(state);
+
+        // Restart must replay cleanly, discarding only the partial EOF tail.
+        let replayed = ServerState::from_config(&cfg).expect(
+            "AOF replay must discard the partial post-swap EOF tail without mid-log corruption",
+        );
+        assert_eq!(replayed.engine.get(b"k1").unwrap(), Some(b"v1".to_vec()));
+        assert_eq!(replayed.engine.get(b"k2").unwrap(), None);
+        assert_eq!(replayed.engine.get(b"k3").unwrap(), None);
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn aof_redesign_d_leader_follower_group_commit_skips_redundant_writes() {
+        use std::sync::{Condvar, Mutex};
+
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-redesign-d-group-commit-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut state = ServerState::from_config(&cfg).unwrap();
+
+        // Deterministic leader-follower coordination (zero sleeps):
+        // 1. Leader acquires io_mutex and pauses inside aof_before_swap_hook
+        //    BEFORE acquiring buf_mutex.
+        // 2. 4 followers commit into buf.staging under buf_mutex (proving
+        //    buf_mutex is free while io_mutex is held) and then wait to flush.
+        // 3. Leader is released, swaps all 5 commands in ONE write(2), and
+        //    advances flushed_seq so all 4 followers skip write(2).
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let hook_calls = Arc::new(AtomicUsize::new(0));
+        let gate_hook = Arc::clone(&gate);
+        let hook_calls_c = Arc::clone(&hook_calls);
+        state.aof_before_swap_hook = Some(Arc::new(move || {
+            let call_idx = hook_calls_c.fetch_add(1, Ordering::SeqCst);
+            if call_idx == 0 {
+                let (lock, cv) = &*gate_hook;
+                let mut guard = lock.lock().unwrap();
+                guard.0 = true; // leader is inside io_mutex, before swap
+                cv.notify_all();
+                while !guard.1 {
+                    guard = cv.wait(guard).unwrap();
+                }
+            }
+        }));
+
+        let state = Arc::new(state);
+        let st_leader = Arc::clone(&state);
+        let leader = std::thread::spawn(move || {
+            let mut conn = ConnState::new(true);
+            let mut reader = st_leader.engine.reader();
+            let mut out = Vec::new();
+            st_leader.handle_command(&[b"SET", b"gc:0", b"v0"], &mut conn, &mut reader, &mut out);
+            st_leader.finalize_batch_aof(&mut conn, &mut out);
+            out
+        });
+
+        // Wait until leader holds io_mutex and is paused before buf_mutex swap.
+        {
+            let (lock, cv) = &*gate;
+            let mut guard = lock.lock().unwrap();
+            while !guard.0 {
+                guard = cv.wait(guard).unwrap();
+            }
+        }
+
+        // Spawn 4 followers: each commits under buf_mutex (must not block on
+        // leader's io_mutex), signals committed_followers, then enters
+        // finalize_batch_aof (blocking on io_mutex).
+        let committed_followers = Arc::new((Mutex::new(0usize), Condvar::new()));
+        let mut followers = Vec::new();
+        for i in 1..=4usize {
+            let st_f = Arc::clone(&state);
+            let cf = Arc::clone(&committed_followers);
+            followers.push(std::thread::spawn(move || {
+                let mut conn = ConnState::new(true);
+                let mut reader = st_f.engine.reader();
+                let mut out = Vec::new();
+                let k = format!("gc:{i}").into_bytes();
+                let v = format!("v{i}").into_bytes();
+                st_f.handle_command(&[b"SET", &k, &v], &mut conn, &mut reader, &mut out);
+                {
+                    let (lock, cv) = &*cf;
+                    let mut n = lock.lock().unwrap();
+                    *n += 1;
+                    cv.notify_all();
+                }
+                st_f.finalize_batch_aof(&mut conn, &mut out);
+                out
+            }));
+        }
+
+        // Wait until all 4 followers have staged their AOF bytes into buf.staging.
+        {
+            let (lock, cv) = &*committed_followers;
+            let mut n = lock.lock().unwrap();
+            while *n < 4 {
+                n = cv.wait(n).unwrap();
+            }
+        }
+
+        // Release leader so it swaps all 5 commands in one write(2).
+        {
+            let (lock, cv) = &*gate;
+            let mut guard = lock.lock().unwrap();
+            guard.1 = true;
+            cv.notify_all();
+        }
+
+        assert_eq!(leader.join().unwrap(), b"+OK\r\n");
+        for f in followers {
+            assert_eq!(f.join().unwrap(), b"+OK\r\n");
+        }
+
+        // Exactly ONE write(2) covered all 5 connections, and zero fsyncs ran.
+        assert_eq!(
+            hook_calls.load(Ordering::SeqCst),
+            1,
+            "followers covered by leader's write(2) must skip the swap/write path"
+        );
+        {
+            let io = state.aof_io.as_ref().unwrap().lock().unwrap();
+            assert_eq!(
+                io.file.flushes_total(),
+                1,
+                "expected 1 coalesced write(2) across 5 concurrent writers"
+            );
+            assert_eq!(io.file.syncs_total(), 0);
+        }
+        drop(state);
+
+        // Replay must recover all 5 keys cleanly.
+        let replayed = ServerState::from_config(&cfg).unwrap();
+        for i in 0..=4usize {
+            let k = format!("gc:{i}").into_bytes();
+            let v = format!("v{i}").into_bytes();
+            assert_eq!(
+                replayed.engine.get(&k).unwrap().as_deref(),
+                Some(v.as_slice())
+            );
         }
 
         std::fs::remove_dir_all(&dir).unwrap();

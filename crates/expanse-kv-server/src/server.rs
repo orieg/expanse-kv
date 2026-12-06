@@ -294,6 +294,10 @@ const REPLY_FLUSH_THRESHOLD_BYTES: usize = 1024 * 1024;
 /// Upper bound on TLS `flush` + `close_notify` shutdown so a stalled or dead
 /// peer cannot pin a worker task on close.
 const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap buffered AOF write replies per pipeline batch so per-connection
+/// `pending_aof_replies` metadata stays bounded (`<= 24 KiB`) even on huge
+/// pipelined `SET` bursts whose replies are tiny (`+OK\r\n`).
+const AOF_BATCH_FLUSH_MAX_PENDING: usize = 1024;
 
 /// Quick O(1) lower-bound check on the byte length of the leading RESP frame
 /// so large incomplete bulk strings arriving in small TCP chunks avoid
@@ -339,13 +343,16 @@ fn process_accum_batch(
     local_cmds: &mut u64,
 ) -> bool {
     write_buf.clear();
+    conn.pending_aof_replies.clear();
     let mut offset = 0usize;
     let mut protocol_error = false;
     {
         // Lazily allocated: stays zero-alloc on the fast GET/SET paths.
         let mut args: Vec<&[u8]> = Vec::new();
         while offset < accum.len() {
-            if write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES {
+            if write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES
+                || conn.pending_aof_replies.len() >= AOF_BATCH_FLUSH_MAX_PENDING
+            {
                 break;
             }
             if conn.authenticated && !conn.in_multi {
@@ -456,6 +463,13 @@ fn process_accum_batch(
             }
         }
     }
+
+    // Flush all buffered AOF writes for this batch to the OS page cache
+    // (`write(2)`) once before any reply byte in `write_buf` leaves the
+    // process. Covers normal batch end, 1 MiB mid-batch flush, 1024-pending
+    // cap, MULTI/EXEC, QUIT, command errors, and protocol errors across both
+    // TCP (`handle_tcp_conn`) and TLS (`handle_resp_conn`).
+    state.finalize_batch_aof(conn, write_buf);
 
     if offset == accum.len() {
         accum.clear();
@@ -1007,5 +1021,107 @@ mod tests {
                 .unwrap();
             assert!(pipe2.lock().unwrap().shutdown_called);
         }));
+    }
+
+    #[test]
+    fn process_accum_batch_caps_pending_aof_replies_at_1024() {
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir =
+            std::env::temp_dir().join(format!("expanse-kv-batch-cap-1024-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let mut reader = state.engine.reader();
+
+        // Pipeline 1500 small SET commands (~40 KiB total, well below
+        // REPLY_FLUSH_THRESHOLD_BYTES = 64 KiB for replies) so the 1024
+        // pending-AOF cap is the sole trigger that splits the batch.
+        let total = 1500usize;
+        let mut accum = Vec::with_capacity(total * 32);
+        for i in 0..total {
+            let k = format!("k{i:04}");
+            let v = format!("v{i:04}");
+            accum.extend_from_slice(
+                format!(
+                    "*3\r\n$3\r\nSET\r\n${}\r\n{}\r\n${}\r\n{}\r\n",
+                    k.len(),
+                    k,
+                    v.len(),
+                    v
+                )
+                .as_bytes(),
+            );
+        }
+
+        let mut write_buf = Vec::new();
+        let mut local_cmds = 0u64;
+        let limits = ParseLimits::default();
+
+        // First call MUST stop at AOF_BATCH_FLUSH_MAX_PENDING (1024) commands,
+        // flush AOF to page cache once, and leave the remaining 476 in `accum`.
+        let proto_err = process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        );
+        assert!(!proto_err);
+        assert_eq!(local_cmds, AOF_BATCH_FLUSH_MAX_PENDING as u64);
+        assert!(!accum.is_empty(), "476 commands must remain in accum");
+        assert!(
+            conn.pending_aof_replies.is_empty(),
+            "finalize_batch_aof must clear pending_aof_replies"
+        );
+        assert_eq!(write_buf.len(), AOF_BATCH_FLUSH_MAX_PENDING * 5);
+        assert!(write_buf.as_chunks::<5>().0.iter().all(|c| c == b"+OK\r\n"));
+
+        // Second call drains the remaining 476 commands.
+        let proto_err2 = process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        );
+        assert!(!proto_err2);
+        assert_eq!(local_cmds, total as u64);
+        assert!(accum.is_empty());
+        assert_eq!(write_buf.len(), (total - AOF_BATCH_FLUSH_MAX_PENDING) * 5);
+        assert!(write_buf.as_chunks::<5>().0.iter().all(|c| c == b"+OK\r\n"));
+
+        drop(reader);
+        drop(state);
+
+        // Replay must recover all 1500 keys without any explicit shutdown flush.
+        let replayed = ServerState::from_config(&cfg).unwrap();
+        assert_eq!(
+            replayed.engine.get(b"k0000").unwrap(),
+            Some(b"v0000".to_vec())
+        );
+        assert_eq!(
+            replayed.engine.get(b"k1023").unwrap(),
+            Some(b"v1023".to_vec())
+        );
+        assert_eq!(
+            replayed.engine.get(b"k1499").unwrap(),
+            Some(b"v1499".to_vec())
+        );
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
