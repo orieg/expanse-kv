@@ -2120,3 +2120,393 @@ fn tcp_aof_no_idle_tick_survives_sigkill() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+/// Real-process immediate `SIGKILL` durability gate for Redesign D (`#139`, `#84`):
+/// across both `--fsync everysec` and `--fsync no` (3 kill points per mode,
+/// 6 total), 4 concurrent TCP connections send pipelined `SET` batches well
+/// below the legacy 256 KiB `BufWriter` threshold and `SIGKILL` the server
+/// immediately (`0 ms` post-ack wait) after receiving `+OK\r\n`. Every
+/// acknowledged write MUST survive in the OS page cache and replay cleanly
+/// with `0` acknowledged writes lost.
+#[test]
+fn sigkill_zero_acked_write_loss_under_everysec_and_no() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+    use std::time::{Duration, Instant};
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-sigkill-zero-loss-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let rt = build_rt();
+
+    // 3 kill points per fsync mode (6 total):
+    // - cycle 0: small single-command writes (10/conn * 4 = 40, ~1.4 KiB)
+    // - cycle 1: pipelined batches (50/conn * 4 = 200, ~7.5 KiB)
+    // - cycle 2: mixed larger values (20/conn * 4 = 80, ~24 KiB)
+    let cycles: &[(usize, usize, usize)] = &[(10, 1, 8), (50, 10, 16), (20, 5, 256)];
+
+    for fsync_str in ["everysec", "no"] {
+        for (cycle_idx, &(per_conn, pipe_depth, val_len)) in cycles.iter().enumerate() {
+            let aof_path = tmp_dir.join(format!("sigkill_{fsync_str}_c{cycle_idx}.aof"));
+            let stderr_path = tmp_dir.join(format!("sigkill_{fsync_str}_c{cycle_idx}.stderr"));
+            let port = {
+                let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+                probe.local_addr().unwrap().port()
+            };
+            let port_str = port.to_string();
+            let mut guard = SubprocessGuard::spawn(
+                bin,
+                &[
+                    "serve",
+                    "--bind",
+                    "127.0.0.1",
+                    "--port",
+                    &port_str,
+                    "--aof",
+                    aof_path.to_str().unwrap(),
+                    "--fsync",
+                    fsync_str,
+                ],
+                stderr_path,
+                port,
+                fsync_str,
+            );
+
+            let addr = format!("127.0.0.1:{port}");
+            let deadline = Instant::now() + Duration::from_secs(10);
+            rt.block_on(async {
+                loop {
+                    match TcpStream::connect(&addr).await {
+                        Ok(_) => break,
+                        Err(_) if Instant::now() < deadline => {
+                            tokio::task::yield_now().await;
+                        }
+                        Err(e) => panic!(
+                            "{}",
+                            guard.format_diagnostics(
+                                None,
+                                &format!("server did not start in time: {e}")
+                            )
+                        ),
+                    }
+                }
+            });
+
+            // Run 4 concurrent TCP connections sending pipelined SET batches.
+            let num_conns = 4usize;
+            let val_payload = vec![b'x'; val_len];
+            rt.block_on(async {
+                let mut tasks = Vec::with_capacity(num_conns);
+                for c in 0..num_conns {
+                    let addr_c = addr.clone();
+                    let val_c = val_payload.clone();
+                    tasks.push(tokio::spawn(async move {
+                        let mut stream = TcpStream::connect(&addr_c).await.unwrap();
+                        let mut sent = 0usize;
+                        while sent < per_conn {
+                            let batch = pipe_depth.min(per_conn - sent);
+                            let mut req = Vec::with_capacity(batch * (32 + val_c.len()));
+                            for j in 0..batch {
+                                let idx = sent + j;
+                                let key = format!("sk:{fsync_str}:c{cycle_idx}:t{c}:k{idx:04}");
+                                req.extend_from_slice(
+                                    format!(
+                                        "*3\r\n$3\r\nSET\r\n${}\r\n{}\r\n${}\r\n",
+                                        key.len(),
+                                        key,
+                                        val_c.len()
+                                    )
+                                    .as_bytes(),
+                                );
+                                req.extend_from_slice(&val_c);
+                                req.extend_from_slice(b"\r\n");
+                            }
+                            stream.write_all(&req).await.unwrap();
+                            let mut resp = vec![0u8; batch * 5];
+                            stream.read_exact(&mut resp).await.unwrap();
+                            assert!(
+                                resp.as_chunks::<5>().0.iter().all(|chunk| chunk == b"+OK\r\n"),
+                                "unexpected pipelined reply under {fsync_str} cycle {cycle_idx}: {:?}",
+                                String::from_utf8_lossy(&resp)
+                            );
+                            sent += batch;
+                        }
+                    }));
+                }
+                for t in tasks {
+                    t.await.unwrap();
+                }
+            });
+
+            // Immediate SIGKILL (0 ms post-ack wait).
+            guard.kill_and_wait();
+
+            // Replay AOF and assert ZERO acknowledged writes lost.
+            let replay_cfg = ServerConfig {
+                port: 0,
+                aof_path: Some(aof_path),
+                fsync_policy: FsyncPolicy::No,
+                engine: EngineConfig {
+                    max_memory: 0,
+                    eviction_policy: EvictionPolicy::NoEviction,
+                    shards: 4,
+                },
+                ..ServerConfig::default()
+            };
+            let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg)
+                .unwrap_or_else(|e| {
+                    panic!("SIGKILL replay failed under {fsync_str} cycle {cycle_idx}: {e}")
+                });
+
+            let mut missing = 0usize;
+            for c in 0..num_conns {
+                for idx in 0..per_conn {
+                    let key = format!("sk:{fsync_str}:c{cycle_idx}:t{c}:k{idx:04}");
+                    if replayed.engine.get(key.as_bytes()).unwrap().as_deref()
+                        != Some(val_payload.as_slice())
+                    {
+                        missing += 1;
+                    }
+                }
+            }
+            assert_eq!(
+                missing,
+                0,
+                "lost {missing}/{} acknowledged writes after immediate SIGKILL under --fsync {fsync_str} cycle {cycle_idx}",
+                num_conns * per_conn
+            );
+        }
+    }
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
+/// Real TLS 1.3 + immediate `SIGKILL` parity test for `finalize_batch_aof`
+/// (`#139`, `#84`): pipelined `SET` commands over TLS (`handle_resp_conn`)
+/// MUST flush their AOF bytes to the OS page cache before encrypted `+OK\r\n`
+/// replies leave the server so immediate `SIGKILL` (`0 ms` wait) loses `0`
+/// acknowledged writes.
+#[test]
+fn tls_finalize_batch_aof_survives_sigkill() {
+    use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+    use rustls::RootCertStore;
+    use rustls::pki_types::pem::PemObject;
+    use rustls::pki_types::{CertificateDer, ServerName};
+    use std::process::Command;
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+    use tokio_rustls::TlsConnector;
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-tls-aof-sigkill-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let ca_key = tmp_dir.join("ca.key");
+    let ca_cert = tmp_dir.join("ca.pem");
+    let cert_path = tmp_dir.join("cert.pem");
+    let key_path = tmp_dir.join("key.pem");
+    let csr_path = tmp_dir.join("server.csr");
+    let ext_path = tmp_dir.join("ext.cnf");
+    let aof_path = tmp_dir.join("tls_sigkill.aof");
+    let stderr_path = tmp_dir.join("tls_sigkill.stderr");
+
+    std::fs::write(
+        &ext_path,
+        "basicConstraints=CA:FALSE\nkeyUsage=digitalSignature\nextendedKeyUsage=serverAuth\nsubjectAltName=DNS:localhost,IP:127.0.0.1\n",
+    )
+    .unwrap();
+
+    let s1 = Command::new("openssl")
+        .args([
+            "req",
+            "-x509",
+            "-newkey",
+            "ed25519",
+            "-nodes",
+            "-keyout",
+            ca_key.to_str().unwrap(),
+            "-out",
+            ca_cert.to_str().unwrap(),
+            "-days",
+            "1",
+            "-subj",
+            "/CN=expanse-kv-tls-sigkill-ca",
+        ])
+        .status()
+        .expect("run openssl for CA cert");
+    assert!(s1.success(), "openssl CA generation failed");
+
+    let s2 = Command::new("openssl")
+        .args([
+            "req",
+            "-newkey",
+            "ed25519",
+            "-nodes",
+            "-keyout",
+            key_path.to_str().unwrap(),
+            "-out",
+            csr_path.to_str().unwrap(),
+            "-subj",
+            "/CN=localhost",
+        ])
+        .status()
+        .expect("run openssl for leaf CSR");
+    assert!(s2.success(), "openssl CSR generation failed");
+
+    let s3 = Command::new("openssl")
+        .args([
+            "x509",
+            "-req",
+            "-in",
+            csr_path.to_str().unwrap(),
+            "-CA",
+            ca_cert.to_str().unwrap(),
+            "-CAkey",
+            ca_key.to_str().unwrap(),
+            "-CAcreateserial",
+            "-out",
+            cert_path.to_str().unwrap(),
+            "-days",
+            "1",
+            "-extfile",
+            ext_path.to_str().unwrap(),
+        ])
+        .status()
+        .expect("run openssl to sign leaf cert");
+    assert!(s3.success(), "openssl leaf signing failed");
+
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let port_str = port.to_string();
+    let mut guard = SubprocessGuard::spawn(
+        bin,
+        &[
+            "serve",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            &port_str,
+            "--tls-cert",
+            cert_path.to_str().unwrap(),
+            "--tls-key",
+            key_path.to_str().unwrap(),
+            "--aof",
+            aof_path.to_str().unwrap(),
+            "--fsync",
+            "everysec",
+        ],
+        stderr_path,
+        port,
+        "tls-everysec",
+    );
+
+    let mut roots = RootCertStore::empty();
+    for cert in CertificateDer::pem_file_iter(&ca_cert).unwrap() {
+        roots.add(cert.unwrap()).unwrap();
+    }
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .unwrap()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    let connector = TlsConnector::from(Arc::new(client_cfg));
+
+    let count = 40usize;
+    let addr = format!("127.0.0.1:{port}");
+    let rt = build_rt();
+    rt.block_on(async {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let tcp = loop {
+            match TcpStream::connect(&addr).await {
+                Ok(s) => break s,
+                Err(_) if Instant::now() < deadline => {
+                    tokio::task::yield_now().await;
+                }
+                Err(e) => panic!(
+                    "{}",
+                    guard.format_diagnostics(
+                        None,
+                        &format!("TLS server did not start in time: {e}")
+                    )
+                ),
+            }
+        };
+        let server_name = ServerName::try_from("localhost").unwrap().to_owned();
+        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+
+        let mut req = Vec::with_capacity(count * 48);
+        for i in 0..count {
+            let k = format!("tls:k:{i:03}");
+            let v = format!("tls:v:{i:03}");
+            req.extend_from_slice(
+                format!(
+                    "*3\r\n$3\r\nSET\r\n${}\r\n{}\r\n${}\r\n{}\r\n",
+                    k.len(),
+                    k,
+                    v.len(),
+                    v
+                )
+                .as_bytes(),
+            );
+        }
+        tls.write_all(&req).await.unwrap();
+        tls.flush().await.unwrap();
+
+        let mut resp = vec![0u8; count * 5];
+        tls.read_exact(&mut resp).await.unwrap();
+        assert!(
+            resp.as_chunks::<5>().0.iter().all(|c| c == b"+OK\r\n"),
+            "unexpected TLS pipelined reply: {:?}",
+            String::from_utf8_lossy(&resp)
+        );
+    });
+
+    // Immediate SIGKILL (0 ms post-ack wait).
+    guard.kill_and_wait();
+
+    // Replay AOF and assert every TLS-acknowledged write survived.
+    let replay_cfg = ServerConfig {
+        port: 0,
+        aof_path: Some(aof_path),
+        fsync_policy: FsyncPolicy::No,
+        engine: EngineConfig {
+            max_memory: 0,
+            eviction_policy: EvictionPolicy::NoEviction,
+            shards: 4,
+        },
+        ..ServerConfig::default()
+    };
+    let replayed = expanse_kv::router::ServerState::from_config(&replay_cfg)
+        .expect("TLS SIGKILL replay failed");
+    let mut missing = 0usize;
+    for i in 0..count {
+        let k = format!("tls:k:{i:03}");
+        let v = format!("tls:v:{i:03}");
+        if replayed.engine.get(k.as_bytes()).unwrap().as_deref() != Some(v.as_bytes()) {
+            missing += 1;
+        }
+    }
+    assert_eq!(
+        missing, 0,
+        "lost {missing}/{count} TLS-acknowledged writes after immediate SIGKILL"
+    );
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}

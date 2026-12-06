@@ -294,6 +294,10 @@ const REPLY_FLUSH_THRESHOLD_BYTES: usize = 1024 * 1024;
 /// Upper bound on TLS `flush` + `close_notify` shutdown so a stalled or dead
 /// peer cannot pin a worker task on close.
 const TLS_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+/// Cap buffered AOF write replies per pipeline batch so per-connection
+/// `pending_aof_replies` metadata stays bounded (`<= 24 KiB`) even on huge
+/// pipelined `SET` bursts whose replies are tiny (`+OK\r\n`).
+const AOF_BATCH_FLUSH_MAX_PENDING: usize = 1024;
 
 /// Quick O(1) lower-bound check on the byte length of the leading RESP frame
 /// so large incomplete bulk strings arriving in small TCP chunks avoid
@@ -339,13 +343,16 @@ fn process_accum_batch(
     local_cmds: &mut u64,
 ) -> bool {
     write_buf.clear();
+    conn.pending_aof_replies.clear();
     let mut offset = 0usize;
     let mut protocol_error = false;
     {
         // Lazily allocated: stays zero-alloc on the fast GET/SET paths.
         let mut args: Vec<&[u8]> = Vec::new();
         while offset < accum.len() {
-            if write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES {
+            if write_buf.len() >= REPLY_FLUSH_THRESHOLD_BYTES
+                || conn.pending_aof_replies.len() >= AOF_BATCH_FLUSH_MAX_PENDING
+            {
                 break;
             }
             if conn.authenticated && !conn.in_multi {
@@ -353,6 +360,7 @@ fn process_accum_batch(
                 let mut fast_rg = None;
                 while offset < accum.len()
                     && write_buf.len() < REPLY_FLUSH_THRESHOLD_BYTES
+                    && conn.pending_aof_replies.len() < AOF_BATCH_FLUSH_MAX_PENDING
                     && fast_ops < 32
                 {
                     let fast_slice = &accum[offset..];
@@ -360,6 +368,7 @@ fn process_accum_batch(
                         if fast_rg.is_none() {
                             fast_rg = Some(state.tx_gate.read(conn.worker_stripe));
                         }
+                        let reply_start = write_buf.len();
                         match state.engine.get_resp_with_reader(
                             reader,
                             key,
@@ -380,6 +389,7 @@ fn process_accum_batch(
                                 encode_simple_error(msg.as_bytes(), write_buf);
                             }
                         }
+                        state.record_key_read_aof_dep(conn, key, reply_start, write_buf.len());
                         *local_cmds += 1;
                         offset += consumed;
                         fast_ops += 1;
@@ -456,6 +466,13 @@ fn process_accum_batch(
             }
         }
     }
+
+    // Flush all buffered AOF writes for this batch to the OS page cache
+    // (`write(2)`) once before any reply byte in `write_buf` leaves the
+    // process. Covers normal batch end, 1 MiB mid-batch flush, 1024-pending
+    // cap, MULTI/EXEC, QUIT, command errors, and protocol errors across both
+    // TCP (`handle_tcp_conn`) and TLS (`handle_resp_conn`).
+    state.finalize_batch_aof(conn, write_buf);
 
     if offset == accum.len() {
         accum.clear();
@@ -1007,5 +1024,278 @@ mod tests {
                 .unwrap();
             assert!(pipe2.lock().unwrap().shutdown_called);
         }));
+    }
+
+    #[test]
+    fn process_accum_batch_caps_pending_aof_replies_at_1024() {
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir =
+            std::env::temp_dir().join(format!("expanse-kv-batch-cap-1024-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let mut reader = state.engine.reader();
+
+        // Pipeline 1500 small SET commands (~7.5 KiB of replies, well below
+        // REPLY_FLUSH_THRESHOLD_BYTES = 1 MiB) so the 1024 pending-AOF cap is
+        // the sole trigger that splits the batch.
+        let total = 1500usize;
+        let mut accum = Vec::with_capacity(total * 32);
+        for i in 0..total {
+            let k = format!("k{i:04}");
+            let v = format!("v{i:04}");
+            accum.extend_from_slice(
+                format!(
+                    "*3\r\n$3\r\nSET\r\n${}\r\n{}\r\n${}\r\n{}\r\n",
+                    k.len(),
+                    k,
+                    v.len(),
+                    v
+                )
+                .as_bytes(),
+            );
+        }
+
+        let mut write_buf = Vec::new();
+        let mut local_cmds = 0u64;
+        let limits = ParseLimits::default();
+
+        // First call MUST stop at AOF_BATCH_FLUSH_MAX_PENDING (1024) commands,
+        // flush AOF to page cache once, and leave the remaining 476 in `accum`.
+        let proto_err = process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        );
+        assert!(!proto_err);
+        assert_eq!(local_cmds, AOF_BATCH_FLUSH_MAX_PENDING as u64);
+        assert!(!accum.is_empty(), "476 commands must remain in accum");
+        assert!(
+            conn.pending_aof_replies.is_empty(),
+            "finalize_batch_aof must clear pending_aof_replies"
+        );
+        assert_eq!(write_buf.len(), AOF_BATCH_FLUSH_MAX_PENDING * 5);
+        assert!(write_buf.as_chunks::<5>().0.iter().all(|c| c == b"+OK\r\n"));
+
+        // Second call drains the remaining 476 commands.
+        let proto_err2 = process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        );
+        assert!(!proto_err2);
+        assert_eq!(local_cmds, total as u64);
+        assert!(accum.is_empty());
+        assert_eq!(write_buf.len(), (total - AOF_BATCH_FLUSH_MAX_PENDING) * 5);
+        assert!(write_buf.as_chunks::<5>().0.iter().all(|c| c == b"+OK\r\n"));
+
+        drop(reader);
+        drop(state);
+
+        // Replay must recover all 1500 keys without any explicit shutdown flush.
+        let replayed = ServerState::from_config(&cfg).unwrap();
+        for i in 0..total {
+            let k = format!("k{i:04}");
+            let v = format!("v{i:04}");
+            assert_eq!(
+                replayed.engine.get(k.as_bytes()).unwrap().as_deref(),
+                Some(v.as_bytes())
+            );
+        }
+
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn process_accum_batch_fast_get_bypasses_1024_cap_and_rewrites_unflushed_span_only() {
+        use expanse_kv_persist::aof::FsyncPolicy;
+
+        let dir =
+            std::env::temp_dir().join(format!("expanse-kv-fast-get-spans-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let aof_path = dir.join("appendonly.aof");
+
+        let cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn_a = ConnState::new(true);
+        let mut conn_b = ConnState::new(true);
+        let mut reader = state.engine.reader();
+        let limits = ParseLimits::default();
+
+        // 1. Write and flush k_ok via process_accum_batch.
+        let mut accum = b"*3\r\n$3\r\nSET\r\n$4\r\nk_ok\r\n$4\r\nv_ok\r\n".to_vec();
+        let mut write_buf = Vec::new();
+        let mut local_cmds = 0u64;
+        assert!(!process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn_a,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        ));
+        assert_eq!(write_buf, b"+OK\r\n");
+
+        // 2. Pipeline 1500 fast GETs on already-flushed k_ok: MUST NOT push
+        //    to pending_aof_replies and MUST process all 1500 in ONE batch
+        //    (not capped at AOF_BATCH_FLUSH_MAX_PENDING = 1024).
+        let get_count = 1500usize;
+        accum.clear();
+        for _ in 0..get_count {
+            accum.extend_from_slice(b"*2\r\n$3\r\nGET\r\n$4\r\nk_ok\r\n");
+        }
+        local_cmds = 0;
+        assert!(!process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn_b,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        ));
+        assert_eq!(local_cmds, get_count as u64);
+        assert!(accum.is_empty());
+        assert_eq!(write_buf.len(), get_count * 10); // "$4\r\nv_ok\r\n" = 10 bytes
+
+        // 3. Stage an unflushed write on a second key via Conn A (withholding
+        //    Conn A's finalize_batch_aof), then run Conn B's fast GET through
+        //    process_accum_batch: Conn B MUST flush the staged write to the OS
+        //    page cache before its reply leaves.
+        let mut out_a = Vec::new();
+        state.handle_command(
+            &[b"SET", b"k_unflushed_fast", b"v_new"],
+            &mut conn_a,
+            &mut reader,
+            &mut out_a,
+        );
+        assert_eq!(out_a, b"+OK\r\n");
+
+        accum = b"*2\r\n$3\r\nGET\r\n$4\r\nk_ok\r\n*2\r\n$3\r\nGET\r\n$16\r\nk_unflushed_fast\r\n*1\r\n$4\r\nPING\r\n".to_vec();
+        local_cmds = 0;
+        assert!(!process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &state,
+            &mut conn_b,
+            &mut reader,
+            limits,
+            &mut local_cmds,
+        ));
+        assert_eq!(local_cmds, 3);
+        assert_eq!(write_buf, b"$4\r\nv_ok\r\n$5\r\nv_new\r\n+PONG\r\n");
+
+        // Snapshot AOF immediately before Conn A flushes or drops: replay MUST
+        // contain k_unflushed_fast.
+        let crash_copy = dir.join("crash.aof");
+        std::fs::copy(&aof_path, &crash_copy).unwrap();
+        let replay_cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(crash_copy),
+            fsync_policy: FsyncPolicy::No,
+            ..ServerConfig::default()
+        };
+        let replayed = ServerState::from_config(&replay_cfg).unwrap();
+        assert_eq!(
+            replayed.engine.get(b"k_unflushed_fast").unwrap().as_deref(),
+            Some(b"v_new".as_slice())
+        );
+
+        drop(reader);
+        drop(state);
+
+        // 4. Per-reply -ERR rewrite through the real process_accum_batch path:
+        //    on a mixed pipeline [GET k_ok (flushed), GET k_dirty (unflushed
+        //    on distinct stripe), PING], a flush failure rewrites ONLY
+        //    GET k_dirty to -ERR while preserving GET k_ok and PING verbatim.
+        let aof_path_err = dir.join("per_reply_err.aof");
+        let err_cfg = ServerConfig {
+            port: 0,
+            aof_path: Some(aof_path_err),
+            fsync_policy: FsyncPolicy::EverySec,
+            ..ServerConfig::default()
+        };
+        let mut err_state = ServerState::from_config(&err_cfg).unwrap();
+        let fail_flush = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let fail_flush_hook = Arc::clone(&fail_flush);
+        err_state.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == crate::router::AofIoOp::Flush && fail_flush_hook.load(Ordering::SeqCst) {
+                return Err("injected fast-get flush error".to_string());
+            }
+            Ok(())
+        }));
+
+        let mut reader2 = err_state.engine.reader();
+        let mut ca = ConnState::new(true);
+        let mut cb = ConnState::new(true);
+        accum = b"*3\r\n$3\r\nSET\r\n$4\r\nk_ok\r\n$4\r\nv_ok\r\n".to_vec();
+        local_cmds = 0;
+        assert!(!process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &err_state,
+            &mut ca,
+            &mut reader2,
+            limits,
+            &mut local_cmds,
+        ));
+        assert_eq!(write_buf, b"+OK\r\n");
+
+        // Stage k_dirty_0 (different stripe from k_ok) without flushing.
+        let mut out_dirty = Vec::new();
+        err_state.handle_command(
+            &[b"SET", b"k_dirty_0", b"v_bad"],
+            &mut ca,
+            &mut reader2,
+            &mut out_dirty,
+        );
+        assert_eq!(out_dirty, b"+OK\r\n");
+
+        fail_flush.store(true, Ordering::SeqCst);
+        accum = b"*2\r\n$3\r\nGET\r\n$4\r\nk_ok\r\n*2\r\n$3\r\nGET\r\n$9\r\nk_dirty_0\r\n*1\r\n$4\r\nPING\r\n".to_vec();
+        local_cmds = 0;
+        assert!(!process_accum_batch(
+            &mut accum,
+            &mut write_buf,
+            &err_state,
+            &mut cb,
+            &mut reader2,
+            limits,
+            &mut local_cmds,
+        ));
+        assert_eq!(local_cmds, 3);
+        assert_eq!(
+            write_buf,
+            b"$4\r\nv_ok\r\n-ERR AOF flush failed: injected fast-get flush error\r\n+PONG\r\n"
+        );
+
+        drop(reader2);
+        drop(err_state);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
