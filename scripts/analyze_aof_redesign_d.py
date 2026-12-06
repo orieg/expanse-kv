@@ -69,9 +69,20 @@ LOCKED_PARAMS_REDESIGN_D: dict[str, int | str] = {
     "ops_evict_p16": 900000,
     "server_cpus": "0-7",
     "client_cpus": "8-15",
+    "max_discards": 2,
+    "min_free_gib": 20,
 }
 
 LOCKED_CLIENT_SHA: str = "8beaa165018716ca15106654d5fe3cebed58bac0"
+# Pinned arm SHAs filled at lock. While DRAFT placeholders remain, any run
+# mismatches LOCKED_ARMS_REDESIGN_D and is forced to SCRATCH (cannot emit a
+# canonical COMPLETE verdict).
+LOCKED_ARMS_REDESIGN_D: dict[str, str] = {
+    "client": LOCKED_CLIENT_SHA,
+    "main": "UNSET_LOCK_MAIN_SHA",
+    "main_null": "UNSET_LOCK_MAIN_SHA",
+    "redesign_d": "UNSET_LOCK_REDESIGN_D_SHA",
+}
 REQUIRED_BINARY_SHA_KEYS: tuple[str, ...] = ("client", "main", "main_null", "redesign_d")
 DISTINCT_SERVER_SHA_KEYS: tuple[str, ...] = ("main", "redesign_d")
 
@@ -132,6 +143,12 @@ REQUIRED_SIGKILL_GATE_CHECKS: tuple[tuple[str, str, str, str], ...] = (
         "expanse-kv",
         "--test server_integration",
         "tls_finalize_batch_aof_survives_sigkill",
+    ),
+    (
+        "aof_read_before_logged_visibility",
+        "expanse-kv",
+        "--lib",
+        "router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply",
     ),
 )
 
@@ -265,10 +282,20 @@ def validate_sigkill_gate(
         by_name[name] = entry
 
     failures: list[str] = []
-    for req_name, _req_pkg, _req_target, req_path in REQUIRED_SIGKILL_GATE_CHECKS:
+    for req_name, req_pkg, req_target, req_path in REQUIRED_SIGKILL_GATE_CHECKS:
         entry = by_name.get(req_name)
         if entry is None:
             failures.append(f"missing required check {req_name!r}")
+            continue
+        got_pkg = entry.get("package")
+        if got_pkg != req_pkg:
+            failures.append(f"{req_name}: package={got_pkg!r} != required {req_pkg!r}")
+            continue
+        got_target = entry.get("target")
+        if got_target != req_target:
+            failures.append(
+                f"{req_name}: target={got_target!r} != required {req_target!r}"
+            )
             continue
         got_path = entry.get("exact_path")
         if got_path != req_path:
@@ -300,10 +327,11 @@ def validate_sigkill_gate(
 
 
 def _check_arm_commits_required(meta: dict[str, Any] | None) -> tuple[str | None, list[str]]:
-    """Verify redesign_d and main commit SHAs are present and valid 40-hex SHAs.
+    """Verify redesign_d/main commit SHAs and binary_sha256 provenance (fatal UNRUN).
 
     Returns (redesign_d_sha_or_none, fatal_errors). Missing or unset redesign_d
-    commit is a fatal UNRUN error, never silently accepted or defaulted.
+    commit, missing binary_sha256 entries, mismatched main/main_null binary
+    digests, or duplicate main/redesign_d binary digests are fatal UNRUN errors.
     """
     errors: list[str] = []
     if not isinstance(meta, dict) or not meta:
@@ -329,7 +357,107 @@ def _check_arm_commits_required(meta: dict[str, Any] | None) -> tuple[str | None
         )
     elif redesign_sha_out is not None and redesign_sha_out == main_sha:
         errors.append("meta.arms.redesign_d must differ from meta.arms.main")
+
+    bin_shas = meta.get("binary_sha256")
+    if not isinstance(bin_shas, dict):
+        errors.append("missing meta.binary_sha256")
+    else:
+        for k in REQUIRED_BINARY_SHA_KEYS:
+            val = bin_shas.get(k)
+            if not isinstance(val, str) or not val.strip():
+                errors.append(f"missing binary_sha256.{k}")
+        if (
+            bin_shas.get("main")
+            and bin_shas.get("main_null")
+            and bin_shas.get("main") != bin_shas.get("main_null")
+        ):
+            errors.append("binary_sha256.main_null must equal binary_sha256.main")
+        srv_digests = [bin_shas.get(k) for k in DISTINCT_SERVER_SHA_KEYS if bin_shas.get(k)]
+        if len(srv_digests) == len(DISTINCT_SERVER_SHA_KEYS) and len(set(srv_digests)) != len(
+            DISTINCT_SERVER_SHA_KEYS
+        ):
+            errors.append("duplicate server binary_sha256 across main and redesign_d")
     return redesign_sha_out, errors
+
+
+_SNAP_LABEL_RE = re.compile(r"^([a-z_]+)_b(\d+)_([a-z0-9_]+)_(pre|mid|post)$")
+
+
+def check_host_contamination(
+    snapshots: list[dict[str, Any]] | None,
+    blocks: int,
+    cells: tuple[str, ...],
+    arms: tuple[str, ...],
+    meta: dict[str, Any] | None,
+    load_error: str | None = None,
+) -> dict[str, Any]:
+    """Enforce AGENTS.md §8.11 host-contamination policy (fail-closed -> UNRUN).
+
+    Requires:
+      - Every final-attempt (pre, mid, post) host snapshot for every
+        (arm, block, cell) run has clean == True.
+      - meta.discards is a non-negative integer <= locked max_discards (2).
+    """
+    violations: list[str] = []
+    if load_error is not None:
+        violations.append(load_error)
+        return {"ok": False, "violations": violations}
+    if not isinstance(snapshots, list):
+        violations.append("missing host_snapshots.jsonl records")
+        return {"ok": False, "violations": violations}
+
+    # Track the final attempt per (arm, block, cell) run: a new `pre` resets
+    # the attempt, matching scripts/bench_aof_redesign_d.sh and analyze_aof_ablation_v2.py.
+    final_attempts: dict[tuple[str, int, str], dict[str, dict[str, Any]]] = {}
+    for rec in snapshots:
+        if not isinstance(rec, dict):
+            continue
+        lbl = rec.get("label")
+        if not isinstance(lbl, str):
+            continue
+        m = _SNAP_LABEL_RE.match(lbl)
+        if not m:
+            continue
+        run_key = (m.group(1), int(m.group(2)), m.group(3))
+        phase = m.group(4)
+        if phase == "pre":
+            final_attempts[run_key] = {"pre": rec}
+        else:
+            final_attempts.setdefault(run_key, {})[phase] = rec
+
+    for b in range(blocks):
+        for cell in cells:
+            for arm in arms:
+                run_key = (arm, b, cell)
+                phases = final_attempts.get(run_key)
+                if not phases:
+                    violations.append(f"{arm}_b{b}_{cell}: missing final-attempt host snapshots")
+                    continue
+                for phase in ("pre", "mid", "post"):
+                    rec = phases.get(phase)
+                    if rec is None:
+                        violations.append(f"{arm}_b{b}_{cell}_{phase}: missing host snapshot")
+                    elif rec.get("clean") is not True:
+                        reasons = rec.get("reasons")
+                        violations.append(
+                            f"{arm}_b{b}_{cell}_{phase}: clean={rec.get('clean')!r} reasons={reasons!r}"
+                        )
+
+    max_allowed = int(LOCKED_PARAMS_REDESIGN_D["max_discards"])
+    if isinstance(meta, dict):
+        raw_discards = meta.get("discards")
+        if not _is_nonneg_int(raw_discards):
+            violations.append(
+                f"missing or invalid meta.discards={raw_discards!r} (required int 0..{max_allowed})"
+            )
+        elif int(raw_discards) > max_allowed:
+            violations.append(
+                f"meta.discards={raw_discards} exceeds max_discards={max_allowed}"
+            )
+    else:
+        violations.append("missing campaign_meta.json for discards check")
+
+    return {"ok": len(violations) == 0, "violations": violations}
 
 
 def _check_non_locked_params_redesign_d(
@@ -356,7 +484,7 @@ def _check_non_locked_params_redesign_d(
             if key not in params:
                 mismatches.append(f"missing parameter {key}")
             elif isinstance(locked_val, int):
-                if int(params[key]) != locked_val:
+                if isinstance(params[key], bool) or int(params[key]) != locked_val:
                     entry = f"{key}={params[key]}!={locked_val}"
                     if entry not in mismatches:
                         mismatches.append(entry)
@@ -364,29 +492,14 @@ def _check_non_locked_params_redesign_d(
                 mismatches.append(f"{key}={params[key]!r}!={locked_val!r}")
 
     arms = meta.get("arms")
-    if isinstance(arms, dict):
-        if arms.get("client") != LOCKED_CLIENT_SHA:
-            mismatches.append(f"arm.client={arms.get('client')!r}!={LOCKED_CLIENT_SHA!r}")
-
-    bin_shas = meta.get("binary_sha256")
-    if not isinstance(bin_shas, dict):
-        mismatches.append("missing meta.binary_sha256")
+    if not isinstance(arms, dict):
+        mismatches.append("missing meta.arms")
     else:
-        for k in REQUIRED_BINARY_SHA_KEYS:
-            val = bin_shas.get(k)
-            if not isinstance(val, str) or not val.strip():
-                mismatches.append(f"missing binary_sha256.{k}")
-        if (
-            bin_shas.get("main")
-            and bin_shas.get("main_null")
-            and bin_shas.get("main") != bin_shas.get("main_null")
-        ):
-            mismatches.append("binary_sha256.main_null must equal binary_sha256.main")
-        srv_digests = [bin_shas.get(k) for k in DISTINCT_SERVER_SHA_KEYS if bin_shas.get(k)]
-        if len(srv_digests) == len(DISTINCT_SERVER_SHA_KEYS) and len(set(srv_digests)) != len(
-            DISTINCT_SERVER_SHA_KEYS
-        ):
-            mismatches.append("duplicate server binary_sha256 across main and redesign_d")
+        for arm_key, expected_sha in LOCKED_ARMS_REDESIGN_D.items():
+            got = arms.get(arm_key)
+            if got != expected_sha:
+                mismatches.append(f"arm.{arm_key}={got!r}!={expected_sha!r}")
+
     return mismatches
 
 
@@ -434,7 +547,7 @@ def analyze_campaign_redesign_d(
                 try:
                     data = aa_v1._load_block_json(raw_dir, arm, b, cell)
                     reps, qps, p99, cksum = aa_v1._extract_reps_and_validate(
-                        data, f"{arm}/block_{b}/{cell}", reps_per_block
+                        data, f"{arm}/block_{b}/{cell}", reps_per_block, strict=True
                     )
                     block_qps[arm].append(qps)
                     all_reps_qps[arm].extend(reps)
@@ -518,6 +631,14 @@ def analyze_campaign_redesign_d(
         min_post_margin_s=MIN_POST_MARGIN_S,
         load_error=snapshots_error,
     )
+    host_contamination = check_host_contamination(
+        snapshots=snapshots,
+        blocks=blocks,
+        cells=CELLS,
+        arms=ARMS,
+        meta=meta,
+        load_error=snapshots_error,
+    )
 
     rw_everysec = cells_out["rw50_p16_everysec"]
     mix_everysec = cells_out["rw50_mix16_p16_everysec"]
@@ -565,7 +686,7 @@ def analyze_campaign_redesign_d(
         decision_out: dict[str, Any] = {
             "case_id": 0,
             "outcome": "UNRUN",
-            "reason": "required commit provenance invalid: " + "; ".join(commit_errors),
+            "reason": "required commit/binary provenance invalid: " + "; ".join(commit_errors),
         }
     elif not mid_timing["ok"]:
         overall_status = "UNRUN"
@@ -576,6 +697,17 @@ def analyze_campaign_redesign_d(
                 f"mid-window host snapshot timing invalid "
                 f"({len(mid_timing['violations'])} violation(s); "
                 f"first: {mid_timing['violations'][0]})"
+            ),
+        }
+    elif not host_contamination["ok"]:
+        overall_status = "UNRUN"
+        decision_out = {
+            "case_id": 0,
+            "outcome": "UNRUN",
+            "reason": (
+                f"host contamination policy violated "
+                f"({len(host_contamination['violations'])} violation(s); "
+                f"first: {host_contamination['violations'][0]})"
             ),
         }
     elif pb_decision.outcome == "UNRUN" or any_unrun:
@@ -617,6 +749,7 @@ def analyze_campaign_redesign_d(
         "non_locked_params": non_locked,
         "sigkill_gate": sigkill_check,
         "mid_snapshot_timing": mid_timing,
+        "host_contamination": host_contamination,
         "provenance": meta or {},
         "hard_gate_thresholds": HARD_GATE_THRESHOLDS,
         "guardrail_cells": list(GUARDRAIL_CELLS),

@@ -128,6 +128,8 @@ def _extract_reps_and_validate(
     data: dict[str, Any],
     label: str,
     expected_reps: int,
+    *,
+    strict: bool = False,
 ) -> tuple[list[float], float, float, int]:
     if "error_replies" not in data:
         raise ValueError(f"{label}: missing error_replies")
@@ -141,11 +143,28 @@ def _extract_reps_and_validate(
             f"{label}: expected {expected_reps} replicates_qps (got {got})"
         )
     reps = [float(x) for x in raw_reps]
+    if strict and any(not math.isfinite(x) for x in reps):
+        raise ValueError(f"{label}: non-finite replicate QPS in {reps}")
     if any(x <= 0.0 for x in reps):
         raise ValueError(f"{label}: non-positive replicate QPS in {reps}")
     qps_mean = sum(reps) / len(reps)
-    p99 = float(data.get("batch_p99_us_mean", 0.0))
-    checksum = int(data.get("checksum", -1))
+    if strict:
+        raw_p99 = data.get("batch_p99_us_mean")
+        if (
+            not isinstance(raw_p99, (int, float))
+            or isinstance(raw_p99, bool)
+            or not math.isfinite(float(raw_p99))
+            or float(raw_p99) < 0.0
+        ):
+            raise ValueError(f"{label}: missing or invalid batch_p99_us_mean={raw_p99!r}")
+        p99 = float(raw_p99)
+        raw_cksum = data.get("checksum")
+        if not isinstance(raw_cksum, int) or isinstance(raw_cksum, bool):
+            raise ValueError(f"{label}: missing or invalid checksum={raw_cksum!r}")
+        checksum = int(raw_cksum)
+    else:
+        p99 = float(data.get("batch_p99_us_mean", 0.0))
+        checksum = int(data.get("checksum", -1))
     return reps, qps_mean, p99, checksum
 
 

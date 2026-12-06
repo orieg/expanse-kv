@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import subprocess
@@ -9,11 +10,13 @@ import sys
 import tempfile
 import unittest
 from typing import Any
+from unittest import mock
 
 SCRIPTS_DIR = os.path.dirname(os.path.abspath(__file__))
 REPO_ROOT = os.path.dirname(SCRIPTS_DIR)
 sys.path.insert(0, SCRIPTS_DIR)
 
+import analyze_aof_ablation as aa_v1
 import analyze_aof_ablation_v2 as aa_v2
 import analyze_aof_redesign_d as aard
 import prereg_bounds as pb
@@ -22,11 +25,28 @@ SYNTH_MAIN_SHA = "1111111111111111111111111111111111111111"
 SYNTH_REDESIGN_SHA = "2222222222222222222222222222222222222222"
 
 
+def _patch_locked_arms() -> Any:
+    if not hasattr(aard, "LOCKED_ARMS_REDESIGN_D"):
+        return contextlib.nullcontext()
+    return mock.patch.dict(
+        aard.LOCKED_ARMS_REDESIGN_D,
+        {
+            "client": aard.LOCKED_CLIENT_SHA,
+            "main": SYNTH_MAIN_SHA,
+            "main_null": SYNTH_MAIN_SHA,
+            "redesign_d": SYNTH_REDESIGN_SHA,
+        },
+        clear=True,
+    )
+
+
 def _make_meta(
     *,
     main_sha: str | None = SYNTH_MAIN_SHA,
     redesign_sha: str | None = SYNTH_REDESIGN_SHA,
     param_overrides: dict[str, object] | None = None,
+    discards: object = 0,
+    binary_sha256_overrides: dict[str, object] | None = None,
 ) -> dict[str, object]:
     params: dict[str, object] = dict(aard.LOCKED_PARAMS_REDESIGN_D)
     if param_overrides:
@@ -38,15 +58,19 @@ def _make_meta(
     }
     if redesign_sha is not None:
         arms["redesign_d"] = redesign_sha
+    bin_shas: dict[str, object] = {
+        "client": "a" * 64,
+        "main": "b" * 64,
+        "main_null": "b" * 64,
+        "redesign_d": "c" * 64,
+    }
+    if binary_sha256_overrides:
+        bin_shas.update(binary_sha256_overrides)
     return {
         "arms": arms,
-        "binary_sha256": {
-            "client": "a" * 64,
-            "main": "b" * 64,
-            "main_null": "b" * 64,
-            "redesign_d": "c" * 64,
-        },
+        "binary_sha256": bin_shas,
         "parameters": params,
+        "discards": discards,
     }
 
 
@@ -136,8 +160,12 @@ def _write_synthetic_raw(
 
 class AnalyzeAofRedesignDTests(unittest.TestCase):
     def test_seed_bands_pairwise_disjoint_across_v1_v2_and_redesign_d(self) -> None:
-        # Prior v1: seed_base=0, B=4 x 5 -> 0..19.
-        v1_seeds = set(range(0, 0 + 4 * 5))
+        # Prior v1: read locked constants directly from analyze_aof_ablation.
+        v1_base = int(aa_v1.LOCKED_PARAMS.get("seed_base", 0))
+        v1_n = int(aa_v1.LOCKED_PARAMS["blocks"]) * int(
+            aa_v1.LOCKED_PARAMS["reps_per_block"]
+        )
+        v1_seeds = set(range(v1_base, v1_base + v1_n))
         # Prior v2: seed_base=100, B=8 x 5 -> 100..139.
         v2_base = int(aa_v2.LOCKED_PARAMS_V2["seed_base"])
         v2_n = int(aa_v2.LOCKED_PARAMS_V2["blocks"]) * int(
@@ -170,7 +198,7 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
         self.assertIn("REDESIGN_D_SHA", res.stderr)
 
     def test_pass_verdict_on_synthetic_fixture(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _patch_locked_arms():
             _write_synthetic_raw(td)
             report = aard.analyze_campaign_redesign_d(
                 td,
@@ -187,10 +215,11 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
             )
             self.assertEqual(report["invalid_null_cell_count"], 0)
             self.assertTrue(report["mid_snapshot_timing"]["ok"])
+            self.assertTrue(report["host_contamination"]["ok"])
             self.assertTrue(report["sigkill_gate"]["passed"])
 
     def test_fail_verdict_when_rw_no_gate_fails(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _patch_locked_arms():
             _write_synthetic_raw(
                 td,
                 redesign_ratios_by_cell={
@@ -211,7 +240,7 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
             self.assertEqual(report["predicates"]["g_mix_everysec"], "P")
 
     def test_intermediate_verdict_when_hard_gate_straddles_floor(self) -> None:
-        with tempfile.TemporaryDirectory() as td:
+        with tempfile.TemporaryDirectory() as td, _patch_locked_arms():
             _write_synthetic_raw(
                 td,
                 redesign_ratios_by_cell={
@@ -520,7 +549,7 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
         self.assertEqual(cx["filtered_out"], 15)
 
     def test_runner_check_specs_match_analyzer_required_checks(self) -> None:
-        self.assertEqual(len(aard.REQUIRED_SIGKILL_GATE_CHECKS), 9)
+        self.assertEqual(len(aard.REQUIRED_SIGKILL_GATE_CHECKS), 10)
         runner_path = os.path.join(SCRIPTS_DIR, "bench_aof_redesign_d.sh")
         with open(runner_path, encoding="utf-8") as f:
             runner_text = f.read()
@@ -528,6 +557,233 @@ class AnalyzeAofRedesignDTests(unittest.TestCase):
             expected_spec = f'"{name}|{pkg}|{target}|{exact_path}"'
             self.assertIn(expected_spec, runner_text)
         self.assertNotIn('"handle_resp_conn"', runner_text)
+
+    def test_unpinned_or_mismatched_arm_shas_force_scratch(self) -> None:
+        # Without patching LOCKED_ARMS_REDESIGN_D (DRAFT placeholders),
+        # arbitrary 40-hex SHAs MUST be forced to SCRATCH (cannot reach COMPLETE/PASS).
+        with tempfile.TemporaryDirectory() as td:
+            _write_synthetic_raw(td)
+            rep = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(),
+                snapshots=_make_valid_snapshots(),
+                sigkill_record=_make_sigkill_ok(),
+            )
+            self.assertEqual(rep["status"], "SCRATCH")
+            self.assertEqual(rep["decision"]["outcome"], "SCRATCH")
+            self.assertTrue(
+                any("arm.redesign_d=" in m for m in rep["non_locked_params"]),
+                rep["non_locked_params"],
+            )
+
+    def test_host_contamination_dirty_final_snapshot_and_excess_discards_force_unrun(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td, _patch_locked_arms():
+            _write_synthetic_raw(td)
+
+            # 1. Final-attempt snapshot with clean=False (400% foreign CPU) -> UNRUN.
+            dirty_snaps = _make_valid_snapshots()
+            dirty_snaps[1] = dict(
+                dirty_snaps[1],
+                clean=False,
+                reasons=["foreign_cpu=400.0%(stress)"],
+            )
+            rep_dirty = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(),
+                snapshots=dirty_snaps,
+                sigkill_record=_make_sigkill_ok(),
+            )
+            self.assertEqual(rep_dirty["status"], "UNRUN")
+            self.assertEqual(rep_dirty["decision"]["outcome"], "UNRUN")
+            self.assertFalse(rep_dirty["host_contamination"]["ok"])
+
+            # 2. meta.discards > 2 (e.g. 99) -> UNRUN.
+            rep_discards = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(discards=99),
+                snapshots=_make_valid_snapshots(),
+                sigkill_record=_make_sigkill_ok(),
+            )
+            self.assertEqual(rep_discards["status"], "UNRUN")
+            self.assertEqual(rep_discards["decision"]["outcome"], "UNRUN")
+            self.assertFalse(rep_discards["host_contamination"]["ok"])
+
+            # 3. Overriding locked max_discards or min_free_gib -> SCRATCH.
+            rep_param = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(param_overrides={"min_free_gib": 5}),
+                snapshots=_make_valid_snapshots(),
+                sigkill_record=_make_sigkill_ok(),
+            )
+            self.assertEqual(rep_param["status"], "SCRATCH")
+            self.assertTrue(
+                any("min_free_gib=5!=20" in m for m in rep_param["non_locked_params"])
+            )
+
+    def test_strict_missing_p99_missing_checksum_and_nonfinite_qps_force_unrun(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as td, _patch_locked_arms():
+            _write_synthetic_raw(td)
+            p = os.path.join(td, "redesign_d", "block_0", "rw50_p16_everysec.json")
+            with open(p, encoding="utf-8") as f:
+                orig = json.load(f)
+
+            # 1. Missing batch_p99_us_mean -> UNRUN (must not default to 0.0).
+            no_p99 = dict(orig)
+            no_p99.pop("batch_p99_us_mean")
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(no_p99, f)
+            rep_p99 = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(),
+                snapshots=_make_valid_snapshots(),
+                sigkill_record=_make_sigkill_ok(),
+            )
+            self.assertEqual(rep_p99["status"], "UNRUN")
+            self.assertEqual(rep_p99["cells"]["rw50_p16_everysec"]["status"], "UNRUN")
+
+            # 2. Missing checksum -> UNRUN (even on non-comparable cell).
+            with open(p, "w", encoding="utf-8") as f:
+                json.dump(orig, f)
+            p_mix = os.path.join(td, "redesign_d", "block_0", "rw50_mix16_p16_everysec.json")
+            with open(p_mix, encoding="utf-8") as f:
+                orig_mix = json.load(f)
+            no_ck = dict(orig_mix)
+            no_ck.pop("checksum")
+            with open(p_mix, "w", encoding="utf-8") as f:
+                json.dump(no_ck, f)
+            rep_ck = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(),
+                snapshots=_make_valid_snapshots(),
+                sigkill_record=_make_sigkill_ok(),
+            )
+            self.assertEqual(rep_ck["status"], "UNRUN")
+            self.assertEqual(rep_ck["cells"]["rw50_mix16_p16_everysec"]["status"], "UNRUN")
+            with open(p_mix, "w", encoding="utf-8") as f:
+                json.dump(orig_mix, f)
+
+            # 3. NaN / inf replicate QPS -> UNRUN inside per-cell guard (no uncaught exception).
+            for bad_val in (float("nan"), float("inf")):
+                bad_qps = dict(orig, replicates_qps=[bad_val, 1e6, 1e6, 1e6, 1e6])
+                with open(p, "w", encoding="utf-8") as f:
+                    json.dump(bad_qps, f, allow_nan=True)
+                rep_nf = aard.analyze_campaign_redesign_d(
+                    td,
+                    meta=_make_meta(),
+                    snapshots=_make_valid_snapshots(),
+                    sigkill_record=_make_sigkill_ok(),
+                )
+                self.assertEqual(rep_nf["status"], "UNRUN")
+                self.assertEqual(rep_nf["cells"]["rw50_p16_everysec"]["status"], "UNRUN")
+
+    def test_binary_provenance_errors_force_unrun_not_scratch(self) -> None:
+        with tempfile.TemporaryDirectory() as td, _patch_locked_arms():
+            _write_synthetic_raw(td)
+            # Missing binary_sha256.redesign_d -> UNRUN (not SCRATCH).
+            rep_missing = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(binary_sha256_overrides={"redesign_d": ""}),
+                snapshots=_make_valid_snapshots(),
+                sigkill_record=_make_sigkill_ok(),
+            )
+            self.assertEqual(rep_missing["status"], "UNRUN")
+            self.assertEqual(rep_missing["decision"]["outcome"], "UNRUN")
+
+            # Mismatched main_null vs main binary digest -> UNRUN.
+            rep_mismatch = aard.analyze_campaign_redesign_d(
+                td,
+                meta=_make_meta(binary_sha256_overrides={"main_null": "d" * 64}),
+                snapshots=_make_valid_snapshots(),
+                sigkill_record=_make_sigkill_ok(),
+            )
+            self.assertEqual(rep_mismatch["status"], "UNRUN")
+            self.assertEqual(rep_mismatch["decision"]["outcome"], "UNRUN")
+
+    def test_sigkill_gate_rejects_package_and_target_mismatch(self) -> None:
+        bad_pkg = _make_sigkill_ok()
+        bad_pkg["checks"] = list(bad_pkg["checks"])
+        bad_pkg["checks"][0] = dict(bad_pkg["checks"][0], package="wrong-pkg")
+        res_pkg = aard.validate_sigkill_gate(bad_pkg, expected_commit=SYNTH_REDESIGN_SHA)
+        self.assertFalse(res_pkg["passed"])
+        self.assertIn("package=", res_pkg["reason"])
+
+        bad_tgt = _make_sigkill_ok()
+        bad_tgt["checks"] = list(bad_tgt["checks"])
+        bad_tgt["checks"][0] = dict(bad_tgt["checks"][0], target="--lib")
+        res_tgt = aard.validate_sigkill_gate(bad_tgt, expected_commit=SYNTH_REDESIGN_SHA)
+        self.assertFalse(res_tgt["passed"])
+        self.assertIn("target=", res_tgt["reason"])
+
+    def test_runner_guards_out_prefix_non_empty_art_dir_taskset_and_stale_report(
+        self,
+    ) -> None:
+        runner = os.path.join(SCRIPTS_DIR, "bench_aof_redesign_d.sh")
+        with open(runner, encoding="utf-8") as f:
+            runner_text = f.read()
+
+        # 1. Non-results/quick/ --out-prefix with non-locked params is refused.
+        head_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+        parent_sha = subprocess.check_output(
+            ["git", "rev-parse", "HEAD~1"], cwd=REPO_ROOT, text=True
+        ).strip()
+        res_prefix = subprocess.run(
+            [
+                "bash",
+                runner,
+                "--dry-run",
+                "--main-sha",
+                parent_sha,
+                "--redesign-d-sha",
+                head_sha,
+                "--out-prefix",
+                "results/phase4/illegal_scratch_overwrite",
+            ],
+            cwd=REPO_ROOT,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertNotEqual(res_prefix.returncode, 0)
+        self.assertIn("results/quick/", res_prefix.stderr)
+
+        # 2. Non-empty ART_DIR is refused before touching artifacts.
+        quick_dir = os.path.join(REPO_ROOT, "results", "quick")
+        os.makedirs(quick_dir, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=quick_dir) as td:
+            out_prefix = os.path.join(td, "reuse_check")
+            art_dir = f"{out_prefix}_artifacts"
+            os.makedirs(art_dir)
+            with open(os.path.join(art_dir, "stale.txt"), "w", encoding="utf-8") as f:
+                f.write("stale\n")
+            res_reuse = subprocess.run(
+                [
+                    "bash",
+                    runner,
+                    "--main-sha",
+                    parent_sha,
+                    "--redesign-d-sha",
+                    head_sha,
+                    "--out-prefix",
+                    out_prefix,
+                ],
+                cwd=REPO_ROOT,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertNotEqual(res_reuse.returncode, 0)
+            self.assertIn("ART_DIR already exists and is non-empty", res_reuse.stderr)
+
+        # 3. pin_cmd fails loud when taskset is absent (never silently runs unpinned),
+        #    and stale ${OUT_PREFIX}.json is removed before invoking analyzer.
+        self.assertIn("refusing unpinned execution", runner_text)
+        self.assertIn('rm -f "${OUT_PREFIX}.json" "${OUT_PREFIX}.md"', runner_text)
 
 
 if __name__ == "__main__":

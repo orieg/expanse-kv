@@ -130,6 +130,70 @@ if [[ "$OUT_PREFIX" != /* ]]; then
 fi
 ART_DIR="${OUT_PREFIX}_artifacts"
 
+# Scratch isolation guard (AGENTS.md §8.5): refuse writing outside results/quick/
+# whenever any parameter or arm SHA differs from LOCKED_PARAMS_REDESIGN_D /
+# LOCKED_ARMS_REDESIGN_D in scripts/analyze_aof_redesign_d.py (or --allow-dirty).
+python3 - "$REPO_ROOT" "$OUT_PREFIX" "$ALLOW_DIRTY" \
+  "$CLIENT_SHA" "$MAIN_SHA" "$REDESIGN_D_SHA" \
+  "$BLOCKS" "$REPS_PER_BLOCK" "$SEED_BASE" "$MID_DELAY_S" "$N_KEYS" "$EVICT_MAXMEMORY" \
+  "$OPS_RW_P16" "$OPS_RW_P1" "$OPS_RW_MIX16" "$OPS_EVICT_P16" \
+  "$SERVER_CPUS" "$CLIENT_CPUS" "$MAX_DISCARDS" "$MIN_FREE_GIB" <<'PY'
+import os, sys
+(
+    repo_root, out_prefix, allow_dirty_s,
+    client_sha, main_sha, redesign_sha,
+    blocks_s, reps_s, seed_base_s, mid_delay_s, n_keys_s, evict_mm_s,
+    ops_rw_p16_s, ops_rw_p1_s, ops_rw_mix16_s, ops_evict_p16_s,
+    server_cpus, client_cpus, max_discards_s, min_free_gib_s,
+) = sys.argv[1:]
+sys.path.insert(0, os.path.join(repo_root, "scripts"))
+import analyze_aof_redesign_d as aard
+
+quick_root = os.path.realpath(os.path.join(repo_root, "results", "quick"))
+out_real = os.path.realpath(out_prefix)
+in_quick = out_real == quick_root or out_real.startswith(quick_root + os.sep)
+
+actual_params = {
+    "schedule_mode": "cell_major",
+    "blocks": int(blocks_s),
+    "reps_per_block": int(reps_s),
+    "seed_base": int(seed_base_s),
+    "mid_delay_s": int(mid_delay_s),
+    "n_keys": int(n_keys_s),
+    "evict_maxmemory": int(evict_mm_s),
+    "ops_rw_p16": int(ops_rw_p16_s),
+    "ops_rw_p1": int(ops_rw_p1_s),
+    "ops_rw_mix16": int(ops_rw_mix16_s),
+    "ops_evict_p16": int(ops_evict_p16_s),
+    "server_cpus": server_cpus,
+    "client_cpus": client_cpus,
+    "max_discards": int(max_discards_s),
+    "min_free_gib": int(min_free_gib_s),
+}
+actual_arms = {
+    "client": client_sha,
+    "main": main_sha,
+    "main_null": main_sha,
+    "redesign_d": redesign_sha,
+}
+diffs = []
+if int(allow_dirty_s) != 0:
+    diffs.append("allow_dirty=1")
+for k, v in aard.LOCKED_PARAMS_REDESIGN_D.items():
+    if actual_params.get(k) != v:
+        diffs.append(f"{k}={actual_params.get(k)!r}!={v!r}")
+for k, v in aard.LOCKED_ARMS_REDESIGN_D.items():
+    if actual_arms.get(k) != v:
+        diffs.append(f"arm.{k}={actual_arms.get(k)!r}!={v!r}")
+
+if diffs and not in_quick:
+    sys.stderr.write(
+        "ERROR: --out-prefix outside results/quick/ is forbidden for non-locked runs "
+        f"(AGENTS.md §8.5; diffs: {', '.join(diffs)})\n"
+    )
+    sys.exit(2)
+PY
+
 # Verify all required pinned SHAs exist locally.
 for sha in "$CLIENT_SHA" "$MAIN_SHA" "$REDESIGN_D_SHA"; do
   git rev-parse --verify "${sha}^{commit}" >/dev/null
@@ -201,6 +265,13 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   exit 0
 fi
 
+# Refuse reusing a non-empty ART_DIR so prior campaigns' host_snapshots.jsonl
+# and raw artifacts can never mix into a new run (AGENTS.md §8.5, §8.11).
+if [[ -d "$ART_DIR" ]] && [[ -n "$(ls -A "$ART_DIR" 2>/dev/null)" ]]; then
+  echo "ERROR: ART_DIR already exists and is non-empty: ${ART_DIR} (use a fresh --out-prefix or remove it first)" >&2
+  exit 2
+fi
+
 mkdir -p "$(dirname "$OUT_PREFIX")" "$ART_DIR/raw" "$ART_DIR/logs" "$ART_DIR/discarded" "$ART_DIR/bins"
 
 ABORT_REASON=""
@@ -252,6 +323,12 @@ if ! command -v top >/dev/null 2>&1; then
   exit 1
 fi
 
+if ! command -v taskset >/dev/null 2>&1; then
+  ABORT_REASON="required CPU pinning tool not found on PATH: taskset"
+  echo "ERROR: ${ABORT_REASON}" >&2
+  exit 1
+fi
+
 if [[ -z "$AOF_DIR" ]]; then
   AOF_DIR="$ART_DIR/aof"
 fi
@@ -299,6 +376,7 @@ run_sigkill_correctness_gate() {
     "aof_multi_exec_framing|expanse-kv|--lib|router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx"
     "bgrewriteaof_concurrent_incr|expanse-kv|--test server_integration|peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay"
     "tls_finalize_batch_aof_parity|expanse-kv|--test server_integration|tls_finalize_batch_aof_survives_sigkill"
+    "aof_read_before_logged_visibility|expanse-kv|--lib|router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply"
   )
   local all_ok=1
   local results_jsonl="$ART_DIR/logs/sigkill_checks.jsonl"
@@ -440,11 +518,11 @@ fi
 
 pin_cmd() {
   local cpus="$1"; shift
-  if command -v taskset >/dev/null 2>&1; then
-    exec taskset -c "$cpus" "$@"
-  else
-    exec "$@"
+  if ! command -v taskset >/dev/null 2>&1; then
+    echo "ERROR: taskset not found on PATH; refusing unpinned execution" >&2
+    exit 1
   fi
+  exec taskset -c "$cpus" "$@"
 }
 
 snapshot_host() {
@@ -598,7 +676,8 @@ run_one_cell() {
   fi
   local srv_bin="$ART_DIR/bins/expanse_${bin_arm}"
   local aof_path="${AOF_DIR}/${arm}_b${blk}_${cell_name}.aof"
-  rm -f "$aof_path"
+  mkdir -p "$out_dir" || return 2
+  rm -f "$aof_path" || return 2
 
   local srv_args=(serve --bind 127.0.0.1 --port "$PORT" --aof "$aof_path" --fsync "$fsync_mode")
   if [[ "$maxmemory" != "0" ]]; then
@@ -693,8 +772,8 @@ run_one_cell() {
     return 2
   fi
   local aof_bytes
-  aof_bytes="$(stat -c %s "$aof_path")"
-  rm -f "$aof_path"
+  aof_bytes="$(stat -c %s "$aof_path")" || return 2
+  rm -f "$aof_path" || return 2
   if [[ "$aof_bytes" -le 0 ]]; then
     ABORT_REASON="AOF file empty after run: $aof_path"
     echo "ERROR: ${ABORT_REASON}" >&2
@@ -754,7 +833,7 @@ python3 - "$ART_DIR/campaign_meta.json" "$ART_DIR/logs/host_snapshots.jsonl" \
   "$SHA_CLIENT_BIN" "$SHA_MAIN_BIN" "$SHA_REDESIGN_D_BIN" \
   "$BLOCKS" "$REPS_PER_BLOCK" "$SEED_BASE" "$MID_DELAY_S" "$N_KEYS" "$EVICT_MAXMEMORY" \
   "$OPS_RW_P16" "$OPS_RW_P1" "$OPS_RW_MIX16" "$OPS_EVICT_P16" \
-  "$SERVER_CPUS" "$CLIENT_CPUS" "$DISCARDS" "$MAX_DISCARDS" <<'PY'
+  "$SERVER_CPUS" "$CLIENT_CPUS" "$DISCARDS" "$MAX_DISCARDS" "$MIN_FREE_GIB" <<'PY'
 import json, os, re, sys
 (
     out_path, snap_path,
@@ -763,7 +842,7 @@ import json, os, re, sys
     sha_client_bin, sha_main_bin, sha_redesign_bin,
     blocks_s, reps_s, seed_base_s, mid_delay_s, n_keys_s, evict_mm_s,
     ops_rw_p16_s, ops_rw_p1_s, ops_rw_mix16_s, ops_evict_p16_s,
-    server_cpus, client_cpus, discards_s, max_discards_s,
+    server_cpus, client_cpus, discards_s, max_discards_s, min_free_gib_s,
 ) = sys.argv[1:]
 
 snaps = []
@@ -852,9 +931,12 @@ meta = {
         "ops_evict_p16": int(ops_evict_p16_s),
         "server_cpus": server_cpus,
         "client_cpus": client_cpus,
+        "max_discards": int(max_discards_s),
+        "min_free_gib": int(min_free_gib_s),
     },
     "discards": int(discards_s),
     "max_discards": int(max_discards_s),
+    "min_free_gib": int(min_free_gib_s),
     "host_snapshots_summary": snap_summary,
     "mid_snapshots": mid_snapshots_meta,
 }
@@ -864,6 +946,7 @@ with open(out_path, "w", encoding="utf-8") as f:
 PY
 
 echo "[campaign] Running fail-loud analyzer scripts/analyze_aof_redesign_d.py..."
+rm -f "${OUT_PREFIX}.json" "${OUT_PREFIX}.md"
 ANALYZER_RC=0
 python3 "$REPO_ROOT/scripts/analyze_aof_redesign_d.py" \
   --raw-dir "$ART_DIR/raw" \
