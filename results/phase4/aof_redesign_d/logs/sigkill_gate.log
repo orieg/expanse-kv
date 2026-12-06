@@ -1,0 +1,258 @@
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration sigkill_zero_acked_write_loss_under_everysec_and_no -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Updating crates.io index
+ Downloading crates ...
+  Downloaded tokio-rustls v0.26.6
+  Downloaded cfg-if v1.0.5
+  Downloaded errno v0.3.15
+  Downloaded subtle v2.6.1
+  Downloaded signal-hook-registry v1.4.8
+  Downloaded find-msvc-tools v0.1.16
+  Downloaded getrandom v0.2.17
+  Downloaded pin-project-lite v0.2.19
+  Downloaded socket2 v0.6.5
+  Downloaded once_cell v1.21.4
+  Downloaded bytes v1.12.2
+  Downloaded mio v1.2.5
+  Downloaded cc v1.12.0
+  Downloaded rustls-pki-types v1.16.0
+  Downloaded rustls v0.23.46
+  Downloaded libc v0.2.191
+  Downloaded tokio v1.54.1
+  Downloaded zeroize v1.9.2
+  Downloaded rustls-webpki v0.103.17
+  Downloaded untrusted v0.9.0
+  Downloaded shlex v2.0.1
+  Downloaded expanse-trie v0.20.0
+  Downloaded ring v0.17.14
+   Compiling libc v0.2.191
+   Compiling find-msvc-tools v0.1.16
+   Compiling shlex v2.0.1
+   Compiling cfg-if v1.0.5
+   Compiling untrusted v0.9.0
+   Compiling zeroize v1.9.2
+   Compiling rustls v0.23.46
+   Compiling subtle v2.6.1
+   Compiling expanse-kv-core v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_sigkill_gate/crates/expanse-kv-core)
+   Compiling once_cell v1.21.4
+   Compiling bytes v1.12.2
+   Compiling pin-project-lite v0.2.19
+   Compiling expanse-trie v0.20.0
+   Compiling rustls-pki-types v1.16.0
+   Compiling cc v1.12.0
+   Compiling expanse-kv-persist v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_sigkill_gate/crates/expanse-kv-persist)
+   Compiling ring v0.17.14
+   Compiling getrandom v0.2.17
+   Compiling errno v0.3.15
+   Compiling mio v1.2.5
+   Compiling socket2 v0.6.5
+   Compiling signal-hook-registry v1.4.8
+   Compiling tokio v1.54.1
+   Compiling rustls-webpki v0.103.17
+   Compiling expanse-kv-engine v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_sigkill_gate/crates/expanse-kv-engine)
+   Compiling tokio-rustls v0.26.6
+   Compiling expanse-kv v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_sigkill_gate/crates/expanse-kv-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 8.37s
+     Running tests/server_integration.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/f08861e0f0bc8540/out/server_integration-f08861e0f0bc8540)
+
+running 1 test
+test sigkill_zero_acked_write_loss_under_everysec_and_no ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.51s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration tcp_aof_no_idle_tick_survives_sigkill -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running tests/server_integration.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/f08861e0f0bc8540/out/server_integration-f08861e0f0bc8540)
+
+running 1 test
+test tcp_aof_no_idle_tick_survives_sigkill ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.06s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration tcp_aof_eviction_sigkill_recovery_across_fsync_policies -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running tests/server_integration.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/f08861e0f0bc8540/out/server_integration-f08861e0f0bc8540)
+
+running 1 test
+test tcp_aof_eviction_sigkill_recovery_across_fsync_policies ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.26s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_fault_latch_prevents_mid_log_gap_on_append_failure_and_recovers -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+   Compiling expanse-kv v0.2.0 (<repo>/results/quick/aof_redesign_d_bench_artifacts/wt_sigkill_gate/crates/expanse-kv-server)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2.04s
+     Running unittests src/lib.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/a3f88cff6b82911d/out/expanse_kv-a3f88cff6b82911d)
+
+running 1 test
+test router::tests::aof_fault_latch_prevents_mid_log_gap_on_append_failure_and_recovers ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 76 filtered out; finished in 0.01s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/a3f88cff6b82911d/out/expanse_kv-a3f88cff6b82911d)
+
+running 1 test
+test router::tests::aof_fault_latch_on_sync_failure_and_everysec_background_sync ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 76 filtered out; finished in 0.01s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_fault_latch_prevents_mid_log_corruption_after_short_write -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/a3f88cff6b82911d/out/expanse_kv-a3f88cff6b82911d)
+
+running 1 test
+test router::tests::aof_fault_latch_prevents_mid_log_corruption_after_short_write ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 76 filtered out; finished in 0.01s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/a3f88cff6b82911d/out/expanse_kv-a3f88cff6b82911d)
+
+running 1 test
+ERROR: AOF replay discarding unterminated MULTI block (1 complete command(s), 61 bytes at offset 29); preserved discarded tail at /tmp/expanse-kv-aof-multi-exec-37043/truncated.aof.truncated.37043.0.bak
+test router::tests::aof_multi_exec_framed_atomically_and_truncation_discards_partial_tx ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 76 filtered out; finished in 0.04s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running tests/server_integration.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/f08861e0f0bc8540/out/server_integration-f08861e0f0bc8540)
+
+running 1 test
+test peer_review_bgrewriteaof_vs_concurrent_incr_exact_replay ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.22s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --test server_integration tls_finalize_batch_aof_survives_sigkill -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running tests/server_integration.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/f08861e0f0bc8540/out/server_integration-f08861e0f0bc8540)
+
+running 1 test
+-----
+-----
+Certificate request self-signature ok
+subject=CN=localhost
+test tls_finalize_batch_aof_survives_sigkill ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 17 filtered out; finished in 0.13s
+
+[sigkill-gate] Running cargo test --locked -p expanse-kv --lib router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply -- --exact --nocapture
+warning: `package.homepage` is redundant with `package.repository`
+ --> crates/expanse-kv-server/Cargo.toml:9:1
+  |
+8 | repository.workspace = true
+  | ----------
+9 | homepage.workspace = true
+  | ^^^^^^^^
+  |
+  = note: `cargo::redundant_homepage` is set to `warn` by default
+help: consider removing `package.homepage`
+warning: `expanse-kv` (manifest) generated 1 warning
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 0.02s
+     Running unittests src/lib.rs (<repo>/results/quick/aof_redesign_d_bench_artifacts/cargo_target_sigkill_gate/debug/build/expanse-kv/a3f88cff6b82911d/out/expanse_kv-a3f88cff6b82911d)
+
+running 1 test
+test router::tests::aof_redesign_d_read_before_logged_visibility_flushes_before_reply ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 76 filtered out; finished in 0.06s
+

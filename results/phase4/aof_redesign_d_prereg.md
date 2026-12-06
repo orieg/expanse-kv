@@ -155,3 +155,56 @@ The analyzer delegates directly to `prereg_bounds.decide_redesign_d` (no reimple
 | **3** | Not Cases 0–2 (no `F`, at least one `I`) | **`INTERMEDIATE`** | `7` | **Escalate to owner.** Commit results PR with `INTERMEDIATE` verdict; **no post-hoc threshold edits and no auto-rerun.** |
 
 **No post-hoc edits / no auto-rerun (`AGENTS.md` §8.7):** Thresholds, method, and sample size are frozen at lock. `UNRUN` and `INTERMEDIATE` campaigns are never automatically rerun without explicit owner approval.
+
+---
+
+## 5. Results (2026-12-06, `COMPLETE` — `Case 1`, `PASS`)
+
+- **Provenance:** `(measured: c7a.4xlarge, AMD EPYC 9R14 16 vCPU 30 GiB, Linux 6.18, 0a39c90)` (full kernel `Linux 6.18.62-127.181.amzn2023.x86_64`, `gp3 3000 IOPS 125 MiB/s baseline`; locked arms `main` = `main_null` = `b25b795dfc049ce19451495aecb08336339c81ea`, `redesign_d` = `2b1da44f8f93c13c3aa082e7903044a9c198a9b7`, `client` = `8beaa165018716ca15106654d5fe3cebed58bac0`).
+- **Committed artifacts:** [`results/phase4/aof_redesign_d/`](aof_redesign_d/) (`439` text files, `454,403` bytes total: `aof_redesign_d_bench.json`, `campaign_meta.json`, `sigkill_gate.json`, `console.log`, `raw/`, `logs/`).
+- **Harvested raw tarball SHA-256 (not committed):** `ea708fb80258a866816eca006685b9b29f98580b0dfea1026fe8e32eec9ef9cf`
+- **Outcome:** **`status = COMPLETE`**, **`case_id = 1`**, **`outcome = PASS`**, `non_locked_params = []`, `invalid_null_cell_count = 0` (`6/6` cells `OK`), `sigkill_gate.passed = true`.
+- **Emitted reason:** `redesign_d cleared all three hard gates (rw50_p16_everysec >= 0.90, rw50_mix16_p16_everysec >= 0.85, rw50_p16_no >= 0.90) with SIGKILL gate passed`
+- **Scope & independence disclosure:** This is a single locked campaign on one instance class (`c7a.4xlarge`, AMD EPYC 9R14) and has not been independently reviewed. No causal microarchitectural attribution is claimed from throughput/latency totals alone (`AGENTS.md` §8.13).
+
+### 5.1 Hard Gates (`redesign_d / main`, 8-Block `t` 95% CI, `df = 7`, `t_{0.975, 7} = 2.364624`)
+
+| Gate | Cell | Floor | Point | 8-Block `t` 95% CI | Block SD (`ddof=1`) | Descriptive BCa 95% CI | Verdict |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `g_rw_everysec` | `rw50_p16_everysec` | `>= 0.90` | `1.013379` | `[0.995630, 1.031127]` | `0.021230` | `[1.005481, 1.019557]` | **`P`** |
+| `g_mix_everysec` | `rw50_mix16_p16_everysec` | `>= 0.85` | `1.113678` | `[1.101489, 1.125867]` | `0.014580` | `[1.106979, 1.122253]` | **`P`** |
+| `g_rw_no` | `rw50_p16_no` | `>= 0.90` | `1.028414` | `[1.026284, 1.030543]` | `0.002548` | `[1.027635, 1.029267]` | **`P`** |
+
+### 5.2 Null Controls (`main_null / main`, 8-Block `t` 95% CI vs `[0.96, 1.04]`)
+
+Every cell cleared the `[0.96, 1.04]` equivalence band (`6/6` `OK`, values from `aof_redesign_d_bench.json`):
+
+| Cell | Status | Point | 8-Block `t` 95% CI | Block SD (`ddof=1`) |
+| :--- | :---: | :---: | :---: | :---: |
+| `rw50_p16_everysec` | `OK` | `0.997260` | `[0.988660, 1.005860]` | `0.010286` |
+| `rw50_p16_no` | `OK` | `0.999502` | `[0.988727, 1.010277]` | `0.012889` |
+| `rw50_p1_everysec` | `OK` | `0.999514` | `[0.990700, 1.008328]` | `0.010542` |
+| `rw50_p1_no` | `OK` | `0.999515` | `[0.994181, 1.004848]` | `0.006380` |
+| `rw50_mix16_p16_everysec` | `OK` | `1.003826` | `[0.994951, 1.012701]` | `0.010616` |
+| `evict_p16_everysec` | `OK` | `0.997134` | `[0.989893, 1.004376]` | `0.008662` |
+
+### 5.3 Guardrails, Mean Throughput, Batch p99 Latency, and AOF Checksums (All Six Cells)
+
+Reported guardrails (`rw50_p1_everysec`, `rw50_p1_no`, `evict_p16_everysec`, and batch `p99_us_mean` across all six cells; descriptive, never gated). At `P = 1`, `redesign_d` is slower than `main` on both `rw50_p1_everysec` (`0.946489`, 8-block `t` 95% CI `[0.939714, 0.953264]`) and `rw50_p1_no` (`0.934546`, 8-block `t` 95% CI `[0.928244, 0.940848]`), while `evict_p16_everysec` is at parity (`1.004343`, `[0.999211, 1.009476]`).
+
+| Cell | Checksum | `redesign_d / main` (8-Block `t` 95% CI) | `main` QPS (p99 us) | `main_null` QPS (p99 us) | `redesign_d` QPS (p99 us) | p99 Ratio (`redesign_d / main`) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `rw50_p16_everysec` | `EXACT_MATCH` | `1.013379` `[0.995630, 1.031127]` | `1,021,216.0` (`655.01`) | `1,018,404.4` (`656.71`) | `1,034,838.4` (`646.74`) | `0.9874` |
+| `rw50_p16_no` | `EXACT_MATCH` | `1.028414` `[1.026284, 1.030543]` | `1,082,249.2` (`653.60`) | `1,081,671.0` (`654.02`) | `1,112,994.5` (`638.64`) | `0.9771` |
+| `rw50_p1_everysec` | `EXACT_MATCH` | `0.946489` `[0.939714, 0.953264]` | `617,795.1` (`94.44`) | `617,479.3` (`94.10`) | `584,704.3` (`93.87`) | `0.9940` |
+| `rw50_p1_no` | `EXACT_MATCH` | `0.934546` `[0.928244, 0.940848]` | `645,067.1` (`90.95`) | `644,751.8` (`90.83`) | `602,817.2` (`92.61`) | `1.0182` |
+| `rw50_mix16_p16_everysec` | `NOT_COMPARABLE` | `1.113678` `[1.101489, 1.125867]` | `2,309,140.8` (`338.77`) | `2,318,024.0` (`339.72`) | `2,571,432.3` (`317.10`) | `0.9360` |
+| `evict_p16_everysec` | `EXACT_MATCH` | `1.004343` `[0.999211, 1.009476]` | `120,102.7` (`8,489.29`) | `119,755.5` (`8,490.30`) | `120,623.0` (`8,452.04`) | `0.9956` |
+
+### 5.4 Mechanical Checks & Host-Load Record
+
+- **Pre-timing `SIGKILL` correctness gate (`sigkill_gate.json`):** `passed = true` (`10/10` required checks passed on `2b1da44f8f93c13c3aa082e7903044a9c198a9b7`).
+- **Hardware class (`campaign_meta.json`):** `AMD EPYC 9R14`, `16` logical CPUs (`c7a.4xlarge`), `30 GiB` RAM, `Linux 6.18.62-127.181.amzn2023.x86_64`, `gp3 3000 IOPS 125 MiB/s baseline`.
+- **Client & AOF integrity:** `144/144` raw client JSON files present, `0` `error_replies` across all `144` runs; AOF checksums `EXACT_MATCH` on all `5/5` comparable cells (`NOT_COMPARABLE` on `rw50_mix16_p16_everysec` as pre-registered); server binary SHA-256 distinct between `main` (`7a94a7dfa490...`, equal to `main_null`) and `redesign_d` (`239271f20062...`).
+- **Discards & host snapshots:** `0/2` dirty-block discards; `432/432` clean host snapshots (`0` dirty, `host_contamination.ok = true`, `max_loadavg_1m = 31.91`, `max_foreign_cpu_pct = 5.0%`, `min_free_gib = 69`).
+- **Mid-window snapshot timing (`mid_snapshot_timing.ok = true`):** `144/144` runs verified with `0` violations (`mid_offset_s` `15.413`–`15.443 s` vs `>= 15.0 s` required, `min_post_margin_s = 17.666 s` vs `>= 1.0 s` required, `cell_span_s` `33.086`–`79.734 s`, `client_alive = true` on `144/144`, descriptive `mid_fraction` `0.1933`–`0.4661`).
