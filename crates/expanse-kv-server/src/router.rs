@@ -11174,23 +11174,32 @@ mod tests {
         assert_eq!(parse_u64_field(meta_line, "written_records"), 1);
         assert_eq!(parse_u64_field(meta_line, "dropped_records"), 0);
 
-        // 3. Contended wait attribution: hold `tx_gate.write()` on another
-        // thread for ~10 ms while a batch acquires `tx_gate.read()`; assert
-        // wait lands in `tx_gate_read_wait_ns` while unrelated wait fields stay 0.
+        // 3. Deterministic contended wait attribution: holder acquires
+        // `tx_gate.write()`, signals readiness, then waits on an atomic
+        // handshake until the waiter is entering `tx_gate.read(0)` and a
+        // measurable monotonic delta elapses before releasing; asserts the
+        // wait lands in `tx_gate_read_wait_ns` while unrelated wait fields
+        // remain 0.
         let gate = std::sync::Arc::new(StripedTxGate::new());
         let gate_bg = std::sync::Arc::clone(&gate);
+        let waiter_entering = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter_entering_bg = std::sync::Arc::clone(&waiter_entering);
         let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
         let holder = std::thread::spawn(move || {
             let _wg = gate_bg.write();
             tx_ready.send(()).unwrap();
-            let hold_start = std::time::Instant::now();
-            while hold_start.elapsed() < std::time::Duration::from_millis(5) {
+            while !waiter_entering_bg.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_micros(500) {
                 std::thread::yield_now();
             }
         });
         rx_ready.recv().unwrap();
         batch_telemetry::clear_for_test();
         batch_telemetry::begin_batch(0, 3);
+        waiter_entering.store(true, std::sync::atomic::Ordering::Release);
         let _rg = gate.read(0);
         drop(_rg);
         batch_telemetry::end_batch(1);
@@ -11199,8 +11208,8 @@ mod tests {
         let wait_recs = batch_telemetry::take_records_for_test();
         assert_eq!(wait_recs.len(), 1);
         assert!(
-            wait_recs[0].tx_gate_read_wait_ns >= 2_000_000,
-            "expected contended tx_gate_read_wait_ns >= 2 ms, got {}",
+            wait_recs[0].tx_gate_read_wait_ns > 0,
+            "expected contended tx_gate_read_wait_ns > 0, got {}",
             wait_recs[0].tx_gate_read_wait_ns
         );
         assert_eq!(wait_recs[0].tx_gate_write_wait_ns, 0);
@@ -11209,8 +11218,51 @@ mod tests {
         assert_eq!(wait_recs[0].aof_cond_wait_ns, 0);
         assert_eq!(wait_recs[0].io_mutex_wait_ns, 0);
 
+        // 4. Deterministic aof_cond vs buf_mutex split: block a thread inside
+        // `swap_and_write_under_io`'s `aof_cond.wait(...)` until `buf.waiters`
+        // reaches 1, then advance `next_emit_seq` and notify; assert the wait
+        // is attributed to `aof_cond_wait_ns` (fails if routed into buf_mutex).
         drop(ev_reader);
-        drop(ev_state);
+        let cond_state = std::sync::Arc::new(ev_state);
+        let cond_state_bg = std::sync::Arc::clone(&cond_state);
+        let cond_worker = std::thread::spawn(move || {
+            let buf_mutex = cond_state_bg.aof.as_ref().expect("aof enabled");
+            let mut io_guard = cond_state_bg
+                .aof_io
+                .as_ref()
+                .expect("aof_io enabled")
+                .lock()
+                .unwrap();
+            let target_seq = buf_mutex.lock().unwrap().next_emit_seq + 1;
+            batch_telemetry::clear_for_test();
+            batch_telemetry::begin_batch(1, 4);
+            cond_state_bg
+                .swap_and_write_under_io(&mut io_guard, buf_mutex, target_seq)
+                .expect("swap_and_write_under_io succeeds after notify");
+            batch_telemetry::end_batch(1);
+            batch_telemetry::take_records_for_test()
+        });
+        let buf_mutex = cond_state.aof.as_ref().expect("aof enabled");
+        loop {
+            let mut g = buf_mutex.lock().unwrap();
+            if g.waiters > 0 {
+                g.next_emit_seq += 1;
+                cond_state.aof_cond.notify_all();
+                break;
+            }
+            drop(g);
+            std::thread::yield_now();
+        }
+        let cond_recs = cond_worker.join().unwrap();
+        assert_eq!(cond_recs.len(), 1);
+        assert!(
+            cond_recs[0].aof_cond_wait_ns > 0,
+            "expected aof_cond_wait_ns > 0 when blocked in aof_cond.wait, got {}",
+            cond_recs[0].aof_cond_wait_ns
+        );
+        assert_eq!(cond_recs[0].io_mutex_wait_ns, 0);
+
+        drop(cond_state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

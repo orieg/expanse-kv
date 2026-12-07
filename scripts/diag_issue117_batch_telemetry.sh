@@ -41,7 +41,11 @@ EVICT_MAXMEMORY=4194304
 OPS_NOPRESSURE_P16=6000000
 OPS_EVICT_P1=750000
 OPS_EVICT_P16=900000
+# Shared §8.11 host-hygiene thresholds passed identically to snapshot_host and
+# scripts/analyze_issue117_diag.py (single source of truth).
+MAX_FOREIGN_CPU_PCT=50.0
 MIN_FREE_GIB=20
+MAX_PRE_LOADAVG_1M=8.0
 OUT_PREFIX="results/quick/issue117_batch_telemetry"
 PORT=16398
 
@@ -128,21 +132,21 @@ PROF_CELLS=(
 if [[ "$DRY_RUN" -eq 1 ]]; then
   cat <<EOF
 [dry-run] #117 post-Redesign-D diagnostic plan (DRAFT — NOT LOCKED)
-  client_sha:      ${CLIENT_SHA}
-  parent_sha:      ${PARENT_SHA}
-  main_sha:        ${MAIN_SHA}
-  main_null_sha:   ${MAIN_SHA}
-  main_diag_sha:   ${DIAG_RESOLVED_SHA} (--features diag-batch-telemetry)
-  phase_a_schedule: cell-major B=${BLOCKS} x R=${REPS_PER_BLOCK} (seed_base=300; arms: parent, main, main_null)
-  observer_check:  evict_nopressure_p16_everysec (main_diag vs main, R=2, seed_offset=390)
-  phase_b_perf:    same-basename (bins/parent/expanse-kv, bins/main/expanse-kv, bins/main_null/expanse-kv)
-  phase_b_diag:    1 fresh server process/cell, R=${DIAG_REPLICATES}, seed_offset=400+idx, clean SIGTERM NDJSON dump
-  cells:           evict_nopressure_p16_everysec, evict_p16_no, evict_p16_everysec, evict_p1_no, evict_p1_everysec
-  server_cpus:     ${SERVER_CPUS}
-  client_cpus:     ${CLIENT_CPUS}
-  min_free_gib:    ${MIN_FREE_GIB}
-  out_prefix:      ${OUT_PREFIX}
-  analyzer:        python3 scripts/analyze_issue117_diag.py --telemetry-dir ${ART_DIR}/telemetry --snapshots-jsonl ${ART_DIR}/logs/host_snapshots.jsonl --timed-raw-dir ${ART_DIR}/timed_raw --blocks ${BLOCKS} --out-json ${OUT_PREFIX}.json
+  client_sha:       ${CLIENT_SHA}
+  parent_sha:       ${PARENT_SHA}
+  main_sha:         ${MAIN_SHA}
+  main_null_sha:    ${MAIN_SHA} (byte-identical copy of main binary)
+  main_diag_sha:    ${DIAG_RESOLVED_SHA} (--features diag-batch-telemetry, identical RUSTFLAGS)
+  phase_a_schedule: cell-major B=${BLOCKS} x R=${REPS_PER_BLOCK} (seed_base=300; arms: parent, main, main_null; mid snapshot between every arm)
+  observer_check:   evict_nopressure_p16_everysec (main_diag vs main, R=2, seed_offset=390 -> observer_effect/)
+  phase_b_perf:     same-basename (bins/parent/expanse-kv, bins/main/expanse-kv, bins/main_null/expanse-kv)
+  phase_b_diag:     1 fresh server process/cell, R=${DIAG_REPLICATES}, seed_offset=400+idx, clean SIGTERM NDJSON dump + windows.json
+  cells:            evict_nopressure_p16_everysec, evict_p16_no, evict_p16_everysec, evict_p1_no, evict_p1_everysec
+  server_cpus:      ${SERVER_CPUS}
+  client_cpus:      ${CLIENT_CPUS}
+  hygiene_limits:   max_foreign_cpu_pct=${MAX_FOREIGN_CPU_PCT}, min_free_gib=${MIN_FREE_GIB}, max_pre_loadavg_1m=${MAX_PRE_LOADAVG_1M}
+  out_prefix:       ${OUT_PREFIX}
+  analyzer:         python3 scripts/analyze_issue117_diag.py --telemetry-dir ${ART_DIR}/telemetry --snapshots-jsonl ${ART_DIR}/logs/host_snapshots.jsonl --timed-raw-dir ${ART_DIR}/timed_raw --observer-dir ${ART_DIR}/observer_effect --windows-json ${ART_DIR}/telemetry/windows.json --blocks ${BLOCKS} --max-foreign-cpu-pct ${MAX_FOREIGN_CPU_PCT} --min-free-gib ${MIN_FREE_GIB} --max-pre-loadavg-1m ${MAX_PRE_LOADAVG_1M} --out-json ${OUT_PREFIX}.json
 EOF
   exit 0
 fi
@@ -165,7 +169,8 @@ for tool in taskset perf top; do
 done
 
 mkdir -p "$(dirname "$OUT_PREFIX")" \
-  "$ART_DIR/bins" "$ART_DIR/logs" "$ART_DIR/timed_raw" "$ART_DIR/perf" "$ART_DIR/telemetry"
+  "$ART_DIR/bins" "$ART_DIR/logs" "$ART_DIR/timed_raw" "$ART_DIR/observer_effect" \
+  "$ART_DIR/perf" "$ART_DIR/telemetry"
 
 if [[ -z "$AOF_DIR" ]]; then
   AOF_DIR="$ART_DIR/aof"
@@ -203,6 +208,7 @@ payload = {
     "errors": [reason],
     "host_snapshots": None,
     "timed_reanchor": None,
+    "observer_effect": None,
     "cells": {},
     "h3_new": None,
 }
@@ -228,10 +234,18 @@ snapshot_host() {
   top_rc=0
   LC_ALL=C top -bn2 -d 0.2 >"$top_tmp" 2>/dev/null || top_rc=$?
   py_rc=0
-  python3 - "$phase" "$label" "$load_now" "$free_now" "$MIN_FREE_GIB" \
+  python3 - "$phase" "$label" "$load_now" "$free_now" \
+    "$MAX_FOREIGN_CPU_PCT" "$MIN_FREE_GIB" "$MAX_PRE_LOADAVG_1M" \
     "$ignore_pids" "$$" "$ART_DIR/logs/host_snapshots.jsonl" "$top_tmp" "$top_rc" "$CLOCKSOURCE" <<'PY' || py_rc=$?
 import json, math, os, sys, time
-phase, label, load_now, free_now, min_free, ignore_s, self_pid_s, out_path, top_path, top_rc_s, clocksource = sys.argv[1:]
+(
+    phase, label, load_now, free_now,
+    max_foreign_s, min_free_s, max_pre_load_s,
+    ignore_s, self_pid_s, out_path, top_path, top_rc_s, clocksource,
+) = sys.argv[1:]
+max_foreign_limit = float(max_foreign_s)
+min_free_limit = float(min_free_s)
+max_pre_load_limit = float(max_pre_load_s)
 ignore = {int(self_pid_s), os.getpid(), os.getppid()}
 for tok in ignore_s.split(","):
     tok = tok.strip()
@@ -283,9 +297,9 @@ cpu_ok = top_ok and len(sections) >= 3 and parsed_rows > 0 and not parse_error
 max_foreign = (max((x["cpu_pct"] for x in foreign), default=0.0) if cpu_ok else None)
 dirty = (
     (not cpu_ok)
-    or int(free_now) < int(min_free)
-    or (max_foreign is not None and max_foreign > 50.0)
-    or (phase == "pre" and float(load_now) > 8.0)
+    or float(free_now) < min_free_limit
+    or (max_foreign is not None and max_foreign > max_foreign_limit)
+    or (phase == "pre" and float(load_now) > max_pre_load_limit)
 )
 rec = {
     "ts": time.time(),
@@ -304,7 +318,10 @@ if dirty:
     sys.exit(1)
 PY
   rm -f "$top_tmp"
-  return "$py_rc"
+  if [[ "$py_rc" -ne 0 ]]; then
+    ABORT_REASON="dirty host snapshot at ${phase}/${label}"
+    return "$py_rc"
+  fi
 }
 
 build_bin() {
@@ -337,12 +354,16 @@ BIN_MAIN="$ART_DIR/bins/main/expanse-kv"
 BIN_MAIN_NULL="$ART_DIR/bins/main_null/expanse-kv"
 BIN_MAIN_DIAG="$ART_DIR/bins/main_diag/expanse-kv"
 
+# Identical RUSTFLAGS across parent, main, main_null, and main_diag so the
+# observer-effect probe and perf diffs are unconfounded by frame pointers.
+COMMON_SRV_RUSTFLAGS="-C force-frame-pointers=yes"
+
 build_bin "client" "$CLIENT_SHA" "fair_comparative_bench" "$BIN_BENCH" "" ""
-build_bin "parent" "$PARENT_SHA" "expanse-kv" "$BIN_PARENT" "" "-C force-frame-pointers=yes"
-build_bin "main" "$MAIN_SHA" "expanse-kv" "$BIN_MAIN" "" "-C force-frame-pointers=yes"
+build_bin "parent" "$PARENT_SHA" "expanse-kv" "$BIN_PARENT" "" "$COMMON_SRV_RUSTFLAGS"
+build_bin "main" "$MAIN_SHA" "expanse-kv" "$BIN_MAIN" "" "$COMMON_SRV_RUSTFLAGS"
 mkdir -p "$(dirname "$BIN_MAIN_NULL")"
 cp "$BIN_MAIN" "$BIN_MAIN_NULL"
-build_bin "main_diag" "$DIAG_RESOLVED_SHA" "expanse-kv" "$BIN_MAIN_DIAG" "--features diag-batch-telemetry" ""
+build_bin "main_diag" "$DIAG_RESOLVED_SHA" "expanse-kv" "$BIN_MAIN_DIAG" "--features diag-batch-telemetry" "$COMMON_SRV_RUSTFLAGS"
 
 server_bin_for_arm() {
   case "$1" in
@@ -370,6 +391,8 @@ wait_ready() {
 }
 
 stop_server_sigterm() {
+  local arm_label="${1:-unknown}"
+  local srv_rc=0
   if [[ -n "$SERVER_PID" ]]; then
     kill -TERM "$SERVER_PID" 2>/dev/null || true
     for _ in $(seq 1 150); do
@@ -379,10 +402,21 @@ stop_server_sigterm() {
       sleep 0.1
     done
     if kill -0 "$SERVER_PID" 2>/dev/null; then
+      echo "WARNING: server (${arm_label}, pid=${SERVER_PID}) did not exit on SIGTERM; escalating to SIGKILL" >&2
+      echo "${arm_label}" >>"$ART_DIR/logs/sigkill_fallbacks.txt"
       kill -KILL "$SERVER_PID" 2>/dev/null || true
+      wait "$SERVER_PID" 2>/dev/null || true
+      SERVER_PID=""
+      ABORT_REASON="server (${arm_label}) required SIGKILL fallback after SIGTERM"
+      return 1
     fi
-    wait "$SERVER_PID" 2>/dev/null || true
+    wait "$SERVER_PID" || srv_rc=$?
     SERVER_PID=""
+    if [[ "$srv_rc" -ne 0 ]]; then
+      ABORT_REASON="server (${arm_label}) exited non-zero (${srv_rc}) on SIGTERM"
+      echo "ERROR: ${ABORT_REASON}" >&2
+      return 1
+    fi
   fi
 }
 
@@ -407,9 +441,11 @@ run_client() {
     --seed-offset "$seed_offset" >"$out_json" 2>"$cli_err"
 }
 
-snapshot_host "pre" "campaign_start" || true
+# Stop campaign immediately on any dirty snapshot (no `|| true`).
+snapshot_host "pre" "campaign_start"
 
-# Phase A: Timed cell-major re-anchor (parent, main, main_null).
+# Phase A: Timed cell-major re-anchor (parent, main, main_null) with mid
+# host snapshots between every arm within each block.
 for spec in "${CELLS[@]}"; do
   IFS='|' read -r cell_name pipeline fsync_mode ops maxmemory <<<"$spec"
   for ((b = 0; b < BLOCKS; b++)); do
@@ -427,14 +463,14 @@ for spec in "${CELLS[@]}"; do
       run_client "$pipeline" "$ops" "$REPS_PER_BLOCK" "$seed_offset" \
         "$ART_DIR/timed_raw/${arm}/block_${b}/${cell_name}.json" \
         "$ART_DIR/logs/timed_cli_${arm}_b${b}_${cell_name}.err"
-      stop_server_sigterm
+      stop_server_sigterm "timed_${arm}_b${b}_${cell_name}"
       rm -f "$aof_path"
+      snapshot_host "mid" "timed_${arm}_b${b}_${cell_name}"
     done
-    snapshot_host "mid" "timed_${cell_name}_b${b}" || true
   done
 done
 
-# Observer-effect sanity check: main_diag vs main on evict_nopressure_p16_everysec.
+# Unconfounded observer-effect sanity check (main_diag vs main, identical RUSTFLAGS).
 for arm in main main_diag; do
   aof_path="${AOF_DIR}/obs_${arm}.aof"
   rm -f "$aof_path"
@@ -448,10 +484,11 @@ for arm in main main_diag; do
   SERVER_PID=$!
   wait_ready "$PORT" "$SERVER_PID"
   run_client 16 "$OPS_NOPRESSURE_P16" 2 390 \
-    "$ART_DIR/logs/obs_cli_${arm}.json" \
+    "$ART_DIR/observer_effect/${arm}.json" \
     "$ART_DIR/logs/obs_cli_${arm}.err"
-  stop_server_sigterm
+  stop_server_sigterm "observer_${arm}"
   rm -f "$aof_path"
+  snapshot_host "mid" "observer_${arm}"
 done
 
 # Phase B.1: Untimed same-basename perf record + perf diff.
@@ -475,8 +512,9 @@ for spec in "${PROF_CELLS[@]}"; do
       "$ART_DIR/logs/perf_cli_${arm}_${cell_name}.err"
     kill -INT "$perf_pid" 2>/dev/null || true
     wait "$perf_pid" 2>/dev/null || true
-    stop_server_sigterm
+    stop_server_sigterm "perf_${arm}_${cell_name}"
     rm -f "$aof_path"
+    snapshot_host "mid" "perf_${arm}_${cell_name}"
   done
   perf diff "$ART_DIR/perf/parent_${cell_name}.perf.data" "$ART_DIR/perf/main_${cell_name}.perf.data" \
     >"$ART_DIR/perf/diff_parent_vs_main_${cell_name}.txt"
@@ -488,7 +526,10 @@ for spec in "${PROF_CELLS[@]}"; do
     --diff-file "$ART_DIR/perf/diff_main_null_${cell_name}.txt" --binary-name "expanse-kv" >/dev/null
 done
 
-# Phase B.2: Untimed per-batch telemetry (1 fresh main_diag server process per cell).
+# Phase B.2: Untimed per-batch telemetry (1 fresh main_diag server process per
+# cell), recording client unix-ns windows into windows.json.
+WINDOWS_JSON="$ART_DIR/telemetry/windows.json"
+echo "{}" >"$WINDOWS_JSON"
 cell_idx=0
 for spec in "${CELLS[@]}"; do
   IFS='|' read -r cell_name pipeline fsync_mode ops maxmemory <<<"$spec"
@@ -502,27 +543,44 @@ for spec in "${CELLS[@]}"; do
     >"$ART_DIR/logs/diag_srv_${cell_name}.log" 2>&1 &
   SERVER_PID=$!
   wait_ready "$PORT" "$SERVER_PID"
+  win_start_unix_ns="$(python3 -c 'import time; print(time.time_ns())')"
   run_client "$pipeline" "$ops" "$DIAG_REPLICATES" "$((400 + cell_idx))" \
     "$ART_DIR/telemetry/cli_${cell_name}.json" \
     "$ART_DIR/logs/diag_cli_${cell_name}.err"
-  stop_server_sigterm
+  win_end_unix_ns="$(python3 -c 'import time; print(time.time_ns())')"
+  python3 - "$WINDOWS_JSON" "$cell_name" "$win_start_unix_ns" "$win_end_unix_ns" <<'PY'
+import json, pathlib, sys
+p = pathlib.Path(sys.argv[1])
+data = json.loads(p.read_text(encoding="utf-8"))
+data[sys.argv[2]] = {
+    "start_unix_ns": int(sys.argv[3]),
+    "end_unix_ns": int(sys.argv[4]),
+}
+p.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+PY
+  stop_server_sigterm "diag_${cell_name}"
   rm -f "$aof_path"
   if [[ ! -s "$ndjson_path" ]]; then
     ABORT_REASON="telemetry NDJSON missing or empty after clean SIGTERM: ${ndjson_path}"
     echo "ERROR: ${ABORT_REASON}" >&2
     exit 1
   fi
-  snapshot_host "mid" "diag_${cell_name}" || true
+  snapshot_host "mid" "diag_${cell_name}"
   cell_idx=$((cell_idx + 1))
 done
 
-snapshot_host "post" "campaign_end" || true
+snapshot_host "post" "campaign_end"
 
 analyzer_args=(
   --telemetry-dir "$ART_DIR/telemetry"
   --snapshots-jsonl "$ART_DIR/logs/host_snapshots.jsonl"
   --timed-raw-dir "$ART_DIR/timed_raw"
+  --observer-dir "$ART_DIR/observer_effect"
+  --windows-json "$WINDOWS_JSON"
   --blocks "$BLOCKS"
+  --max-foreign-cpu-pct "$MAX_FOREIGN_CPU_PCT"
+  --min-free-gib "$MIN_FREE_GIB"
+  --max-pre-loadavg-1m "$MAX_PRE_LOADAVG_1M"
   --out-json "${OUT_PREFIX}.json"
 )
 [[ "$SCRATCH" -eq 1 ]] && analyzer_args+=(--scratch)

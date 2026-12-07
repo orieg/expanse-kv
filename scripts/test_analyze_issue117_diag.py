@@ -174,13 +174,26 @@ class TestAnalyzeIssue117Diag(unittest.TestCase):
                         p = rdir / arm / f"block_{b}" / f"{cell}.json"
                         p.parent.mkdir(parents=True, exist_ok=True)
                         p.write_text(
-                            json.dumps({"qps_mean": qps + b * 100.0, "p99_us_mean": p99, "error_replies": 0}),
+                            json.dumps(
+                                {
+                                    "replicates_qps": [qps + b * 100.0, qps + b * 100.0 + 50.0, qps + b * 100.0 - 50.0],
+                                    "batch_p99_us_mean": p99,
+                                    "error_replies": 0,
+                                }
+                            ),
                             encoding="utf-8",
                         )
 
             snaps = root / "snapshots.jsonl"
             snaps.write_text(
-                json.dumps({"phase": "pre", "max_foreign_cpu_pct": 2.0, "free_gib": 70.0, "loadavg_1m": 0.5, "dirty": False}) + "\n",
+                "\n".join(
+                    [
+                        json.dumps({"phase": "pre", "max_foreign_cpu_pct": 2.0, "free_gib": 70.0, "loadavg_1m": 0.5, "dirty": False}),
+                        json.dumps({"phase": "mid", "max_foreign_cpu_pct": 3.0, "free_gib": 70.0, "loadavg_1m": 4.2, "dirty": False}),
+                        json.dumps({"phase": "post", "max_foreign_cpu_pct": 1.5, "free_gib": 70.0, "loadavg_1m": 1.1, "dirty": False}),
+                    ]
+                )
+                + "\n",
                 encoding="utf-8",
             )
             out_json = root / "out.json"
@@ -223,6 +236,238 @@ class TestAnalyzeIssue117Diag(unittest.TestCase):
             self.assertEqual(data_dirty["cells"], {})
             self.assertIsNone(data_dirty["h3_new"])
             self.assertIsNone(data_dirty["timed_reanchor"])
+
+    def test_h2a_rejects_zero_slow_path_and_overlap_without_wait(self) -> None:
+        """Round 2 BLOCKER #1 fail-before/pass-after regression tests:
+        (i) zero slow-path batches anywhere + 98% tx_gate_read_wait tail must
+            NOT classify as CONSISTENT_WITH_H2A (failed on 73db09d).
+        (ii) tail with 0 read/write wait co-timed with one 100 ms slow-path
+            batch must NOT classify as CONSISTENT_WITH_H2A (failed on 73db09d).
+        """
+        recs_i = [
+            _make_batch(
+                10_000_000 if i >= 990 else 100_000,
+                start_ns=i * 200_000,
+                worker_id=i % 4,
+                conn_id=i % 8,
+                slow_path_hits=0,
+                tx_read_ns=int(0.98 * 10_000_000) if i >= 990 else 0,
+            )
+            for i in range(1000)
+        ]
+        s_i = mod.summarize_batches(recs_i, is_evict_cell=True)
+        self.assertEqual(s_i["h2a_verdict"], "INCONCLUSIVE")
+
+        recs_ii = [
+            _make_batch(
+                10_000_000 if i >= 990 else 100_000,
+                start_ns=(500_000_000 + (i - 990) * 1_000_000) if i >= 990 else (i * 200_000),
+                worker_id=i % 4,
+                conn_id=i % 8,
+                slow_path_hits=0,
+                tx_read_ns=0,
+                tx_write_ns=0,
+            )
+            for i in range(999)
+        ]
+        recs_ii.append(
+            _make_batch(
+                100_000_000,
+                start_ns=500_000_000,
+                worker_id=0,
+                conn_id=99,
+                slow_path_hits=1,
+                tx_read_ns=0,
+                tx_write_ns=0,
+            )
+        )
+        s_ii = mod.summarize_batches(recs_ii, is_evict_cell=True)
+        self.assertEqual(s_ii["h2a_verdict"], "INCONCLUSIVE")
+
+    def test_paired_block_t_ci95_pinned_reference(self) -> None:
+        # Reference values for [0.90, 0.92, 0.88, 0.90] (n=4, df=3):
+        # mean = 0.90, sample sd = sqrt(0.0008 / 3) = 0.01632993161855452,
+        # se = sd / 2 = 0.00816496580927726,
+        # scipy.stats.t.ppf(0.975, df=3) = 3.182446305284263,
+        # half = 0.02598456556404462 -> [0.8740154344, 0.9259845656].
+        res = mod.paired_block_t_ci95([0.90, 0.92, 0.88, 0.90])
+        self.assertAlmostEqual(res["point"], 0.90, places=9)
+        self.assertAlmostEqual(res["ci95"][0], 0.8740154344, places=6)
+        self.assertAlmostEqual(res["ci95"][1], 0.9259845656, places=6)
+
+    def test_h3_new_consistent_and_falsified(self) -> None:
+        # Observed slowdown: point = 0.90 -> slowdown_frac = 1/0.9 - 1 = 0.111111,
+        # 25% threshold = 0.027778.
+        timed_np = {"main_over_parent": {"point": 0.90, "ci95": [0.88, 0.92]}}
+        high_wait = mod.summarize_batches(
+            [_make_batch(100_000, start_ns=i * 100_000, buf_ns=1_000, cond_ns=2_000, io_ns=1_000) for i in range(100)],
+            is_evict_cell=False,
+        )
+        h3_ok = mod.classify_h3_new(high_wait, timed_np)
+        self.assertEqual(h3_ok["verdict"], "CONSISTENT_WITH_H3_NEW")
+
+        low_wait = mod.summarize_batches(
+            [_make_batch(100_000, start_ns=i * 100_000, buf_ns=500, cond_ns=500, io_ns=500) for i in range(100)],
+            is_evict_cell=False,
+        )
+        h3_false = mod.classify_h3_new(low_wait, timed_np)
+        self.assertEqual(h3_false["verdict"], "FALSIFIED")
+
+    def test_invalid_null_missing_timed_raw_missing_phase_written_mismatch_and_windows_observer(
+        self,
+    ) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            tdir = root / "telemetry"
+            rdir = root / "timed_raw"
+            odir = root / "observer_effect"
+            tdir.mkdir()
+            odir.mkdir()
+
+            epoch_unix_ns = 1_700_000_000_000_000_000
+            windows_data: dict[str, dict[str, int]] = {}
+            for cell in mod.ALL_CELLS:
+                # 5 early warmup records (start_ns 0..40_000) + 100 in-window records (1_000_000..)
+                rows = [_make_batch(10_000, start_ns=i * 10_000) for i in range(5)]
+                rows += [_make_batch(20_000, start_ns=1_000_000 + i * 30_000, buf_ns=1_000, io_ns=1_000) for i in range(100)]
+                p_nd = tdir / f"{cell}.ndjson"
+                lines = [json.dumps(r) for r in rows]
+                lines.append(
+                    json.dumps(
+                        {
+                            "_meta": True,
+                            "written_records": len(rows),
+                            "dropped_records": 0,
+                            "epoch_unix_ns": epoch_unix_ns,
+                        }
+                    )
+                )
+                p_nd.write_text("\n".join(lines) + "\n", encoding="utf-8")
+                windows_data[cell] = {
+                    "start_unix_ns": epoch_unix_ns + 1_000_000,
+                    "end_unix_ns": epoch_unix_ns + 10_000_000,
+                }
+                for arm, qps, p99 in (("main", 500_000.0, 1200.0), ("main_null", 501_000.0, 1205.0), ("parent", 505_000.0, 1180.0)):
+                    for b in range(4):
+                        p = rdir / arm / f"block_{b}" / f"{cell}.json"
+                        p.parent.mkdir(parents=True, exist_ok=True)
+                        p.write_text(
+                            json.dumps(
+                                {
+                                    "replicates_qps": [qps + b * 100.0, qps + b * 100.0 + 50.0],
+                                    "batch_p99_us_mean": p99,
+                                    "error_replies": 0,
+                                }
+                            ),
+                            encoding="utf-8",
+                        )
+
+            (odir / "main.json").write_text(
+                json.dumps({"replicates_qps": [500_000.0, 502_000.0], "batch_p99_us_mean": 1200.0, "error_replies": 0}),
+                encoding="utf-8",
+            )
+            (odir / "main_diag.json").write_text(
+                json.dumps({"replicates_qps": [495_000.0, 497_000.0], "batch_p99_us_mean": 1210.0, "error_replies": 0}),
+                encoding="utf-8",
+            )
+            w_path = root / "windows.json"
+            w_path.write_text(json.dumps(windows_data), encoding="utf-8")
+
+            snaps = root / "snapshots.jsonl"
+            snaps.write_text(
+                "\n".join(
+                    [
+                        json.dumps({"phase": "pre", "max_foreign_cpu_pct": 1.0, "free_gib": 70.0, "loadavg_1m": 0.5, "dirty": False}),
+                        json.dumps({"phase": "mid", "max_foreign_cpu_pct": 2.0, "free_gib": 70.0, "loadavg_1m": 5.0, "dirty": False}),
+                        json.dumps({"phase": "post", "max_foreign_cpu_pct": 1.0, "free_gib": 70.0, "loadavg_1m": 1.0, "dirty": False}),
+                    ]
+                )
+                + "\n",
+                encoding="utf-8",
+            )
+            out_json = root / "out.json"
+
+            # Valid COMPLETE run with unix windows + observer_effect.
+            rc_ok = mod.main(
+                [
+                    "--telemetry-dir", str(tdir),
+                    "--snapshots-jsonl", str(snaps),
+                    "--timed-raw-dir", str(rdir),
+                    "--observer-dir", str(odir),
+                    "--windows-json", str(w_path),
+                    "--blocks", "4",
+                    "--out-json", str(out_json),
+                    "--min-batches", "100",
+                ]
+            )
+            self.assertEqual(rc_ok, 0)
+            data_ok = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data_ok["status"], "COMPLETE")
+            self.assertEqual(data_ok["cells"][mod.NOPRESSURE_CELL]["load_stats"]["filtered_outside_window_batches"], 5)
+            self.assertAlmostEqual(data_ok["observer_effect"]["qps_ratio_diag_over_main"], 496_000.0 / 501_000.0, places=6)
+
+            # Non-scratch without --timed-raw-dir -> UNRUN.
+            rc_no_timed = mod.main(
+                [
+                    "--telemetry-dir", str(tdir),
+                    "--snapshots-jsonl", str(snaps),
+                    "--out-json", str(out_json),
+                    "--min-batches", "100",
+                ]
+            )
+            self.assertEqual(rc_no_timed, 1)
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["status"], "UNRUN")
+
+            # Missing mid/post snapshot phase -> UNRUN.
+            snaps_only_pre = root / "snapshots_pre.jsonl"
+            snaps_only_pre.write_text(
+                json.dumps({"phase": "pre", "max_foreign_cpu_pct": 1.0, "free_gib": 70.0, "loadavg_1m": 0.5, "dirty": False}) + "\n",
+                encoding="utf-8",
+            )
+            rc_missing_phase = mod.main(
+                [
+                    "--telemetry-dir", str(tdir),
+                    "--snapshots-jsonl", str(snaps_only_pre),
+                    "--timed-raw-dir", str(rdir),
+                    "--blocks", "4",
+                    "--out-json", str(out_json),
+                    "--min-batches", "100",
+                ]
+            )
+            self.assertEqual(rc_missing_phase, 1)
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["status"], "UNRUN")
+
+            # INVALID_NULL (main_null/main = 1.15 > 1.04) -> UNRUN.
+            for b in range(4):
+                p = rdir / "main_null" / f"block_{b}" / f"{mod.NOPRESSURE_CELL}.json"
+                p.write_text(
+                    json.dumps({"replicates_qps": [575_000.0, 576_000.0], "batch_p99_us_mean": 1200.0, "error_replies": 0}),
+                    encoding="utf-8",
+                )
+            rc_invalid_null = mod.main(
+                [
+                    "--telemetry-dir", str(tdir),
+                    "--snapshots-jsonl", str(snaps),
+                    "--timed-raw-dir", str(rdir),
+                    "--blocks", "4",
+                    "--out-json", str(out_json),
+                    "--min-batches", "100",
+                ]
+            )
+            self.assertEqual(rc_invalid_null, 1)
+            data_inv = json.loads(out_json.read_text(encoding="utf-8"))
+            self.assertEqual(data_inv["status"], "UNRUN")
+            self.assertEqual(data_inv["cells"], {})
+
+            # _meta.written_records mismatch -> ValueError.
+            bad_wr = root / "bad_wr.ndjson"
+            bad_wr.write_text(
+                json.dumps(_make_batch(10_000)) + "\n"
+                + json.dumps({"_meta": True, "written_records": 99, "dropped_records": 0}) + "\n",
+                encoding="utf-8",
+            )
+            with self.assertRaises(ValueError):
+                mod.load_ndjson_batches(bad_wr, min_batches=1)
 
 
 if __name__ == "__main__":

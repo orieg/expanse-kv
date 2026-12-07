@@ -58,12 +58,12 @@ mod imp {
     use std::path::Path;
     use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
-    use std::time::Instant;
+    use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
     const DEFAULT_PER_THREAD_CAP: usize = 1_000_000;
     const INITIAL_PER_THREAD_RESERVE: usize = 65_536;
 
-    static PROCESS_EPOCH: OnceLock<Instant> = OnceLock::new();
+    static PROCESS_EPOCH: OnceLock<(Instant, u64)> = OnceLock::new();
     static COLLECTED: OnceLock<Mutex<Vec<BatchRecord>>> = OnceLock::new();
     static DROPPED_RECORDS: AtomicU64 = AtomicU64::new(0);
 
@@ -92,8 +92,19 @@ mod imp {
     }
 
     #[inline]
+    fn process_epoch() -> &'static (Instant, u64) {
+        PROCESS_EPOCH.get_or_init(|| {
+            let now = Instant::now();
+            let unix_ns = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
+            (now, unix_ns)
+        })
+    }
+
+    #[inline]
     fn now_ns() -> u64 {
-        let epoch = PROCESS_EPOCH.get_or_init(Instant::now);
+        let (epoch, _) = *process_epoch();
         u64::try_from(epoch.elapsed().as_nanos()).unwrap_or(u64::MAX)
     }
 
@@ -260,11 +271,13 @@ mod imp {
             )
             .map_err(|e| format!("failed to write telemetry record: {e}"))?;
         }
+        let (_, epoch_unix_ns) = *process_epoch();
         writeln!(
             w,
-            "{{\"_meta\":true,\"written_records\":{},\"dropped_records\":{}}}",
+            "{{\"_meta\":true,\"written_records\":{},\"dropped_records\":{},\"epoch_unix_ns\":{}}}",
             records.len(),
             dropped,
+            epoch_unix_ns,
         )
         .map_err(|e| format!("failed to write telemetry meta line: {e}"))?;
         w.flush()

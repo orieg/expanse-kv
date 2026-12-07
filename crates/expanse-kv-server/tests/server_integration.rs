@@ -2767,7 +2767,10 @@ fn tls_finalize_batch_aof_survives_sigkill() {
 
 /// End-to-end test of `server.rs` `begin_batch`/`end_batch`, worker-thread
 /// flush, and `EXPANSE_BATCH_TELEMETRY_PATH` NDJSON dump on clean `SIGTERM`
-/// shutdown (`#117`, active only under `--features diag-batch-telemetry`).
+/// End-to-end TCP server test verifying `EXPANSE_BATCH_TELEMETRY_PATH` dumps
+/// valid per-batch NDJSON records plus `_meta` (with `epoch_unix_ns`) on clean
+/// `SIGTERM` shutdown (`#117`, active only under `--features diag-batch-telemetry`).
+/// Note: covers TCP connections only (not TLS).
 #[cfg(all(unix, feature = "diag-batch-telemetry"))]
 #[test]
 fn diag_batch_telemetry_server_e2e_dumps_ndjson_on_shutdown() {
@@ -2874,6 +2877,11 @@ fn diag_batch_telemetry_server_e2e_dumps_ndjson_on_shutdown() {
         "missing _meta line: {meta}"
     );
     assert_eq!(parse_u64(meta, "dropped_records"), 0);
+    assert_eq!(parse_u64(meta, "written_records"), (lines.len() - 1) as u64);
+    assert!(
+        parse_u64(meta, "epoch_unix_ns") > 0,
+        "expected non-zero epoch_unix_ns in _meta: {meta}"
+    );
     let mut total_cmds = 0u64;
     for rec in &lines[..lines.len() - 1] {
         let dur = parse_u64(rec, "duration_ns");

@@ -152,18 +152,19 @@ def overlaps_any(start: int, end: int, merged_starts: list[int], merged_ends: li
 def load_ndjson_batches(
     path: pathlib.Path,
     min_batches: int,
-    window: tuple[int, int] | None = None,
+    window: dict[str, int] | tuple[int, int] | None = None,
 ) -> tuple[list[dict[str, int]], dict[str, int]]:
-    """Loads NDJSON telemetry, enforcing _meta dropped_records == 0, duration_ns
-    == end_ns - start_ns, cmds > 0 filtering, and optional [start_ns, end_ns]
-    timed-window filtering."""
+    """Loads per-batch NDJSON records, validates _meta (written_records,
+    dropped_records == 0, epoch_unix_ns) and duration_ns == end_ns - start_ns,
+    filters cmds > 0 and optional measurement window, and fails loud if
+    fewer than min_batches remain."""
     if not path.is_file():
         raise ValueError(f"missing telemetry file: {path}")
-    records: list[dict[str, int]] = []
+    raw_records: list[dict[str, int]] = []
     meta_seen = False
+    written_records = 0
     dropped_records = 0
-    filtered_zero_cmd = 0
-    filtered_outside_window = 0
+    epoch_unix_ns: int | None = None
 
     with path.open("r", encoding="utf-8") as fh:
         for lineno, raw in enumerate(fh, start=1):
@@ -181,7 +182,16 @@ def load_ndjson_batches(
                 dr = obj.get("dropped_records")
                 if not isinstance(dr, int) or isinstance(dr, bool) or dr < 0:
                     raise ValueError(f"{path}:{lineno}: invalid _meta.dropped_records: {dr!r}")
+                wr = obj.get("written_records")
+                if not isinstance(wr, int) or isinstance(wr, bool) or wr < 0:
+                    raise ValueError(f"{path}:{lineno}: invalid _meta.written_records: {wr!r}")
+                ep = obj.get("epoch_unix_ns")
+                if ep is not None:
+                    if not isinstance(ep, int) or isinstance(ep, bool) or ep < 0:
+                        raise ValueError(f"{path}:{lineno}: invalid _meta.epoch_unix_ns: {ep!r}")
+                    epoch_unix_ns = ep
                 dropped_records += dr
+                written_records += wr
                 continue
 
             rec: dict[str, int] = {}
@@ -202,27 +212,55 @@ def load_ndjson_batches(
                 raise ValueError(
                     f"{path}:{lineno}: duration_ns ({rec['duration_ns']}) != end_ns - start_ns ({rec['end_ns'] - rec['start_ns']})"
                 )
-            if rec["cmds"] == 0:
-                filtered_zero_cmd += 1
-                continue
-            if window is not None:
-                w_start, w_end = window
-                if rec["end_ns"] < w_start or rec["start_ns"] > w_end:
-                    filtered_outside_window += 1
-                    continue
-            records.append(rec)
+            raw_records.append(rec)
 
     if not meta_seen:
         raise ValueError(f"{path}: missing trailing _meta line (truncated or non-telemetry file)")
+    if len(raw_records) != written_records:
+        raise ValueError(
+            f"{path}: _meta.written_records ({written_records}) != parsed record lines ({len(raw_records)})"
+        )
     if dropped_records > 0:
         raise ValueError(
             f"{path}: telemetry cap overflow — {dropped_records} records dropped (fail loud -> UNRUN)"
         )
+
+    rel_window: tuple[int, int] | None = None
+    if window is not None:
+        if isinstance(window, tuple):
+            rel_window = window
+        elif "start_unix_ns" in window and "end_unix_ns" in window:
+            if epoch_unix_ns is None or epoch_unix_ns == 0:
+                raise ValueError(
+                    f"{path}: unix-time window supplied but _meta.epoch_unix_ns is missing/zero"
+                )
+            rel_window = (
+                max(0, int(window["start_unix_ns"]) - epoch_unix_ns),
+                max(0, int(window["end_unix_ns"]) - epoch_unix_ns),
+            )
+        else:
+            rel_window = (int(window["start_ns"]), int(window["end_ns"]))
+
+    records: list[dict[str, int]] = []
+    filtered_zero_cmd = 0
+    filtered_outside_window = 0
+    for rec in raw_records:
+        if rec["cmds"] == 0:
+            filtered_zero_cmd += 1
+            continue
+        if rel_window is not None:
+            w_start, w_end = rel_window
+            if rec["end_ns"] < w_start or rec["start_ns"] > w_end:
+                filtered_outside_window += 1
+                continue
+        records.append(rec)
+
     if len(records) < min_batches:
         raise ValueError(
             f"{path}: only {len(records)} eligible batches (cmds>0 in window) recorded (minimum required: {min_batches})"
         )
     stats = {
+        "written_records": written_records,
         "dropped_records": dropped_records,
         "filtered_zero_cmd_batches": filtered_zero_cmd,
         "filtered_outside_window_batches": filtered_outside_window,
@@ -266,6 +304,24 @@ def summarize_batches(
         )
         return wilson_ci95(k, len(subset))
 
+    def overlap_with_wait_stats(subset: list[dict[str, int]]) -> dict[str, Any]:
+        k = 0
+        for r in subset:
+            in_overlap = r["slow_path_hits"] > 0 or overlaps_any(
+                r["start_ns"], r["end_ns"], merged_starts, merged_ends
+            )
+            if not in_overlap:
+                continue
+            dur = r["duration_ns"]
+            tx_wait_share = (
+                (r["tx_gate_read_wait_ns"] + r["tx_gate_write_wait_ns"]) / dur
+                if dur > 0
+                else 0.0
+            )
+            if tx_wait_share >= 0.05:
+                k += 1
+        return wilson_ci95(k, len(subset))
+
     def wait_shares(subset: list[dict[str, int]]) -> dict[str, dict[str, float]]:
         out: dict[str, dict[str, float]] = {}
         for key in WAIT_FIELDS:
@@ -304,6 +360,8 @@ def summarize_batches(
     all_slow = share_stats(sorted_recs, "slow_path_hits")
     p99_overlap = overlap_stats(p99_tail)
     all_overlap = overlap_stats(sorted_recs)
+    p99_overlap_wait = overlap_with_wait_stats(p99_tail)
+    all_overlap_wait = overlap_with_wait_stats(sorted_recs)
     p99_conc = share_stats(p99_tail, "evict_concurrent_steps")
     all_conc = share_stats(sorted_recs, "evict_concurrent_steps")
     p99_skip = share_stats(p99_tail, "skipped_aof_tickets")
@@ -315,14 +373,25 @@ def summarize_batches(
     h2a_verdict: str | None = None
     h2b_verdict: str | None = None
     if is_evict_cell:
+        has_slow_path = len(slow_intervals) > 0
         tx_w_med = p99_waits["tx_gate_write_wait_ns"]["median_share"]
         tx_r_med = p99_waits["tx_gate_read_wait_ns"]["median_share"]
+        # Exact H2a rule matched verbatim to prereg §4:
+        # CONSISTENT requires slow_path_hits > 0 in the run AND wait evidence
+        # (tx_gate_read_wait_ns + tx_gate_write_wait_ns >= 5% of duration_ns)
+        # in the overlapping tail batches; overlap without wait is not evidence.
         if p99_overlap["ci95"][1] < 0.05 and tx_w_med < 0.05 and tx_r_med < 0.05:
             h2a_verdict = "FALSIFIED"
-        elif (
-            p99_overlap["ci95"][0] > all_overlap["ci95"][1]
-            and p99_overlap["ci95"][0] >= 0.10
-        ) or (tx_r_med >= 0.25 and (p99_overlap["ci95"][0] >= 0.05 or tx_r_med >= 0.50)):
+        elif has_slow_path and (
+            (
+                p99_overlap_wait["ci95"][0] > all_overlap_wait["ci95"][1]
+                and p99_overlap_wait["ci95"][0] >= 0.10
+            )
+            or (
+                (tx_r_med >= 0.10 or tx_w_med >= 0.10)
+                and p99_overlap_wait["ci95"][0] >= 0.05
+            )
+        ):
             h2a_verdict = "CONSISTENT_WITH_H2A"
         else:
             h2a_verdict = "INCONCLUSIVE"
@@ -356,6 +425,8 @@ def summarize_batches(
         "all_slow_path_share": all_slow,
         "p99_slow_path_overlap_share": p99_overlap,
         "all_slow_path_overlap_share": all_overlap,
+        "p99_slow_path_overlap_with_wait_share": p99_overlap_wait,
+        "all_slow_path_overlap_with_wait_share": all_overlap_wait,
         "p99_concurrent_evict_share": p99_conc,
         "all_concurrent_evict_share": all_conc,
         "p99_skipped_ticket_share": p99_skip,
@@ -480,19 +551,40 @@ def classify_h3_new(
     }
 
 
+def analyze_observer_effect(obs_dir: pathlib.Path) -> dict[str, Any]:
+    """Descriptive observer-effect comparison (main_diag vs main, built with
+    identical RUSTFLAGS, no pass/fail threshold)."""
+    m_qps, m_p99 = _extract_qps_and_p99(obs_dir / "main.json")
+    d_qps, d_p99 = _extract_qps_and_p99(obs_dir / "main_diag.json")
+    return {
+        "cell": NOPRESSURE_CELL,
+        "main_qps_mean": m_qps,
+        "main_diag_qps_mean": d_qps,
+        "qps_ratio_diag_over_main": d_qps / m_qps,
+        "main_p99_us_mean": m_p99,
+        "main_diag_p99_us_mean": d_p99,
+        "p99_ratio_diag_over_main": (d_p99 / m_p99) if m_p99 > 0.0 else None,
+        "note": "descriptive observer-effect check (identical RUSTFLAGS); no pre-registered pass/fail threshold",
+    }
+
+
 def check_host_snapshots(
     path: pathlib.Path,
     max_foreign_cpu_pct: float,
     min_free_gib: float,
     max_pre_loadavg_1m: float = 8.0,
 ) -> dict[str, Any]:
-    """Strict §8.11 host-snapshot validation: missing or non-numeric fields
-    fail closed (dirty/UNRUN); checks foreign CPU, free disk, and pre-run loadavg."""
+    """Strict §8.11 host-snapshot validation: requires pre, mid, and post
+    phases; missing or non-numeric fields fail closed (dirty/UNRUN). Checks
+    foreign CPU and free disk on every snapshot and loadavg_1m on idle pre
+    snapshots (mid/post follow active 16-vCPU runs where EWMA
+    loadavg reflects the just-finished benchmark rather than foreign load)."""
     if not path.is_file():
         raise ValueError(f"missing host snapshots file: {path}")
     count = 0
     dirty = 0
     max_load = 0.0
+    phases_seen: set[str] = set()
     violations: list[str] = []
     with path.open("r", encoding="utf-8") as fh:
         for lineno, raw in enumerate(fh, start=1):
@@ -511,6 +603,8 @@ def check_host_snapshots(
             load_1m = snap.get("loadavg_1m")
             dirty_flag = snap.get("dirty")
             phase = snap.get("phase", "")
+            if isinstance(phase, str) and phase:
+                phases_seen.add(phase)
 
             is_dirty = False
             if (
@@ -563,10 +657,15 @@ def check_host_snapshots(
                 dirty += 1
     if count == 0:
         raise ValueError(f"empty host snapshots file: {path}")
+    missing_phases = sorted({"pre", "mid", "post"} - phases_seen)
+    if missing_phases:
+        violations.append(f"missing required snapshot phase(s): {missing_phases}")
     return {
-        "ok": dirty == 0,
+        "ok": dirty == 0 and not missing_phases,
         "count": count,
         "dirty_count": dirty,
+        "phases_seen": sorted(phases_seen),
+        "missing_phases": missing_phases,
         "max_loadavg_1m": max_load,
         "violations": violations,
     }
@@ -578,6 +677,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--snapshots-jsonl", required=True, type=pathlib.Path)
     parser.add_argument("--out-json", required=True, type=pathlib.Path)
     parser.add_argument("--timed-raw-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--observer-dir", type=pathlib.Path, default=None)
     parser.add_argument("--blocks", type=int, default=4)
     parser.add_argument("--windows-json", type=pathlib.Path, default=None)
     parser.add_argument("--min-batches", type=int, default=1000)
@@ -590,6 +690,7 @@ def main(argv: list[str] | None = None) -> int:
     errors: list[str] = []
     snaps: dict[str, Any] | None = None
     timed_reanchor: dict[str, Any] | None = None
+    observer_effect: dict[str, Any] | None = None
     cells: dict[str, Any] = {}
     h3_new: dict[str, Any] | None = None
 
@@ -602,14 +703,19 @@ def main(argv: list[str] | None = None) -> int:
         )
         if not snaps["ok"]:
             errors.append(
-                f"dirty host snapshots detected ({snaps['dirty_count']}/{snaps['count']})"
+                f"invalid/dirty host snapshots ({snaps['dirty_count']}/{snaps['count']}, missing_phases={snaps['missing_phases']})"
             )
 
-        windows: dict[str, tuple[int, int]] = {}
+        if not args.scratch and args.timed_raw_dir is None:
+            errors.append(
+                "--timed-raw-dir is required for non-scratch runs (cannot return COMPLETE without Phase A null-control verification)"
+            )
+
+        windows: dict[str, dict[str, int]] = {}
         if args.windows_json is not None:
             w_raw = json.loads(args.windows_json.read_text(encoding="utf-8"))
             for cname, wobj in w_raw.items():
-                windows[cname] = (int(wobj["start_ns"]), int(wobj["end_ns"]))
+                windows[cname] = {k: int(v) for k, v in wobj.items()}
 
         if args.timed_raw_dir is not None:
             timed_reanchor = analyze_timed_raw_dir(args.timed_raw_dir, args.blocks)
@@ -617,6 +723,9 @@ def main(argv: list[str] | None = None) -> int:
                 errors.append(
                     f"INVALID_NULL cells in timed re-anchor: {timed_reanchor['invalid_null_cells']}"
                 )
+
+        if args.observer_dir is not None:
+            observer_effect = analyze_observer_effect(args.observer_dir)
 
         if not errors:
             for cell in ALL_CELLS:
@@ -653,6 +762,7 @@ def main(argv: list[str] | None = None) -> int:
             "errors": errors,
             "host_snapshots": snaps,
             "timed_reanchor": None,
+            "observer_effect": None,
             "cells": {},
             "h3_new": None,
         }
@@ -662,6 +772,7 @@ def main(argv: list[str] | None = None) -> int:
             "errors": [],
             "host_snapshots": snaps,
             "timed_reanchor": timed_reanchor,
+            "observer_effect": observer_effect,
             "cells": cells,
             "h3_new": h3_new,
         }
