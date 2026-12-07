@@ -35,3 +35,15 @@ reachable from any of the three inputs is a vulnerability.
 Out of scope: an operator with write access to the configuration or the data
 directory, and denial of service by a client the operator has authorized to
 issue expensive commands.
+
+## Authentication and `/metrics` exposure
+
+- **`AUTH` (`--requirepass`):** Single-user authentication only (`default` user
+  with a shared password compared in constant time; any non-`default` username
+  is rejected with the same `-WRONGPASS` reply as a wrong password). Multi-user
+  ACLs are out of scope.
+- **`/metrics` HTTP endpoint:** Opt-in via `--metrics-port` (disabled by
+  default), unauthenticated, and bound to the configured `--bind` address
+  (default `127.0.0.1`), following the standard Prometheus scrape model.
+  Operators should keep `--bind` on loopback or a private network, or front
+  `/metrics` with an authenticating reverse proxy.
