@@ -15,6 +15,11 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 step "tests"
 cargo test --workspace --locked
 
+step "diag-batch-telemetry tests (feature-gated)"
+cargo test -p expanse-kv --features diag-batch-telemetry --locked --lib router::tests::diag_batch_telemetry
+cargo test -p expanse-kv --features diag-batch-telemetry --locked --test server_integration diag_batch_telemetry
+python3 scripts/test_analyze_issue117_diag.py
+
 step "expanse-kv-core without std"
 cargo check -p expanse-kv-core --no-default-features --locked
 

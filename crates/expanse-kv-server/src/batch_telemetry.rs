@@ -7,11 +7,13 @@
 //! symbols emitted into the release binary.
 //!
 //! When `diag-batch-telemetry` is enabled, each worker thread accumulates
-//! `BatchRecord` entries in a thread-local buffer (zero locks and zero I/O on
-//! the hot path) and flushes them into a process-wide collector when the worker
-//! exits. At clean server shutdown (after worker threads join and no epoch pin
-//! is held, `AGENTS.md` §2.5), [`dump_to_env_path`] writes the collected
-//! records as NDJSON to the path in `EXPANSE_BATCH_TELEMETRY_PATH` (if set).
+//! `BatchRecord` entries in a pre-reserved thread-local buffer (zero locks and
+//! zero I/O on the hot path), counts any cap overflow in `DROPPED_RECORDS`
+//! (failing loud in the analyzer if non-zero), and flushes them into a
+//! process-wide collector when the worker exits. At clean server shutdown
+//! (after worker threads join and no epoch pin is held, `AGENTS.md` §2.5),
+//! [`dump_to_env_path`] writes the collected records plus a trailing `_meta`
+//! summary line as NDJSON to `EXPANSE_BATCH_TELEMETRY_PATH` (if set).
 
 /// Per-batch timing and eviction/lock telemetry record.
 #[cfg(feature = "diag-batch-telemetry")]
@@ -33,8 +35,12 @@ pub struct BatchRecord {
     pub tx_gate_read_wait_ns: u64,
     /// Cumulative wait time acquiring `StripedTxGate::write` in nanoseconds.
     pub tx_gate_write_wait_ns: u64,
+    /// Cumulative wait time acquiring `aof_key_gate` stripe mutexes in nanoseconds.
+    pub aof_key_gate_wait_ns: u64,
     /// Cumulative wait time acquiring `buf_mutex` (`ServerState::aof`) in nanoseconds.
     pub buf_mutex_wait_ns: u64,
+    /// Cumulative wait time blocked in `aof_cond.wait` in nanoseconds.
+    pub aof_cond_wait_ns: u64,
     /// Cumulative wait time acquiring `io_mutex` (`ServerState::aof_io`) in nanoseconds.
     pub io_mutex_wait_ns: u64,
     /// Number of dropped/skipped `AofSeqTicket` slots in this batch.
@@ -50,13 +56,16 @@ mod imp {
     use std::fs::File;
     use std::io::{BufWriter, Write};
     use std::path::Path;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Mutex, OnceLock};
     use std::time::Instant;
 
     const DEFAULT_PER_THREAD_CAP: usize = 1_000_000;
+    const INITIAL_PER_THREAD_RESERVE: usize = 65_536;
 
     static PROCESS_EPOCH: OnceLock<Instant> = OnceLock::new();
     static COLLECTED: OnceLock<Mutex<Vec<BatchRecord>>> = OnceLock::new();
+    static DROPPED_RECORDS: AtomicU64 = AtomicU64::new(0);
 
     thread_local! {
         static TLS_ACTIVE: RefCell<Option<BatchRecord>> = const { RefCell::new(None) };
@@ -109,7 +118,8 @@ mod imp {
     }
 
     /// Finishes the active batch on the current thread and appends it to the
-    /// thread-local buffer (bounded to `DEFAULT_PER_THREAD_CAP` records).
+    /// pre-reserved thread-local buffer, counting any overflow past
+    /// `DEFAULT_PER_THREAD_CAP` in `DROPPED_RECORDS`.
     #[inline]
     pub fn end_batch(cmds: u32) {
         let end_ns = now_ns();
@@ -123,8 +133,13 @@ mod imp {
         if let Some(rec) = finished {
             TLS_RECORDS.with(|cell| {
                 let mut v = cell.borrow_mut();
+                if v.capacity() == 0 {
+                    v.reserve(INITIAL_PER_THREAD_RESERVE);
+                }
                 if v.len() < DEFAULT_PER_THREAD_CAP {
                     v.push(rec);
+                } else {
+                    DROPPED_RECORDS.fetch_add(1, Ordering::Relaxed);
                 }
             });
         }
@@ -159,10 +174,24 @@ mod imp {
         });
     }
 
+    /// Adds `wait_ns` to `aof_key_gate_wait_ns` on the active batch.
+    #[inline]
+    pub fn record_aof_key_gate_wait_ns(wait_ns: u64) {
+        update_active(|r| {
+            r.aof_key_gate_wait_ns = r.aof_key_gate_wait_ns.saturating_add(wait_ns);
+        });
+    }
+
     /// Adds `wait_ns` to `buf_mutex_wait_ns` on the active batch.
     #[inline]
     pub fn record_buf_mutex_wait_ns(wait_ns: u64) {
         update_active(|r| r.buf_mutex_wait_ns = r.buf_mutex_wait_ns.saturating_add(wait_ns));
+    }
+
+    /// Adds `wait_ns` to `aof_cond_wait_ns` on the active batch.
+    #[inline]
+    pub fn record_aof_cond_wait_ns(wait_ns: u64) {
+        update_active(|r| r.aof_cond_wait_ns = r.aof_cond_wait_ns.saturating_add(wait_ns));
     }
 
     /// Adds `wait_ns` to `io_mutex_wait_ns` on the active batch.
@@ -194,7 +223,8 @@ mod imp {
         }
     }
 
-    /// Writes all collected records as NDJSON to `path`.
+    /// Writes all collected records plus a trailing `_meta` summary line as
+    /// NDJSON to `path`.
     ///
     /// # Errors
     /// Returns an error string if creating or writing the file fails.
@@ -204,13 +234,14 @@ mod imp {
             Ok(mut guard) => std::mem::take(&mut *guard),
             Err(_) => return Err("batch telemetry collector mutex poisoned".to_string()),
         };
+        let dropped = DROPPED_RECORDS.swap(0, Ordering::AcqRel);
         let file = File::create(path)
             .map_err(|e| format!("failed to create telemetry file `{}`: {e}", path.display()))?;
         let mut w = BufWriter::new(file);
         for r in &records {
             writeln!(
                 w,
-                "{{\"worker_id\":{},\"conn_id\":{},\"start_ns\":{},\"end_ns\":{},\"duration_ns\":{},\"cmds\":{},\"slow_path_hits\":{},\"tx_gate_read_wait_ns\":{},\"tx_gate_write_wait_ns\":{},\"buf_mutex_wait_ns\":{},\"io_mutex_wait_ns\":{},\"skipped_aof_tickets\":{},\"evict_concurrent_steps\":{}}}",
+                "{{\"worker_id\":{},\"conn_id\":{},\"start_ns\":{},\"end_ns\":{},\"duration_ns\":{},\"cmds\":{},\"slow_path_hits\":{},\"tx_gate_read_wait_ns\":{},\"tx_gate_write_wait_ns\":{},\"aof_key_gate_wait_ns\":{},\"buf_mutex_wait_ns\":{},\"aof_cond_wait_ns\":{},\"io_mutex_wait_ns\":{},\"skipped_aof_tickets\":{},\"evict_concurrent_steps\":{}}}",
                 r.worker_id,
                 r.conn_id,
                 r.start_ns,
@@ -220,13 +251,22 @@ mod imp {
                 r.slow_path_hits,
                 r.tx_gate_read_wait_ns,
                 r.tx_gate_write_wait_ns,
+                r.aof_key_gate_wait_ns,
                 r.buf_mutex_wait_ns,
+                r.aof_cond_wait_ns,
                 r.io_mutex_wait_ns,
                 r.skipped_aof_tickets,
                 r.evict_concurrent_steps,
             )
             .map_err(|e| format!("failed to write telemetry record: {e}"))?;
         }
+        writeln!(
+            w,
+            "{{\"_meta\":true,\"written_records\":{},\"dropped_records\":{}}}",
+            records.len(),
+            dropped,
+        )
+        .map_err(|e| format!("failed to write telemetry meta line: {e}"))?;
         w.flush()
             .map_err(|e| format!("failed to flush telemetry file `{}`: {e}", path.display()))?;
         Ok(records.len())
@@ -253,6 +293,7 @@ mod imp {
     pub fn clear_for_test() {
         TLS_ACTIVE.with(|c| *c.borrow_mut() = None);
         TLS_RECORDS.with(|c| c.borrow_mut().clear());
+        DROPPED_RECORDS.store(0, Ordering::Release);
         if let Ok(mut g) = collector().lock() {
             g.clear();
         }
@@ -312,7 +353,15 @@ mod imp {
 
     /// Zero-cost no-op when `diag-batch-telemetry` is disabled.
     #[inline(always)]
+    pub fn record_aof_key_gate_wait_ns(_wait_ns: u64) {}
+
+    /// Zero-cost no-op when `diag-batch-telemetry` is disabled.
+    #[inline(always)]
     pub fn record_buf_mutex_wait_ns(_wait_ns: u64) {}
+
+    /// Zero-cost no-op when `diag-batch-telemetry` is disabled.
+    #[inline(always)]
+    pub fn record_aof_cond_wait_ns(_wait_ns: u64) {}
 
     /// Zero-cost no-op when `diag-batch-telemetry` is disabled.
     #[inline(always)]

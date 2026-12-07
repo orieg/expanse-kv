@@ -193,27 +193,30 @@ impl AofKeyGate {
     #[inline]
     fn lock_single(&self, key: &[u8]) -> AofKeyGuard<'_> {
         let idx = aof_key_stripe(key);
-        AofKeyGuard::Single {
-            _guard: self.stripes[idx].0.lock().expect("aof key stripe poisoned"),
-        }
+        let timer = batch_telemetry::WaitTimer::start();
+        let guard = self.stripes[idx].0.lock().expect("aof key stripe poisoned");
+        batch_telemetry::record_aof_key_gate_wait_ns(timer.elapsed_ns());
+        AofKeyGuard::Single { _guard: guard }
     }
 
     fn lock_multi(&self, keys: &[&[u8]]) -> AofKeyGuard<'_> {
         let mut idxs: Vec<usize> = keys.iter().map(|k| aof_key_stripe(k)).collect();
         idxs.sort_unstable();
         idxs.dedup();
+        let timer = batch_telemetry::WaitTimer::start();
         if idxs.len() == 1 {
-            return AofKeyGuard::Single {
-                _guard: self.stripes[idxs[0]]
-                    .0
-                    .lock()
-                    .expect("aof key stripe poisoned"),
-            };
+            let guard = self.stripes[idxs[0]]
+                .0
+                .lock()
+                .expect("aof key stripe poisoned");
+            batch_telemetry::record_aof_key_gate_wait_ns(timer.elapsed_ns());
+            return AofKeyGuard::Single { _guard: guard };
         }
         let mut guards = Vec::with_capacity(idxs.len());
         for idx in idxs {
             guards.push(self.stripes[idx].0.lock().expect("aof key stripe poisoned"));
         }
+        batch_telemetry::record_aof_key_gate_wait_ns(timer.elapsed_ns());
         AofKeyGuard::Multi { _guards: guards }
     }
 }
@@ -1053,7 +1056,7 @@ impl ServerState {
                 buf.waiters += 1;
                 let cond_timer = batch_telemetry::WaitTimer::start();
                 let wait_res = self.aof_cond.wait(buf);
-                batch_telemetry::record_buf_mutex_wait_ns(cond_timer.elapsed_ns());
+                batch_telemetry::record_aof_cond_wait_ns(cond_timer.elapsed_ns());
                 match wait_res {
                     Ok(mut g) => {
                         g.waiters = g.waiters.saturating_sub(1);
@@ -2196,7 +2199,7 @@ impl ServerState {
                     st.waiters += 1;
                     let cond_timer = batch_telemetry::WaitTimer::start();
                     let wait_res = self.aof_cond.wait(st);
-                    batch_telemetry::record_buf_mutex_wait_ns(cond_timer.elapsed_ns());
+                    batch_telemetry::record_aof_cond_wait_ns(cond_timer.elapsed_ns());
                     match wait_res {
                         Ok(mut g) => {
                             g.waiters = g.waiters.saturating_sub(1);
@@ -11130,33 +11133,81 @@ mod tests {
         batch_telemetry::end_batch(1);
         assert_eq!(ev_out, b"+OK\r\n");
 
-        // Dump to NDJSON and verify both the file output and exact fields.
+        // Dump to NDJSON and parse exact field values (no substring match).
+        let parse_u64_field = |line: &str, field: &str| -> u64 {
+            let needle = format!("\"{field}\":");
+            let start = line
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing field {field} in {line}"))
+                + needle.len();
+            let rest = &line[start..];
+            let end = rest.find([',', '}']).unwrap_or(rest.len());
+            rest[..end]
+                .parse::<u64>()
+                .unwrap_or_else(|e| panic!("bad u64 for {field} in {line}: {e}"))
+        };
+
         let dump_path = dir.join("telemetry.ndjson");
         let dumped = batch_telemetry::dump_to_path(&dump_path).unwrap();
         assert_eq!(dumped, 1);
         let raw = std::fs::read_to_string(&dump_path).unwrap();
         let lines: Vec<&str> = raw.lines().collect();
-        assert_eq!(lines.len(), 1);
-        assert!(
-            lines[0].contains("\"slow_path_hits\":1"),
-            "expected slow_path_hits=1 in NDJSON: {}",
-            lines[0]
+        assert_eq!(lines.len(), 2, "expected 1 batch line + 1 _meta line");
+        let rec_line = lines[0];
+        let meta_line = lines[1];
+        assert_eq!(parse_u64_field(rec_line, "cmds"), 1);
+        assert_eq!(parse_u64_field(rec_line, "slow_path_hits"), 1);
+        assert_eq!(
+            parse_u64_field(rec_line, "evict_concurrent_steps"),
+            (CONCURRENT_EVICT_MAX_ATTEMPTS * CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT) as u64,
+            "expected exactly 4 attempts x 4 victims before slow path: {rec_line}"
         );
-        assert!(
-            lines[0].contains("\"cmds\":1"),
-            "expected cmds=1 in NDJSON: {}",
-            lines[0]
+        assert_eq!(
+            parse_u64_field(rec_line, "skipped_aof_tickets"),
+            (1 + CONCURRENT_EVICT_MAX_ATTEMPTS) as u64,
+            "expected 1 initial + 4 retry skipped AOF tickets before slow path: {rec_line}"
         );
-        assert!(
-            !lines[0].contains("\"evict_concurrent_steps\":0"),
-            "expected evict_concurrent_steps > 0 in NDJSON: {}",
-            lines[0]
+        assert_eq!(
+            parse_u64_field(rec_line, "duration_ns"),
+            parse_u64_field(rec_line, "end_ns") - parse_u64_field(rec_line, "start_ns")
         );
+        assert_eq!(parse_u64_field(meta_line, "written_records"), 1);
+        assert_eq!(parse_u64_field(meta_line, "dropped_records"), 0);
+
+        // 3. Contended wait attribution: hold `tx_gate.write()` on another
+        // thread for ~10 ms while a batch acquires `tx_gate.read()`; assert
+        // wait lands in `tx_gate_read_wait_ns` while unrelated wait fields stay 0.
+        let gate = std::sync::Arc::new(StripedTxGate::new());
+        let gate_bg = std::sync::Arc::clone(&gate);
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _wg = gate_bg.write();
+            tx_ready.send(()).unwrap();
+            let hold_start = std::time::Instant::now();
+            while hold_start.elapsed() < std::time::Duration::from_millis(5) {
+                std::thread::yield_now();
+            }
+        });
+        rx_ready.recv().unwrap();
+        batch_telemetry::clear_for_test();
+        batch_telemetry::begin_batch(0, 3);
+        let _rg = gate.read(0);
+        drop(_rg);
+        batch_telemetry::end_batch(1);
+        holder.join().unwrap();
+
+        let wait_recs = batch_telemetry::take_records_for_test();
+        assert_eq!(wait_recs.len(), 1);
         assert!(
-            !lines[0].contains("\"skipped_aof_tickets\":0"),
-            "expected skipped_aof_tickets >= 1 in NDJSON: {}",
-            lines[0]
+            wait_recs[0].tx_gate_read_wait_ns >= 2_000_000,
+            "expected contended tx_gate_read_wait_ns >= 2 ms, got {}",
+            wait_recs[0].tx_gate_read_wait_ns
         );
+        assert_eq!(wait_recs[0].tx_gate_write_wait_ns, 0);
+        assert_eq!(wait_recs[0].aof_key_gate_wait_ns, 0);
+        assert_eq!(wait_recs[0].buf_mutex_wait_ns, 0);
+        assert_eq!(wait_recs[0].aof_cond_wait_ns, 0);
+        assert_eq!(wait_recs[0].io_mutex_wait_ns, 0);
 
         drop(ev_reader);
         drop(ev_state);
