@@ -556,18 +556,21 @@ def classify_h3_new(
 
 def analyze_observer_effect(obs_dir: pathlib.Path) -> dict[str, Any]:
     """Descriptive observer-effect comparison (main_diag vs main, built with
-    identical RUSTFLAGS, no pass/fail threshold)."""
+    identical RUSTFLAGS, no pass/fail threshold). Sets non-gating
+    observer_overhead_disclosure_required iff qps_ratio_diag_over_main < 0.95."""
     m_qps, m_p99 = _extract_qps_and_p99(obs_dir / "main.json")
     d_qps, d_p99 = _extract_qps_and_p99(obs_dir / "main_diag.json")
+    qps_ratio = d_qps / m_qps
     return {
         "cell": NOPRESSURE_CELL,
         "main_qps_mean": m_qps,
         "main_diag_qps_mean": d_qps,
-        "qps_ratio_diag_over_main": d_qps / m_qps,
+        "qps_ratio_diag_over_main": qps_ratio,
+        "observer_overhead_disclosure_required": qps_ratio < 0.95,
         "main_p99_us_mean": m_p99,
         "main_diag_p99_us_mean": d_p99,
         "p99_ratio_diag_over_main": (d_p99 / m_p99) if m_p99 > 0.0 else None,
-        "note": "descriptive observer-effect check (identical RUSTFLAGS); no pre-registered pass/fail threshold",
+        "note": "descriptive observer-effect check (identical RUSTFLAGS); non-gating observer_overhead_disclosure_required flags qps_ratio < 0.95",
     }
 
 

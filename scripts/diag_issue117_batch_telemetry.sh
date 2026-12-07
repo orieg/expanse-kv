@@ -444,7 +444,8 @@ run_client() {
 
 run_client_populate() {
   local pipeline="$1"
-  local cli_err="$2"
+  local out_json="$2"
+  local cli_err="$3"
   taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
     --host 127.0.0.1 \
     --port "$PORT" \
@@ -454,7 +455,7 @@ run_client_populate() {
     --value-bytes 64 \
     --conns 32 \
     --pipeline "$pipeline" \
-    --populate-only >/dev/null 2>"$cli_err"
+    --populate-only >"$out_json" 2>"$cli_err"
 }
 
 # Stop campaign immediately on any dirty snapshot (no `|| true`).
@@ -561,7 +562,9 @@ for spec in "${CELLS[@]}"; do
   wait_ready "$PORT" "$SERVER_PID"
   # Run cache-fill (--populate-only) BEFORE opening the telemetry window so
   # fill-phase slow-path hits and batches are excluded by --windows-json.
-  run_client_populate "$pipeline" "$ART_DIR/logs/diag_pop_${cell_name}.err"
+  run_client_populate "$pipeline" \
+    "$ART_DIR/telemetry/pop_${cell_name}.json" \
+    "$ART_DIR/logs/diag_pop_${cell_name}.err"
   win_start_unix_ns="$(python3 -c 'import time; print(time.time_ns())')"
   run_client "$pipeline" "$ops" "$DIAG_REPLICATES" "$((400 + cell_idx))" \
     "$ART_DIR/telemetry/cli_${cell_name}.json" \

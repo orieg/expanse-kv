@@ -405,6 +405,16 @@ class TestAnalyzeIssue117Diag(unittest.TestCase):
             self.assertEqual(data_ok["status"], "COMPLETE")
             self.assertEqual(data_ok["cells"][mod.NOPRESSURE_CELL]["load_stats"]["filtered_outside_window_batches"], 5)
             self.assertAlmostEqual(data_ok["observer_effect"]["qps_ratio_diag_over_main"], 496_000.0 / 501_000.0, places=6)
+            self.assertFalse(data_ok["observer_effect"]["observer_overhead_disclosure_required"])
+
+            # High observer overhead (qps_ratio < 0.95) sets non-gating disclosure flag True.
+            (odir / "main_diag.json").write_text(
+                json.dumps({"replicates_qps": [460_000.0, 462_000.0], "batch_p99_us_mean": 1300.0, "error_replies": 0}),
+                encoding="utf-8",
+            )
+            obs_hi = mod.analyze_observer_effect(odir)
+            self.assertLess(obs_hi["qps_ratio_diag_over_main"], 0.95)
+            self.assertTrue(obs_hi["observer_overhead_disclosure_required"])
 
             # Non-scratch without --timed-raw-dir -> UNRUN.
             rc_no_timed = mod.main(
