@@ -443,7 +443,7 @@ impl AofBufferState {
 /// Holds the unbuffered [`AofFile`], the reusable `flush_buf` swapped with
 /// `AofBufferState`'s staging buffer under a brief `buf_mutex` hold, and the exact
 /// `flushed_seq` / `synced_seq` watermarks (mirrored atomically on
-/// `ServerState` for lock-free fast-path follower checks).
+/// `ServerState` for atomic fast-path follower checks).
 ///
 /// Design notes (`#139`):
 /// - A follower blocking on `std::sync::Mutex` (`io_mutex`) stalls its
@@ -568,7 +568,7 @@ pub struct ServerState {
     /// Monotonic pre-visibility sequence counter for ordered AOF emission.
     pub aof_next_seq: AtomicU64,
     /// Exclusive sequence watermark already written to the OS page cache
-    /// (`Release` after `write(2)` succeeds, `Acquire` on lock-free follower fast path).
+    /// (`Release` after `write(2)` succeeds, `Acquire` on atomic follower fast path).
     pub aof_flushed_seq: AtomicU64,
     /// Exclusive sequence watermark already `sync_data()`-durable on disk
     /// (`Release` after `sync_data()` succeeds, `Acquire` on `Always` follower fast path).
@@ -1547,7 +1547,7 @@ impl ServerState {
     /// `< target_seq` have reached the OS page cache (`sync_data = false`) or
     /// durable storage (`sync_data = true`, used under `FsyncPolicy::Always`).
     ///
-    /// - Lock-free fast path: returns `Ok(())` immediately if `!aof_faulted`
+    /// - Atomic fast path (without taking the mutex): returns `Ok(())` immediately if `!aof_faulted`
     ///   and the atomic watermark (`aof_flushed_seq` / `aof_synced_seq`) is
     ///   already `>= target_seq`.
     /// - Slow path (leader-follower group commit): acquires `io_mutex`; if a
@@ -2772,19 +2772,30 @@ impl ServerState {
                 if args.len() < 2 || args.len() > 3 {
                     self.err_arity("auth", out);
                 } else {
-                    let supplied = if args.len() == 3 { args[2] } else { args[1] };
+                    let (user_ok, supplied) = if args.len() == 3 {
+                        (args[1] == b"default", args[2])
+                    } else {
+                        (true, args[1])
+                    };
                     match &self.requirepass {
-                        Some(expected) if constant_time_eq(supplied, expected.as_slice()) => {
-                            conn.authenticated = true;
-                            encode_simple_string(b"OK", out);
-                        }
-                        Some(_) => {
-                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                            encode_simple_error(b"WRONGPASS invalid password", out);
+                        Some(expected) => {
+                            let pass_ok = constant_time_eq(supplied, expected.as_slice());
+                            if user_ok && pass_ok {
+                                conn.authenticated = true;
+                                encode_simple_string(b"OK", out);
+                            } else {
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(b"WRONGPASS invalid password", out);
+                            }
                         }
                         None => {
-                            conn.authenticated = true;
-                            encode_simple_string(b"OK", out);
+                            if user_ok {
+                                conn.authenticated = true;
+                                encode_simple_string(b"OK", out);
+                            } else {
+                                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                                encode_simple_error(b"WRONGPASS invalid password", out);
+                            }
                         }
                     }
                 }
@@ -3730,10 +3741,13 @@ impl ServerState {
             let opt = ascii_upper(args[i]);
             match opt.as_slice() {
                 b"AUTH" if i + 2 < args.len() => {
+                    let user_ok = args[i + 1] == b"default";
                     let supplied = args[i + 2];
-                    if let Some(expected) = &self.requirepass
-                        && !constant_time_eq(supplied, expected.as_slice())
-                    {
+                    let pass_ok = match &self.requirepass {
+                        Some(expected) => constant_time_eq(supplied, expected.as_slice()),
+                        None => true,
+                    };
+                    if !(user_ok && pass_ok) {
                         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                         encode_simple_error(b"WRONGPASS invalid password", out);
                         return;
@@ -6056,6 +6070,65 @@ mod tests {
         let ok = exec_cmd(&state, &mut conn, &[b"AUTH", b"s3cr3t"]);
         assert_eq!(ok, b"+OK\r\n");
         assert!(conn.authenticated);
+    }
+
+    #[test]
+    fn auth_rejects_non_default_username_with_wrongpass() {
+        let cfg = ServerConfig {
+            requirepass: Some("s3cr3t".to_string()),
+            ..ServerConfig::default()
+        };
+        let state = ServerState::from_config(&cfg).unwrap();
+
+        // 3-arg AUTH with non-default username must fail with the exact same
+        // -WRONGPASS reply as a bad password (no user-existence leak).
+        let mut conn_bad_pass = ConnState::new(false);
+        let bad_pass = exec_cmd(&state, &mut conn_bad_pass, &[b"AUTH", b"default", b"wrong"]);
+        assert_eq!(bad_pass, b"-WRONGPASS invalid password\r\n");
+        assert!(!conn_bad_pass.authenticated);
+
+        let mut conn_bad_user = ConnState::new(false);
+        let bad_user = exec_cmd(
+            &state,
+            &mut conn_bad_user,
+            &[b"AUTH", b"someuser", b"s3cr3t"],
+        );
+        assert_eq!(
+            bad_user, bad_pass,
+            "non-default username must return identical -WRONGPASS reply"
+        );
+        assert!(!conn_bad_user.authenticated);
+
+        // HELLO 3 AUTH with non-default username must also fail with -WRONGPASS.
+        let mut conn_hello = ConnState::new(false);
+        let bad_hello = exec_cmd(
+            &state,
+            &mut conn_hello,
+            &[b"HELLO", b"3", b"AUTH", b"someuser", b"s3cr3t"],
+        );
+        assert_eq!(bad_hello, bad_pass);
+        assert!(!conn_hello.authenticated);
+
+        // AUTH default <right password> succeeds.
+        let mut conn_default = ConnState::new(false);
+        let ok_default = exec_cmd(&state, &mut conn_default, &[b"AUTH", b"default", b"s3cr3t"]);
+        assert_eq!(ok_default, b"+OK\r\n");
+        assert!(conn_default.authenticated);
+
+        // 2-arg AUTH <right password> still succeeds.
+        let mut conn_2arg = ConnState::new(false);
+        let ok_2arg = exec_cmd(&state, &mut conn_2arg, &[b"AUTH", b"s3cr3t"]);
+        assert_eq!(ok_2arg, b"+OK\r\n");
+        assert!(conn_2arg.authenticated);
+
+        // HELLO 3 AUTH default <right password> still succeeds.
+        let ok_hello = exec_cmd(
+            &state,
+            &mut conn_hello,
+            &[b"HELLO", b"3", b"AUTH", b"default", b"s3cr3t"],
+        );
+        assert!(ok_hello.starts_with(b"%4\r\n"));
+        assert!(conn_hello.authenticated);
     }
 
     #[test]
