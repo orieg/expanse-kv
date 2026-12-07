@@ -31,6 +31,7 @@ fn encode_double(v: f64, out: &mut Vec<u8>) {
     out.extend_from_slice(b"\r\n");
 }
 
+use crate::batch_telemetry;
 use crate::config::ServerConfig;
 use crate::cursor::{CursorNamespace, CursorTable, InputCursor, parse_input_cursor};
 use crate::metrics::ServerMetrics;
@@ -88,10 +89,13 @@ impl StripedTxGate {
     /// Panics if the underlying stripe lock is poisoned.
     #[inline]
     pub fn read(&self, worker_stripe: usize) -> RwLockReadGuard<'_, ()> {
-        self.stripes[worker_stripe & (TX_GATE_STRIPES - 1)]
+        let timer = batch_telemetry::WaitTimer::start();
+        let guard = self.stripes[worker_stripe & (TX_GATE_STRIPES - 1)]
             .0
             .read()
-            .expect("tx gate stripe poisoned")
+            .expect("tx gate stripe poisoned");
+        batch_telemetry::record_tx_gate_read_wait_ns(timer.elapsed_ns());
+        guard
     }
 
     /// Returns `true` when an exclusive operation (`EXEC`, `MSET`,
@@ -108,6 +112,7 @@ impl StripedTxGate {
     /// # Panics
     /// Panics if the exclusive mutex or any stripe lock is poisoned.
     pub fn write(&self) -> TxWriteGuard<'_> {
+        let timer = batch_telemetry::WaitTimer::start();
         self.writers_waiting.0.fetch_add(1, Ordering::Relaxed);
         let exclusive = self
             .exclusive_lock
@@ -117,6 +122,7 @@ impl StripedTxGate {
         for stripe in &self.stripes {
             guards.push(stripe.0.write().expect("tx gate stripe poisoned"));
         }
+        batch_telemetry::record_tx_gate_write_wait_ns(timer.elapsed_ns());
         TxWriteGuard {
             gate: self,
             guards,
@@ -541,6 +547,7 @@ impl<'a> AofSeqTicket<'a> {
 impl Drop for AofSeqTicket<'_> {
     fn drop(&mut self) {
         if let Some(seq) = self.seq.take() {
+            batch_telemetry::record_skipped_aof_ticket();
             // Note: under `FsyncPolicy::Always`, if a no-op command already
             // published `seq + 1` to `aof_stripe_last_seq` before skipping its
             // slot here, the first subsequent reader on that stripe will pay
@@ -1037,12 +1044,16 @@ impl ServerState {
     ) -> Result<(), String> {
         io.flush_buf.clear();
         let snap_seq = {
+            let buf_timer = batch_telemetry::WaitTimer::start();
             let mut buf = buf_mutex
                 .lock()
                 .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
+            batch_telemetry::record_buf_mutex_wait_ns(buf_timer.elapsed_ns());
             while buf.faulted.is_none() && buf.next_emit_seq < min_emit_seq {
                 buf.waiters += 1;
+                let cond_timer = batch_telemetry::WaitTimer::start();
                 let wait_res = self.aof_cond.wait(buf);
+                batch_telemetry::record_buf_mutex_wait_ns(cond_timer.elapsed_ns());
                 match wait_res {
                     Ok(mut g) => {
                         g.waiters = g.waiters.saturating_sub(1);
@@ -1571,6 +1582,7 @@ impl ServerState {
             }
         }
 
+        let io_timer = batch_telemetry::WaitTimer::start();
         let mut io = match io_mutex.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -1584,6 +1596,7 @@ impl ServerState {
                 return Err((msg, watermark));
             }
         };
+        batch_telemetry::record_io_mutex_wait_ns(io_timer.elapsed_ns());
 
         let already_covered = if sync_data {
             io.synced_seq >= target_seq
@@ -2168,9 +2181,11 @@ impl ServerState {
         };
 
         let own_result: Result<(), String> = {
+            let buf_timer = batch_telemetry::WaitTimer::start();
             let mut st = buf_mutex
                 .lock()
                 .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
+            batch_telemetry::record_buf_mutex_wait_ns(buf_timer.elapsed_ns());
 
             if seq != st.next_emit_seq {
                 st.pending.insert(
@@ -2179,7 +2194,9 @@ impl ServerState {
                 );
                 while st.next_emit_seq <= seq {
                     st.waiters += 1;
+                    let cond_timer = batch_telemetry::WaitTimer::start();
                     let wait_res = self.aof_cond.wait(st);
+                    batch_telemetry::record_buf_mutex_wait_ns(cond_timer.elapsed_ns());
                     match wait_res {
                         Ok(mut g) => {
                             g.waiters = g.waiters.saturating_sub(1);
@@ -2337,6 +2354,7 @@ impl ServerState {
     ) {
         self.aof_eviction_slow_path_total
             .fetch_add(1, Ordering::Relaxed);
+        batch_telemetry::record_slow_path_hit();
         let reply_start = out.len();
         let tx_write = self.tx_gate.write();
         if self.aof_faulted.load(Ordering::Acquire) {
@@ -2514,6 +2532,7 @@ impl ServerState {
         let tok = seq_ticket.commit_raw_buffered(encode_buf, 1)?.unwrap_or(0);
         self.aof_eviction_concurrent_total
             .fetch_add(1, Ordering::Relaxed);
+        batch_telemetry::record_evict_concurrent_step();
         Ok(Some((true, tok)))
     }
 
@@ -11007,6 +11026,140 @@ mod tests {
 
         drop(reader);
         drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "diag-batch-telemetry")]
+    #[test]
+    fn diag_batch_telemetry_records_exact_slow_path_and_nopressure_counts() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-batch-telemetry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. No-pressure SET (maxmemory = 0, AOF enabled): zero slow-path hits,
+        // zero concurrent eviction steps, zero skipped AOF tickets.
+        let nopressure_cfg = ServerConfig {
+            aof_path: Some(dir.join("nopressure.aof")),
+            fsync_policy: FsyncPolicy::EverySec,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let np_state = ServerState::from_config(&nopressure_cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let mut reader = np_state.engine.reader();
+        let mut out = Vec::new();
+
+        batch_telemetry::clear_for_test();
+        batch_telemetry::begin_batch(0, 1);
+        np_state.handle_command(&[b"SET", b"np:k", b"val"], &mut conn, &mut reader, &mut out);
+        np_state.finalize_batch_aof(&mut conn, &mut out);
+        batch_telemetry::end_batch(1);
+        assert_eq!(out, b"+OK\r\n");
+
+        let np_recs = batch_telemetry::take_records_for_test();
+        assert_eq!(np_recs.len(), 1);
+        assert_eq!(np_recs[0].cmds, 1);
+        assert_eq!(np_recs[0].slow_path_hits, 0);
+        assert_eq!(np_recs[0].evict_concurrent_steps, 0);
+        assert_eq!(np_recs[0].skipped_aof_tickets, 0);
+        assert!(np_recs[0].end_ns >= np_recs[0].start_ns);
+        drop(reader);
+        drop(np_state);
+
+        // 2. Full-cache SET forcing dispatch_with_eviction_slow_path:
+        // Fill a 32 KiB cache with small 512 B keys, then insert a 20 KiB value
+        // pushing `mem_used` ~20 KiB over `max_memory` (> 16 x 512 B concurrent
+        // victim budget), so the next `SET` exhausts concurrent eviction and
+        // enters `dispatch_with_eviction_slow_path` exactly once.
+        let evict_cfg = ServerConfig {
+            aof_path: Some(dir.join("evict.aof")),
+            fsync_policy: FsyncPolicy::EverySec,
+            engine: EngineConfig {
+                max_memory: 32 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let ev_state = ServerState::from_config(&evict_cfg).unwrap();
+        let mut ev_conn = ConnState::new(true);
+        let mut ev_reader = ev_state.engine.reader();
+        let mut ev_out = Vec::new();
+        let small_val = vec![b'a'; 512];
+        for i in 0..80u32 {
+            let k = format!("k:{i:03}");
+            ev_out.clear();
+            ev_state.handle_command(
+                &[b"SET", k.as_bytes(), &small_val],
+                &mut ev_conn,
+                &mut ev_reader,
+                &mut ev_out,
+            );
+            ev_state.finalize_batch_aof(&mut ev_conn, &mut ev_out);
+            assert_eq!(ev_out, b"+OK\r\n");
+        }
+        let big_val = vec![b'b'; 20 * 1024];
+        ev_out.clear();
+        ev_state.handle_command(
+            &[b"SET", b"big:key", &big_val],
+            &mut ev_conn,
+            &mut ev_reader,
+            &mut ev_out,
+        );
+        ev_state.finalize_batch_aof(&mut ev_conn, &mut ev_out);
+        assert_eq!(ev_out, b"+OK\r\n");
+
+        ev_out.clear();
+        batch_telemetry::clear_for_test();
+        batch_telemetry::begin_batch(0, 2);
+        ev_state.handle_command(
+            &[b"SET", b"trigger:key", &small_val],
+            &mut ev_conn,
+            &mut ev_reader,
+            &mut ev_out,
+        );
+        ev_state.finalize_batch_aof(&mut ev_conn, &mut ev_out);
+        batch_telemetry::end_batch(1);
+        assert_eq!(ev_out, b"+OK\r\n");
+
+        // Dump to NDJSON and verify both the file output and exact fields.
+        let dump_path = dir.join("telemetry.ndjson");
+        let dumped = batch_telemetry::dump_to_path(&dump_path).unwrap();
+        assert_eq!(dumped, 1);
+        let raw = std::fs::read_to_string(&dump_path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 1);
+        assert!(
+            lines[0].contains("\"slow_path_hits\":1"),
+            "expected slow_path_hits=1 in NDJSON: {}",
+            lines[0]
+        );
+        assert!(
+            lines[0].contains("\"cmds\":1"),
+            "expected cmds=1 in NDJSON: {}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("\"evict_concurrent_steps\":0"),
+            "expected evict_concurrent_steps > 0 in NDJSON: {}",
+            lines[0]
+        );
+        assert!(
+            !lines[0].contains("\"skipped_aof_tickets\":0"),
+            "expected skipped_aof_tickets >= 1 in NDJSON: {}",
+            lines[0]
+        );
+
+        drop(ev_reader);
+        drop(ev_state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

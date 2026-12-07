@@ -21,6 +21,7 @@ use tokio::sync::{mpsc, watch};
 use tokio::task::LocalSet;
 use tokio_rustls::TlsAcceptor;
 
+use crate::batch_telemetry;
 use crate::config::ServerConfig;
 use crate::router::{ConnState, ServerState};
 
@@ -222,6 +223,7 @@ impl RunningServer {
                         });
                     }
                 }));
+                batch_telemetry::flush_current_thread();
             });
             worker_threads.push(handle);
         }
@@ -281,6 +283,7 @@ impl RunningServer {
             drop(h.join());
         }
         self.state.flush_aof()?;
+        batch_telemetry::dump_to_env_path()?;
         Ok(())
     }
 }
@@ -533,6 +536,8 @@ async fn handle_tcp_conn(
         let mut io_error = false;
         loop {
             let before_len = accum.len();
+            let cmds_before = local_cmds;
+            batch_telemetry::begin_batch(worker_idx, conn_id);
             protocol_error = process_accum_batch(
                 &mut accum,
                 &mut write_buf,
@@ -542,6 +547,8 @@ async fn handle_tcp_conn(
                 limits,
                 &mut local_cmds,
             );
+            let batch_cmds = u32::try_from(local_cmds - cmds_before).unwrap_or(u32::MAX);
+            batch_telemetry::end_batch(batch_cmds);
 
             if !write_buf.is_empty() {
                 match stream.try_write(&write_buf) {
@@ -687,6 +694,8 @@ async fn handle_resp_conn<S>(
         let mut io_error = false;
         loop {
             let before_len = accum.len();
+            let cmds_before = local_cmds;
+            batch_telemetry::begin_batch(worker_idx, conn_id);
             protocol_error = process_accum_batch(
                 &mut accum,
                 &mut write_buf,
@@ -696,6 +705,8 @@ async fn handle_resp_conn<S>(
                 limits,
                 &mut local_cmds,
             );
+            let batch_cmds = u32::try_from(local_cmds - cmds_before).unwrap_or(u32::MAX);
+            batch_telemetry::end_batch(batch_cmds);
 
             if !write_buf.is_empty() {
                 if stream.write_all(&write_buf).await.is_err() || stream.flush().await.is_err() {

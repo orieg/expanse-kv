@@ -3,6 +3,7 @@
 
 #![forbid(unsafe_code)]
 
+pub mod batch_telemetry;
 pub mod config;
 pub mod cursor;
 pub mod metrics;
