@@ -2774,7 +2774,7 @@ fn tls_finalize_batch_aof_survives_sigkill() {
 #[cfg(all(unix, feature = "diag-batch-telemetry"))]
 #[test]
 fn diag_batch_telemetry_server_e2e_dumps_ndjson_on_shutdown() {
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     let tmp_dir = std::env::temp_dir().join(format!(
         "expanse-kv-diag-e2e-{}-{}",
@@ -2846,7 +2846,18 @@ fn diag_batch_telemetry_server_e2e_dumps_ndjson_on_shutdown() {
         .status()
         .expect("send SIGTERM");
     assert!(kill_status.success(), "kill -TERM failed");
-    let exit_status = child.wait().expect("wait for clean shutdown");
+    let shutdown_deadline = Instant::now() + Duration::from_secs(10);
+    let exit_status = loop {
+        if let Some(status) = child.try_wait().expect("poll child exit status") {
+            break status;
+        }
+        if Instant::now() >= shutdown_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("expanse-kv did not exit within 10 s after SIGTERM");
+        }
+        std::thread::yield_now();
+    };
     let _ = drain_handle.join();
     assert!(
         exit_status.success(),

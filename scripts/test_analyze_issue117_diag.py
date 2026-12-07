@@ -167,7 +167,7 @@ class TestAnalyzeIssue117Diag(unittest.TestCase):
             for cell in mod.ALL_CELLS:
                 # Include 2 zero-cmd batches that must be filtered out
                 rows = [_make_batch(5_000, cmds=0) for _ in range(2)]
-                rows += [_make_batch(20_000, start_ns=i * 30_000, buf_ns=1_000, io_ns=1_000) for i in range(100)]
+                rows += [_make_batch(20_000 + i, start_ns=i * 30_000, buf_ns=1_000, io_ns=1_000) for i in range(100)]
                 _write_ndjson(tdir / f"{cell}.ndjson", rows)
                 for arm, qps, p99 in (("main", 500_000.0, 1200.0), ("main_null", 501_000.0, 1205.0), ("parent", 505_000.0, 1180.0)):
                     for b in range(4):
@@ -300,14 +300,14 @@ class TestAnalyzeIssue117Diag(unittest.TestCase):
         # 25% threshold = 0.027778.
         timed_np = {"main_over_parent": {"point": 0.90, "ci95": [0.88, 0.92]}}
         high_wait = mod.summarize_batches(
-            [_make_batch(100_000, start_ns=i * 100_000, buf_ns=1_000, cond_ns=2_000, io_ns=1_000) for i in range(100)],
+            [_make_batch(100_000 + i, start_ns=i * 100_000, buf_ns=1_000, cond_ns=2_000, io_ns=1_000) for i in range(100)],
             is_evict_cell=False,
         )
         h3_ok = mod.classify_h3_new(high_wait, timed_np)
         self.assertEqual(h3_ok["verdict"], "CONSISTENT_WITH_H3_NEW")
 
         low_wait = mod.summarize_batches(
-            [_make_batch(100_000, start_ns=i * 100_000, buf_ns=500, cond_ns=500, io_ns=500) for i in range(100)],
+            [_make_batch(100_000 + i, start_ns=i * 100_000, buf_ns=500, cond_ns=500, io_ns=500) for i in range(100)],
             is_evict_cell=False,
         )
         h3_false = mod.classify_h3_new(low_wait, timed_np)
@@ -328,8 +328,8 @@ class TestAnalyzeIssue117Diag(unittest.TestCase):
             windows_data: dict[str, dict[str, int]] = {}
             for cell in mod.ALL_CELLS:
                 # 5 early warmup records (start_ns 0..40_000) + 100 in-window records (1_000_000..)
-                rows = [_make_batch(10_000, start_ns=i * 10_000) for i in range(5)]
-                rows += [_make_batch(20_000, start_ns=1_000_000 + i * 30_000, buf_ns=1_000, io_ns=1_000) for i in range(100)]
+                rows = [_make_batch(10_000 + i, start_ns=i * 10_000) for i in range(5)]
+                rows += [_make_batch(20_000 + i, start_ns=1_000_000 + i * 30_000, buf_ns=1_000, io_ns=1_000) for i in range(100)]
                 p_nd = tdir / f"{cell}.ndjson"
                 lines = [json.dumps(r) for r in rows]
                 lines.append(
@@ -468,6 +468,61 @@ class TestAnalyzeIssue117Diag(unittest.TestCase):
             )
             with self.assertRaises(ValueError):
                 mod.load_ndjson_batches(bad_wr, min_batches=1)
+
+            # --windows-json missing a cell entry -> UNRUN.
+            partial_win = root / "partial_windows.json"
+            partial_win.write_text(
+                json.dumps({mod.NOPRESSURE_CELL: windows_data[mod.NOPRESSURE_CELL]}),
+                encoding="utf-8",
+            )
+            rc_partial_win = mod.main(
+                [
+                    "--telemetry-dir", str(tdir),
+                    "--snapshots-jsonl", str(snaps),
+                    "--timed-raw-dir", str(rdir),
+                    "--windows-json", str(partial_win),
+                    "--blocks", "4",
+                    "--out-json", str(out_json),
+                    "--min-batches", "100",
+                ]
+            )
+            self.assertEqual(rc_partial_win, 1)
+            self.assertEqual(json.loads(out_json.read_text(encoding="utf-8"))["status"], "UNRUN")
+
+    def test_tie_inflated_p99_fails_loud_and_timer_floor_guards_short_batches(self) -> None:
+        # Degenerate all-equal durations -> n_p99 == 100 > 2 * 1 -> ValueError.
+        tied = [_make_batch(20_000, start_ns=i * 30_000) for i in range(100)]
+        with self.assertRaises(ValueError):
+            mod.summarize_batches(tied, is_evict_cell=True)
+
+        # Short 10 us batches with 600 ns (6% share) < 5_000 ns absolute floor
+        # co-timed with a slow-path batch must NOT count toward overlap_with_wait.
+        short_recs = [
+            _make_batch(
+                10_000 + i,
+                start_ns=1_000_000 + i * 1_000,
+                worker_id=i % 4,
+                conn_id=i % 8,
+                slow_path_hits=0,
+                tx_read_ns=600,
+                tx_write_ns=0,
+            )
+            for i in range(999)
+        ]
+        short_recs.append(
+            _make_batch(
+                2_000_000,
+                start_ns=1_000_000,
+                worker_id=0,
+                conn_id=99,
+                slow_path_hits=1,
+                tx_read_ns=0,
+                tx_write_ns=0,
+            )
+        )
+        s = mod.summarize_batches(short_recs, is_evict_cell=True)
+        self.assertEqual(s["p99_slow_path_overlap_with_wait_share"]["k"], 0)
+        self.assertEqual(s["h2a_verdict"], "INCONCLUSIVE")
 
 
 if __name__ == "__main__":

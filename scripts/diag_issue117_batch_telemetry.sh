@@ -140,7 +140,7 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   phase_a_schedule: cell-major B=${BLOCKS} x R=${REPS_PER_BLOCK} (seed_base=300; arms: parent, main, main_null; mid snapshot between every arm)
   observer_check:   evict_nopressure_p16_everysec (main_diag vs main, R=2, seed_offset=390 -> observer_effect/)
   phase_b_perf:     same-basename (bins/parent/expanse-kv, bins/main/expanse-kv, bins/main_null/expanse-kv)
-  phase_b_diag:     1 fresh server process/cell, R=${DIAG_REPLICATES}, seed_offset=400+idx, clean SIGTERM NDJSON dump + windows.json
+  phase_b_diag:     1 fresh server process/cell; --populate-only first (outside window), then [start_unix_ns, end_unix_ns] window around --skip-populate (R=${DIAG_REPLICATES}, seed_offset=400+idx, clean SIGTERM NDJSON dump + windows.json)
   cells:            evict_nopressure_p16_everysec, evict_p16_no, evict_p16_everysec, evict_p1_no, evict_p1_everysec
   server_cpus:      ${SERVER_CPUS}
   client_cpus:      ${CLIENT_CPUS}
@@ -427,6 +427,7 @@ run_client() {
   local seed_offset="$4"
   local out_json="$5"
   local cli_err="$6"
+  shift 6
   taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
     --host 127.0.0.1 \
     --port "$PORT" \
@@ -438,7 +439,22 @@ run_client() {
     --pipeline "$pipeline" \
     --total-ops "$ops" \
     --replicates "$reps" \
-    --seed-offset "$seed_offset" >"$out_json" 2>"$cli_err"
+    --seed-offset "$seed_offset" "$@" >"$out_json" 2>"$cli_err"
+}
+
+run_client_populate() {
+  local pipeline="$1"
+  local cli_err="$2"
+  taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
+    --host 127.0.0.1 \
+    --port "$PORT" \
+    --workload evict_steady \
+    --key-shape prefix37 \
+    --n-keys "$N_KEYS" \
+    --value-bytes 64 \
+    --conns 32 \
+    --pipeline "$pipeline" \
+    --populate-only >/dev/null 2>"$cli_err"
 }
 
 # Stop campaign immediately on any dirty snapshot (no `|| true`).
@@ -543,10 +559,14 @@ for spec in "${CELLS[@]}"; do
     >"$ART_DIR/logs/diag_srv_${cell_name}.log" 2>&1 &
   SERVER_PID=$!
   wait_ready "$PORT" "$SERVER_PID"
+  # Run cache-fill (--populate-only) BEFORE opening the telemetry window so
+  # fill-phase slow-path hits and batches are excluded by --windows-json.
+  run_client_populate "$pipeline" "$ART_DIR/logs/diag_pop_${cell_name}.err"
   win_start_unix_ns="$(python3 -c 'import time; print(time.time_ns())')"
   run_client "$pipeline" "$ops" "$DIAG_REPLICATES" "$((400 + cell_idx))" \
     "$ART_DIR/telemetry/cli_${cell_name}.json" \
-    "$ART_DIR/logs/diag_cli_${cell_name}.err"
+    "$ART_DIR/logs/diag_cli_${cell_name}.err" \
+    --skip-populate
   win_end_unix_ns="$(python3 -c 'import time; print(time.time_ns())')"
   python3 - "$WINDOWS_JSON" "$cell_name" "$win_start_unix_ns" "$win_end_unix_ns" <<'PY'
 import json, pathlib, sys

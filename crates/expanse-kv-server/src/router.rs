@@ -11176,10 +11176,10 @@ mod tests {
 
         // 3. Deterministic contended wait attribution: holder acquires
         // `tx_gate.write()`, signals readiness, then waits on an atomic
-        // handshake until the waiter is entering `tx_gate.read(0)` and a
-        // measurable monotonic delta elapses before releasing; asserts the
-        // wait lands in `tx_gate_read_wait_ns` while unrelated wait fields
-        // remain 0.
+        // handshake until the waiter is entering `tx_gate.read(0)` and holds
+        // for 2 ms before releasing; asserts the wait lands in
+        // `tx_gate_read_wait_ns` (>= 500 us, proving blocking) while unrelated
+        // wait fields remain 0.
         let gate = std::sync::Arc::new(StripedTxGate::new());
         let gate_bg = std::sync::Arc::clone(&gate);
         let waiter_entering = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -11192,7 +11192,7 @@ mod tests {
                 std::thread::yield_now();
             }
             let t0 = std::time::Instant::now();
-            while t0.elapsed() < std::time::Duration::from_micros(500) {
+            while t0.elapsed() < std::time::Duration::from_millis(2) {
                 std::thread::yield_now();
             }
         });
@@ -11208,8 +11208,8 @@ mod tests {
         let wait_recs = batch_telemetry::take_records_for_test();
         assert_eq!(wait_recs.len(), 1);
         assert!(
-            wait_recs[0].tx_gate_read_wait_ns > 0,
-            "expected contended tx_gate_read_wait_ns > 0, got {}",
+            wait_recs[0].tx_gate_read_wait_ns >= 500_000,
+            "expected contended tx_gate_read_wait_ns >= 500 us (25% of 2 ms hold), got {}",
             wait_recs[0].tx_gate_read_wait_ns
         );
         assert_eq!(wait_recs[0].tx_gate_write_wait_ns, 0);
@@ -11243,6 +11243,7 @@ mod tests {
             batch_telemetry::take_records_for_test()
         });
         let buf_mutex = cond_state.aof.as_ref().expect("aof enabled");
+        let cond_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         loop {
             let mut g = buf_mutex.lock().unwrap();
             if g.waiters > 0 {
@@ -11251,6 +11252,14 @@ mod tests {
                 break;
             }
             drop(g);
+            assert!(
+                !cond_worker.is_finished(),
+                "cond_worker exited before entering aof_cond.wait"
+            );
+            assert!(
+                std::time::Instant::now() < cond_deadline,
+                "timed out waiting for cond_worker to enter aof_cond.wait"
+            );
             std::thread::yield_now();
         }
         let cond_recs = cond_worker.join().unwrap();

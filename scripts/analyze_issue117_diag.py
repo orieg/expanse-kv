@@ -282,6 +282,10 @@ def summarize_batches(
     p99_threshold_ns = sorted_recs[n_all - n_p99_target]["duration_ns"]
     p99_tail = [r for r in sorted_recs if r["duration_ns"] >= p99_threshold_ns]
     n_p99 = len(p99_tail)
+    if n_p99 > 2 * n_p99_target:
+        raise ValueError(
+            f"degenerate tie-inflated p99 tail: n_p99={n_p99} > 2 * n_p99_target={2 * n_p99_target} (threshold={p99_threshold_ns} ns)"
+        )
     p50_ns = sorted_recs[n_all // 2]["duration_ns"]
 
     # Cross-worker slow-path interval overlap correlation (catches victim
@@ -304,6 +308,8 @@ def summarize_batches(
         )
         return wilson_ci95(k, len(subset))
 
+    MIN_TX_WAIT_FLOOR_NS = 5_000
+
     def overlap_with_wait_stats(subset: list[dict[str, int]]) -> dict[str, Any]:
         k = 0
         for r in subset:
@@ -313,12 +319,9 @@ def summarize_batches(
             if not in_overlap:
                 continue
             dur = r["duration_ns"]
-            tx_wait_share = (
-                (r["tx_gate_read_wait_ns"] + r["tx_gate_write_wait_ns"]) / dur
-                if dur > 0
-                else 0.0
-            )
-            if tx_wait_share >= 0.05:
+            tx_wait_ns = r["tx_gate_read_wait_ns"] + r["tx_gate_write_wait_ns"]
+            tx_wait_share = (tx_wait_ns / dur) if dur > 0 else 0.0
+            if tx_wait_ns >= MIN_TX_WAIT_FLOOR_NS and tx_wait_share >= 0.05:
                 k += 1
         return wilson_ci95(k, len(subset))
 
@@ -714,8 +717,15 @@ def main(argv: list[str] | None = None) -> int:
         windows: dict[str, dict[str, int]] = {}
         if args.windows_json is not None:
             w_raw = json.loads(args.windows_json.read_text(encoding="utf-8"))
+            if not isinstance(w_raw, dict):
+                raise ValueError(f"malformed windows JSON (expected object): {args.windows_json}")
             for cname, wobj in w_raw.items():
                 windows[cname] = {k: int(v) for k, v in wobj.items()}
+            missing_win_cells = [c for c in ALL_CELLS if c not in windows]
+            if missing_win_cells:
+                raise ValueError(
+                    f"--windows-json missing required cell entries: {missing_win_cells}"
+                )
 
         if args.timed_raw_dir is not None:
             timed_reanchor = analyze_timed_raw_dir(args.timed_raw_dir, args.blocks)
