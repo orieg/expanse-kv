@@ -1633,13 +1633,30 @@ fn tcp_aof_eviction_and_type_reuse_replays_cleanly_across_policies() {
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
 
+/// Parses the bound port from a complete `expanse-kv listening on <addr>` line
+/// in the subprocess stderr file. Ignores incomplete trailing lines and ignores
+/// the separate `expanse-kv metrics listening on ...` line.
+fn parse_listening_port_from_stderr(bytes: &[u8]) -> Option<u16> {
+    const PREFIX: &str = "expanse-kv listening on ";
+    let text = String::from_utf8_lossy(bytes);
+    let (complete, _) = text.rsplit_once('\n')?;
+    for line in complete.lines() {
+        if let Some(addr_str) = line.strip_prefix(PREFIX)
+            && let Ok(addr) = addr_str.trim().parse::<std::net::SocketAddr>()
+            && addr.port() != 0
+        {
+            return Some(addr.port());
+        }
+    }
+    None
+}
+
 /// Shared helper for subprocess-spawning `SIGKILL` integration tests.
 ///
 /// Redirects child stderr to a temp file, kills and reaps the child on `Drop`
 /// (including panic unwind), and formats full diagnostics (`policy`, `SET`
 /// index, `try_wait()` exit status, `port`, and stderr tail) on connect
-/// failure, EOF, or unexpected reply. Does not add retries or alter port
-/// selection.
+/// failure, EOF, or unexpected reply. Does not add retries of test bodies.
 struct SubprocessGuard {
     child: std::process::Child,
     stderr_path: std::path::PathBuf,
@@ -1669,6 +1686,67 @@ impl SubprocessGuard {
             port,
             policy: policy.to_string(),
         }
+    }
+
+    /// Spawns `expanse-kv serve --bind 127.0.0.1 --port 0 <extra_args...>` and
+    /// waits until the child prints `expanse-kv listening on 127.0.0.1:<port>`
+    /// to its stderr file, eliminating the probe-bind-then-drop port race and
+    /// binding readiness strictly to this child process.
+    fn spawn_ephemeral(
+        bin: &str,
+        extra_args: &[&str],
+        stderr_path: std::path::PathBuf,
+        policy: &str,
+    ) -> Self {
+        let mut args = Vec::with_capacity(5 + extra_args.len());
+        args.extend_from_slice(&["serve", "--bind", "127.0.0.1", "--port", "0"]);
+        args.extend_from_slice(extra_args);
+        let mut guard = Self::spawn(bin, &args, stderr_path, 0, policy);
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        loop {
+            if let Ok(bytes) = std::fs::read(&guard.stderr_path)
+                && let Some(port) = parse_listening_port_from_stderr(&bytes)
+            {
+                guard.port = port;
+                return guard;
+            }
+            match guard.child.try_wait() {
+                Ok(Some(_)) => {
+                    panic!(
+                        "{}",
+                        guard.format_diagnostics(
+                            None,
+                            "expanse-kv subprocess exited before reporting listening address"
+                        )
+                    );
+                }
+                Ok(None) => {}
+                Err(e) => {
+                    panic!(
+                        "{}",
+                        guard.format_diagnostics(
+                            None,
+                            &format!("try_wait failed while waiting for listening address: {e}")
+                        )
+                    );
+                }
+            }
+            if std::time::Instant::now() >= deadline {
+                panic!(
+                    "{}",
+                    guard.format_diagnostics(
+                        None,
+                        "expanse-kv subprocess did not report listening address within 10s"
+                    )
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+    }
+
+    fn port(&self) -> u16 {
+        self.port
     }
 
     fn kill_and_wait(&mut self) {
@@ -1858,6 +1936,146 @@ fn subprocess_guard_waits_for_delayed_child_exit_in_diagnostics() {
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
 
+/// Discriminating test for the `#121` probe-bind-then-drop port race fix:
+///
+/// 1. Parser contract: `parse_listening_port_from_stderr` ignores the
+///    `expanse-kv metrics listening on ...` line and incomplete trailing lines,
+///    and parses the exact `expanse-kv listening on <addr>` line.
+/// 2. Probe-drop failure mode (old pattern): when a sibling listener occupies
+///    the probed port (accepts and closes), a child spawned with `--port <p>`
+///    exits non-zero while `TcpStream::connect` succeeds against the wrong
+///    listener and hits unexpected EOF (`n == 0`) on `PING`.
+/// 3. `spawn_ephemeral` (`--port 0`): while that sibling listener still holds
+///    its port, `spawn_ephemeral` returns the child's own OS-assigned port
+///    (`!= occupied_port`), `PING` returns `+PONG\r\n`, and after
+///    `kill_and_wait()` connecting to that port is refused.
+#[test]
+fn subprocess_guard_spawn_ephemeral_avoids_probe_drop_port_hijack() {
+    assert_eq!(
+        parse_listening_port_from_stderr(
+            b"expanse-kv metrics listening on http://127.0.0.1:9121/metrics\n"
+        ),
+        None,
+        "must ignore metrics listening line"
+    );
+    assert_eq!(
+        parse_listening_port_from_stderr(b"expanse-kv listening on 127.0.0.1:4567"),
+        None,
+        "must ignore incomplete trailing line without newline"
+    );
+    assert_eq!(
+        parse_listening_port_from_stderr(
+            b"expanse-kv listening on 127.0.0.1:45678\nexpanse-kv metrics listening on http://127.0.0.1:9121/metrics\n"
+        ),
+        Some(45678),
+        "must parse exact listening line"
+    );
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-port-race-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let rt = build_rt();
+
+    // Sibling listener occupying a port (simulates another test grabbing a
+    // probe-dropped port before the expanse-kv subprocess binds it).
+    let sibling = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let occupied_port = sibling.local_addr().unwrap().port();
+    let sibling_handle = std::thread::spawn(move || {
+        if let Ok((mut stream, _)) = sibling.accept() {
+            // Drain the incoming RESP request before closing so the kernel
+            // sends a clean FIN (EOF) rather than RST on unread data, matching
+            // a sibling HTTP/RESP listener closing the connection.
+            let mut sink = [0u8; 64];
+            let _ = std::io::Read::read(&mut stream, &mut sink);
+            drop(stream);
+        }
+        // Keep the listener bound until after spawn_ephemeral binds its own port.
+        sibling
+    });
+
+    // (a) Old probe-drop pattern: child fails to bind occupied_port, while
+    // client connect succeeds against the wrong listener and hits EOF.
+    let occupied_str = occupied_port.to_string();
+    let mut collided = SubprocessGuard::spawn(
+        bin,
+        &["serve", "--bind", "127.0.0.1", "--port", &occupied_str],
+        tmp_dir.join("collided.stderr"),
+        occupied_port,
+        "collided",
+    );
+    let collided_status = collided.child.wait().expect("wait for collided child");
+    assert!(
+        !collided_status.success(),
+        "expected child bound to occupied port {occupied_port} to exit non-zero"
+    );
+    rt.block_on(async {
+        let mut wrong_peer = TcpStream::connect(("127.0.0.1", occupied_port))
+            .await
+            .expect("sibling listener must still accept on occupied port");
+        wrong_peer.write_all(&encode_cmd(&[b"PING"])).await.unwrap();
+        let mut buf = [0u8; 64];
+        let n = wrong_peer.read(&mut buf).await.unwrap();
+        assert_eq!(
+            n, 0,
+            "wrong peer should close with EOF rather than returning +PONG"
+        );
+    });
+    drop(collided);
+
+    // (b) spawn_ephemeral (--port 0): binds its own distinct port while the
+    // sibling listener is still alive, answers +PONG, and refuses connections
+    // after kill_and_wait().
+    let mut guard =
+        SubprocessGuard::spawn_ephemeral(bin, &[], tmp_dir.join("ephemeral.stderr"), "ephemeral");
+    let bound_port = guard.port();
+    assert_ne!(
+        bound_port, occupied_port,
+        "spawn_ephemeral must bind a distinct port from the occupied sibling port"
+    );
+
+    rt.block_on(async {
+        let mut client = TcpStream::connect(("127.0.0.1", bound_port))
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}",
+                    guard.format_diagnostics(
+                        None,
+                        &format!("connect to ephemeral port failed: {e}")
+                    )
+                )
+            });
+        let r = guard.send_and_recv(&mut client, &[b"PING"], None).await;
+        assert_eq!(
+            r,
+            b"+PONG\r\n",
+            "{}",
+            guard.format_diagnostics(None, &format!("unexpected PING reply: {r:?}"))
+        );
+    });
+
+    guard.kill_and_wait();
+    rt.block_on(async {
+        let res = TcpStream::connect(("127.0.0.1", bound_port)).await;
+        assert!(
+            res.is_err(),
+            "ephemeral port {bound_port} must refuse connections after child SIGKILL"
+        );
+    });
+
+    let sibling = sibling_handle.join().expect("sibling thread panicked");
+    drop(sibling);
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
+
 #[test]
 fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
     use expanse_kv_engine::{EngineConfig, EvictionPolicy};
@@ -1879,21 +2097,9 @@ fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
     for fsync_str in ["always", "everysec", "no"] {
         let aof_path = tmp_dir.join(format!("sigkill_{fsync_str}.aof"));
         let stderr_path = tmp_dir.join(format!("sigkill_{fsync_str}.stderr"));
-        // Reserve an ephemeral port and release it just before spawning the server.
-        let port = {
-            let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-            probe.local_addr().unwrap().port()
-        };
-
-        let port_str = port.to_string();
-        let mut guard = SubprocessGuard::spawn(
+        let mut guard = SubprocessGuard::spawn_ephemeral(
             bin,
             &[
-                "serve",
-                "--bind",
-                "127.0.0.1",
-                "--port",
-                &port_str,
                 "--maxmemory",
                 "16384",
                 "--eviction",
@@ -1904,9 +2110,10 @@ fn tcp_aof_eviction_sigkill_recovery_across_fsync_policies() {
                 fsync_str,
             ],
             stderr_path,
-            port,
             fsync_str,
         );
+        let port = guard.port();
+        assert_ne!(port, 0, "ephemeral port must be non-zero");
 
         let addr = format!("127.0.0.1:{port}");
         let deadline = Instant::now() + Duration::from_secs(10);
@@ -2011,28 +2218,14 @@ fn tcp_aof_no_idle_tick_survives_sigkill() {
 
     let aof_path = tmp_dir.join("appendonly.aof");
     let stderr_path = tmp_dir.join("appendonly.stderr");
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-
-    let port_str = port.to_string();
-    let mut guard = SubprocessGuard::spawn(
+    let mut guard = SubprocessGuard::spawn_ephemeral(
         bin,
-        &[
-            "serve",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &port_str,
-            "--aof",
-            aof_path.to_str().unwrap(),
-            "--fsync",
-            "no",
-        ],
+        &["--aof", aof_path.to_str().unwrap(), "--fsync", "no"],
         stderr_path,
-        port,
         "no",
     );
+    let port = guard.port();
+    assert_ne!(port, 0, "ephemeral port must be non-zero");
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
@@ -2156,28 +2349,14 @@ fn sigkill_zero_acked_write_loss_under_everysec_and_no() {
         for (cycle_idx, &(per_conn, pipe_depth, val_len)) in cycles.iter().enumerate() {
             let aof_path = tmp_dir.join(format!("sigkill_{fsync_str}_c{cycle_idx}.aof"));
             let stderr_path = tmp_dir.join(format!("sigkill_{fsync_str}_c{cycle_idx}.stderr"));
-            let port = {
-                let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-                probe.local_addr().unwrap().port()
-            };
-            let port_str = port.to_string();
-            let mut guard = SubprocessGuard::spawn(
+            let mut guard = SubprocessGuard::spawn_ephemeral(
                 bin,
-                &[
-                    "serve",
-                    "--bind",
-                    "127.0.0.1",
-                    "--port",
-                    &port_str,
-                    "--aof",
-                    aof_path.to_str().unwrap(),
-                    "--fsync",
-                    fsync_str,
-                ],
+                &["--aof", aof_path.to_str().unwrap(), "--fsync", fsync_str],
                 stderr_path,
-                port,
                 fsync_str,
             );
+            let port = guard.port();
+            assert_ne!(port, 0, "ephemeral port must be non-zero");
 
             let addr = format!("127.0.0.1:{port}");
             let deadline = Instant::now() + Duration::from_secs(10);
@@ -2202,13 +2381,18 @@ fn sigkill_zero_acked_write_loss_under_everysec_and_no() {
             // Run 4 concurrent TCP connections sending pipelined SET batches.
             let num_conns = 4usize;
             let val_payload = vec![b'x'; val_len];
-            rt.block_on(async {
+            let batch_err: Option<(Option<u32>, String)> = rt.block_on(async {
                 let mut tasks = Vec::with_capacity(num_conns);
                 for c in 0..num_conns {
                     let addr_c = addr.clone();
                     let val_c = val_payload.clone();
                     tasks.push(tokio::spawn(async move {
-                        let mut stream = TcpStream::connect(&addr_c).await.unwrap();
+                        let mut stream = TcpStream::connect(&addr_c).await.map_err(|e| {
+                            (
+                                None,
+                                format!("conn {c} connect failed under {fsync_str} cycle {cycle_idx}: {e}"),
+                            )
+                        })?;
                         let mut sent = 0usize;
                         while sent < per_conn {
                             let batch = pipe_depth.min(per_conn - sent);
@@ -2228,25 +2412,68 @@ fn sigkill_zero_acked_write_loss_under_everysec_and_no() {
                                 req.extend_from_slice(&val_c);
                                 req.extend_from_slice(b"\r\n");
                             }
-                            stream.write_all(&req).await.unwrap();
+                            stream.write_all(&req).await.map_err(|e| {
+                                (
+                                    Some(sent as u32),
+                                    format!("conn {c} write_all failed under {fsync_str} cycle {cycle_idx}: {e}"),
+                                )
+                            })?;
                             let mut resp = vec![0u8; batch * 5];
-                            stream.read_exact(&mut resp).await.unwrap();
-                            assert!(
-                                resp.as_chunks::<5>().0.iter().all(|chunk| chunk == b"+OK\r\n"),
-                                "unexpected pipelined reply under {fsync_str} cycle {cycle_idx}: {:?}",
-                                String::from_utf8_lossy(&resp)
-                            );
+                            stream.read_exact(&mut resp).await.map_err(|e| {
+                                (
+                                    Some(sent as u32),
+                                    format!("conn {c} read_exact failed under {fsync_str} cycle {cycle_idx}: {e}"),
+                                )
+                            })?;
+                            if !resp.as_chunks::<5>().0.iter().all(|chunk| chunk == b"+OK\r\n") {
+                                return Err((
+                                    Some(sent as u32),
+                                    format!(
+                                        "conn {c} unexpected pipelined reply under {fsync_str} cycle {cycle_idx}: {:?}",
+                                        String::from_utf8_lossy(&resp)
+                                    ),
+                                ));
+                            }
                             sent += batch;
                         }
+                        Ok::<(), (Option<u32>, String)>(())
                     }));
                 }
+                let mut first_err = None;
                 for t in tasks {
-                    t.await.unwrap();
+                    match t.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(err)) => {
+                            if first_err.is_none() {
+                                first_err = Some(err);
+                            }
+                        }
+                        Err(e) => {
+                            if first_err.is_none() {
+                                first_err = Some((None, format!("client task join error: {e}")));
+                            }
+                        }
+                    }
                 }
+                first_err
             });
+            assert!(
+                batch_err.is_none(),
+                "{}",
+                batch_err
+                    .map(|(set_idx, detail)| guard.format_diagnostics(set_idx, &detail))
+                    .unwrap_or_default()
+            );
 
             // Immediate SIGKILL (0 ms post-ack wait).
             guard.kill_and_wait();
+            assert!(
+                std::fs::metadata(&aof_path)
+                    .expect("AOF file must exist after SIGKILL")
+                    .len()
+                    > 0,
+                "AOF file must be non-empty after immediate SIGKILL under --fsync {fsync_str} cycle {cycle_idx}"
+            );
 
             // Replay AOF and assert ZERO acknowledged writes lost.
             let replay_cfg = ServerConfig {
@@ -2389,19 +2616,9 @@ fn tls_finalize_batch_aof_survives_sigkill() {
         .expect("run openssl to sign leaf cert");
     assert!(s3.success(), "openssl leaf signing failed");
 
-    let port = {
-        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-        probe.local_addr().unwrap().port()
-    };
-    let port_str = port.to_string();
-    let mut guard = SubprocessGuard::spawn(
+    let mut guard = SubprocessGuard::spawn_ephemeral(
         bin,
         &[
-            "serve",
-            "--bind",
-            "127.0.0.1",
-            "--port",
-            &port_str,
             "--tls-cert",
             cert_path.to_str().unwrap(),
             "--tls-key",
@@ -2412,9 +2629,10 @@ fn tls_finalize_batch_aof_survives_sigkill() {
             "everysec",
         ],
         stderr_path,
-        port,
         "tls-everysec",
     );
+    let port = guard.port();
+    assert_ne!(port, 0, "ephemeral port must be non-zero");
 
     let mut roots = RootCertStore::empty();
     for cert in CertificateDer::pem_file_iter(&ca_cert).unwrap() {
@@ -2449,7 +2667,15 @@ fn tls_finalize_batch_aof_survives_sigkill() {
             }
         };
         let server_name = ServerName::try_from("localhost").unwrap().to_owned();
-        let mut tls = connector.connect(server_name, tcp).await.unwrap();
+        let mut tls = connector
+            .connect(server_name, tcp)
+            .await
+            .unwrap_or_else(|e| {
+                panic!(
+                    "{}",
+                    guard.format_diagnostics(None, &format!("TLS handshake failed: {e}"))
+                )
+            });
 
         let mut req = Vec::with_capacity(count * 48);
         for i in 0..count {
@@ -2466,20 +2692,48 @@ fn tls_finalize_batch_aof_survives_sigkill() {
                 .as_bytes(),
             );
         }
-        tls.write_all(&req).await.unwrap();
-        tls.flush().await.unwrap();
+        tls.write_all(&req).await.unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                guard.format_diagnostics(Some(0), &format!("TLS write_all failed: {e}"))
+            )
+        });
+        tls.flush().await.unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                guard.format_diagnostics(Some(0), &format!("TLS flush failed: {e}"))
+            )
+        });
 
         let mut resp = vec![0u8; count * 5];
-        tls.read_exact(&mut resp).await.unwrap();
+        tls.read_exact(&mut resp).await.unwrap_or_else(|e| {
+            panic!(
+                "{}",
+                guard.format_diagnostics(Some(0), &format!("TLS read_exact failed: {e}"))
+            )
+        });
         assert!(
             resp.as_chunks::<5>().0.iter().all(|c| c == b"+OK\r\n"),
-            "unexpected TLS pipelined reply: {:?}",
-            String::from_utf8_lossy(&resp)
+            "{}",
+            guard.format_diagnostics(
+                Some(0),
+                &format!(
+                    "unexpected TLS pipelined reply: {:?}",
+                    String::from_utf8_lossy(&resp)
+                )
+            )
         );
     });
 
     // Immediate SIGKILL (0 ms post-ack wait).
     guard.kill_and_wait();
+    assert!(
+        std::fs::metadata(&aof_path)
+            .expect("TLS AOF file must exist after SIGKILL")
+            .len()
+            > 0,
+        "TLS AOF file must be non-empty after immediate SIGKILL"
+    );
 
     // Replay AOF and assert every TLS-acknowledged write survived.
     let replay_cfg = ServerConfig {
