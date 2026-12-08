@@ -52,7 +52,7 @@ PORT=16398
 CLIENT_SHA="8beaa165018716ca15106654d5fe3cebed58bac0"
 PARENT_SHA="19321a0419079754aa5bec50a611375fdd1fbb29"
 MAIN_SHA="93e22b41e45af6f5f770e426d9910fdca919ba6f"
-DIAG_SHA="HEAD"
+DIAG_SHA="62aa604c7e28bc9f9f08cb91d9481a414733d57b"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -131,7 +131,7 @@ PROF_CELLS=(
 
 if [[ "$DRY_RUN" -eq 1 ]]; then
   cat <<EOF
-[dry-run] #117 post-Redesign-D diagnostic plan (DRAFT — NOT LOCKED)
+[dry-run] #117 post-Redesign-D diagnostic plan (LOCKED)
   client_sha:       ${CLIENT_SHA}
   parent_sha:       ${PARENT_SHA}
   main_sha:         ${MAIN_SHA}
@@ -149,11 +149,6 @@ if [[ "$DRY_RUN" -eq 1 ]]; then
   analyzer:         python3 scripts/analyze_issue117_diag.py --telemetry-dir ${ART_DIR}/telemetry --snapshots-jsonl ${ART_DIR}/logs/host_snapshots.jsonl --timed-raw-dir ${ART_DIR}/timed_raw --observer-dir ${ART_DIR}/observer_effect --windows-json ${ART_DIR}/telemetry/windows.json --blocks ${BLOCKS} --max-foreign-cpu-pct ${MAX_FOREIGN_CPU_PCT} --min-free-gib ${MIN_FREE_GIB} --max-pre-loadavg-1m ${MAX_PRE_LOADAVG_1M} --out-json ${OUT_PREFIX}.json
 EOF
   exit 0
-fi
-
-if [[ "$SCRATCH" -ne 1 ]]; then
-  echo "ERROR: diag_issue117_batch_telemetry.sh is in DRAFT (not locked); pass --dry-run or --scratch (under results/quick/) until locked by owner approval." >&2
-  exit 1
 fi
 
 if [[ -n "$(git status --porcelain)" && "$ALLOW_DIRTY" -ne 1 ]]; then

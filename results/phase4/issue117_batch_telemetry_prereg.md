@@ -1,6 +1,6 @@
-# Pre-Registration (DRAFT): `#117` Post-Redesign-D Per-Batch Eviction Telemetry & Re-Anchor
+# Pre-Registration (LOCKED): `#117` Post-Redesign-D Per-Batch Eviction Telemetry & Re-Anchor
 
-**Status:** `DRAFT` (**NOT LOCKED** — arm SHAs pinned below for review; telemetry arm SHA `<TBD at lock>` will be finalized before any EC2 execution; `AGENTS.md` §8.7, §8.8).  
+**Status:** `LOCKED` (owner-approved; `AGENTS.md` §8.7, §8.8).  
 **Novelty tier:** `Engineering` (instrument-backed diagnostic attribution of the two residual slowdowns tracked in `#117` on post-Redesign-D `main`; **no blocking throughput or latency threshold**, **no pass/fail merge gate**).  
 **Results path:** Scratch / diagnostic runs write strictly under `results/quick/` (gitignored, `AGENTS.md` §8.5); committed results (if approved by owner) will live under `results/phase4/issue117_batch_telemetry/`.
 
@@ -22,7 +22,7 @@
 
 ---
 
-## 2. Arms, Matrix, Schedule & Host Hygiene (DRAFT — Not Locked)
+## 2. Arms, Matrix, Schedule & Host Hygiene (LOCKED)
 
 | Role | Arm ID | Pinned Commit SHA | Build Flags | Purpose |
 | :--- | :--- | :--- | :--- | :--- |
@@ -30,7 +30,7 @@
 | Pre-`#105` reference | `parent` | `19321a0419079754aa5bec50a611375fdd1fbb29` | `--release` (`RUSTFLAGS="-C force-frame-pointers=yes"`) | Exact parent of PR `#105` (timed + `perf diff`) |
 | Current `main` | `main` | `93e22b41e45af6f5f770e426d9910fdca919ba6f` | `--release` (`RUSTFLAGS="-C force-frame-pointers=yes"`) | Post-Redesign-D uninstrumented server (timed + `perf diff`) |
 | Null control | `main_null` | `93e22b41e45af6f5f770e426d9910fdca919ba6f` | Byte-identical copy of `main` binary (`bins/main_null/expanse-kv`) | Equivalence control (`main_null / main` 4-block `t` 95% CI inside `[0.96, 1.04]` `(target)`) + `perf diff` noise band |
-| Per-batch telemetry | `main_diag` | `<TBD at lock>` | `--release --features diag-batch-telemetry` (`RUSTFLAGS="-C force-frame-pointers=yes"`) | Untimed per-batch NDJSON dump (`EXPANSE_BATCH_TELEMETRY_PATH`); identical `RUSTFLAGS` to `main` for unconfounded observer-effect check; never mixed into Phase A timed re-anchor |
+| Per-batch telemetry | `main_diag` | `62aa604c7e28bc9f9f08cb91d9481a414733d57b` | `--release --features diag-batch-telemetry` (`RUSTFLAGS="-C force-frame-pointers=yes"`) | Untimed per-batch NDJSON dump (`EXPANSE_BATCH_TELEMETRY_PATH`); identical `RUSTFLAGS` to `main` for unconfounded observer-effect check; never mixed into Phase A timed re-anchor |
 
 - **Workload matrix (all 5 `#117` cells; `N = 50,000`, `64 B` values, `32` conns):**
   1. `evict_nopressure_p16_everysec` (`maxmemory = 0`, `P = 16`, `everysec`, `6,000,000` ops/rep)
