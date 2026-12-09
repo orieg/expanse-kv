@@ -10,6 +10,7 @@
 
 pub mod cursor;
 pub mod engine;
+mod eviction;
 pub mod slab;
 
 pub use engine::{

@@ -23,6 +23,7 @@ use tokio_rustls::TlsAcceptor;
 
 use crate::config::ServerConfig;
 use crate::router::{ConnState, ServerState};
+use crate::tls::{ClientAuthPolicy, client_cert_verifier};
 
 /// Bound and initialized `expanse-kv` server ready to accept connections.
 pub struct RunningServer {
@@ -35,7 +36,11 @@ pub struct RunningServer {
     active_expire_interval_ms: u64,
 }
 
-fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, String> {
+fn load_tls_acceptor(
+    cert_path: &Path,
+    key_path: &Path,
+    client_auth: &ClientAuthPolicy,
+) -> Result<TlsAcceptor, String> {
     let certs: Vec<CertificateDer<'static>> = CertificateDer::pem_file_iter(cert_path)
         .map_err(|e| format!("failed to open TLS cert `{}`: {e}", cert_path.display()))?
         .collect::<Result<Vec<_>, _>>()
@@ -49,10 +54,11 @@ fn load_tls_acceptor(cert_path: &Path, key_path: &Path) -> Result<TlsAcceptor, S
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| format!("failed to load TLS key `{}`: {e}", key_path.display()))?;
     let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let client_verifier = client_cert_verifier(client_auth, Arc::clone(&provider))?;
     let tls_cfg = RustlsServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| format!("TLS protocol config error: {e}"))?
-        .with_no_client_auth()
+        .with_client_cert_verifier(client_verifier)
         .with_single_cert(certs, key)
         .map_err(|e| format!("invalid TLS cert/key pair: {e}"))?;
     Ok(TlsAcceptor::from(Arc::new(tls_cfg)))
@@ -65,8 +71,13 @@ impl RunningServer {
     /// Returns an error string if AOF replay or TCP binding fails.
     pub async fn bind(config: &ServerConfig) -> Result<Self, String> {
         let tls_acceptor = match (&config.tls_cert, &config.tls_key) {
-            (Some(cert), Some(key)) => Some(load_tls_acceptor(cert, key)?),
-            (None, None) => None,
+            (Some(cert), Some(key)) => Some(load_tls_acceptor(cert, key, &config.tls_client_auth)?),
+            (None, None) => {
+                if config.tls_client_auth != ClientAuthPolicy::Disabled {
+                    return Err("tls_client_auth requires tls_cert and tls_key".to_string());
+                }
+                None
+            }
             _ => {
                 return Err("both tls_cert and tls_key must be configured together".to_string());
             }

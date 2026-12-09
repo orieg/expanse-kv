@@ -35,6 +35,11 @@ const TAG_EOF: u8 = 0xFF;
 /// Maximum byte length accepted for a single snapshot key or value (512 MiB).
 const MAX_BLOB_LEN: usize = 512 * 1024 * 1024;
 
+/// Largest buffer growth step when reading a blob. A blob's buffer grows only
+/// as its bytes arrive, so a declared length never sizes an allocation by
+/// itself.
+const BLOB_READ_CHUNK: usize = 64 * 1024;
+
 /// A logical keyspace record serialized in a binary snapshot.
 #[derive(Debug, Clone, PartialEq)]
 pub enum SnapshotRecord {
@@ -96,7 +101,8 @@ pub enum SnapshotError {
     },
     /// Unexpected extra bytes after the CRC64 trailer.
     TrailingBytes,
-    /// Invalid value encoding (e.g. NaN score, oversized blob, or invalid TTL flag).
+    /// Invalid value encoding (e.g. NaN score, oversized or truncated blob, or
+    /// invalid TTL flag).
     CorruptFormat(&'static str),
     /// Callback rejected a loaded record.
     Apply(String),
@@ -398,8 +404,21 @@ impl<R: Read> HashedReader<R> {
         if len > MAX_BLOB_LEN {
             return Err(SnapshotError::CorruptFormat("blob length exceeds limit"));
         }
-        let mut out = vec![0u8; len];
-        self.read_exact_hashed(&mut out)?;
+        // The length prefix is untrusted: grow the buffer one bounded chunk
+        // at a time as bytes arrive, so a short input that declares a large
+        // blob fails after allocating at most what it supplied plus one chunk.
+        let mut out = Vec::with_capacity(len.min(BLOB_READ_CHUNK));
+        while out.len() < len {
+            let start = out.len();
+            let step = (len - start).min(BLOB_READ_CHUNK);
+            out.resize(start + step, 0);
+            match self.read_exact_hashed(&mut out[start..]) {
+                Err(SnapshotError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof => {
+                    return Err(SnapshotError::CorruptFormat("truncated blob"));
+                }
+                other => other?,
+            }
+        }
         Ok(out)
     }
 
@@ -668,6 +687,100 @@ mod tests {
 
         let err = load_snapshot_from_reader(buf.as_slice(), |_| Ok(())).unwrap_err();
         assert!(matches!(err, SnapshotError::TrailingBytes));
+    }
+
+    /// Reader that records the largest buffer any `read` call was handed.
+    ///
+    /// `read_exact` passes its whole destination slice to `read`, so the
+    /// largest slice seen is a lower bound on the largest buffer the loader
+    /// allocated for a single blob before any of its bytes were confirmed.
+    struct MaxReadProbe<'a> {
+        inner: &'a [u8],
+        max_buf: usize,
+    }
+
+    impl Read for MaxReadProbe<'_> {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            self.max_buf = self.max_buf.max(buf.len());
+            self.inner.read(buf)
+        }
+    }
+
+    fn header_then_string_tag() -> Vec<u8> {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(&SNAPSHOT_MAGIC);
+        raw.extend_from_slice(&SNAPSHOT_VERSION.to_be_bytes());
+        raw.extend_from_slice(&0u16.to_be_bytes());
+        raw.push(TAG_STRING);
+        raw
+    }
+
+    #[test]
+    fn truncated_blob_with_huge_declared_length_is_rejected_without_preallocating() {
+        // 15 bytes of input declaring a key of MAX_BLOB_LEN (512 MiB) bytes.
+        let mut raw = header_then_string_tag();
+        raw.extend_from_slice(&(MAX_BLOB_LEN as u32).to_be_bytes());
+        raw.extend_from_slice(b"abc");
+
+        let mut probe = MaxReadProbe {
+            inner: raw.as_slice(),
+            max_buf: 0,
+        };
+        let err = load_snapshot_from_reader(&mut probe, |_| Ok(())).unwrap_err();
+        assert!(
+            probe.max_buf <= BLOB_READ_CHUNK,
+            "loader handed a {}-byte buffer to read for a 3-byte input",
+            probe.max_buf
+        );
+        assert!(
+            matches!(err, SnapshotError::CorruptFormat("truncated blob")),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn blob_length_above_cap_is_rejected_before_reading_payload() {
+        let mut raw = header_then_string_tag();
+        raw.extend_from_slice(&(MAX_BLOB_LEN as u32 + 1).to_be_bytes());
+        let err = load_snapshot_from_reader(raw.as_slice(), |_| Ok(())).unwrap_err();
+        assert!(matches!(
+            err,
+            SnapshotError::CorruptFormat("blob length exceeds limit")
+        ));
+    }
+
+    #[test]
+    fn blobs_spanning_several_read_chunks_roundtrip_exactly() {
+        // Lengths at and around chunk boundaries, with position-dependent bytes
+        // so a misplaced or dropped chunk changes the decoded value.
+        for len in [
+            0,
+            1,
+            BLOB_READ_CHUNK - 1,
+            BLOB_READ_CHUNK,
+            BLOB_READ_CHUNK + 1,
+            3 * BLOB_READ_CHUNK + 7,
+        ] {
+            let value: Vec<u8> = (0..len).map(|i| (i % 251) as u8).collect();
+            let record = SnapshotRecord::String {
+                key: b"big".to_vec(),
+                value,
+                expiry_ms: Some(7),
+            };
+            let mut buf = Vec::new();
+            let mut w = SnapshotWriter::start(&mut buf).unwrap();
+            w.write_record(&record).unwrap();
+            let (_out, saved) = w.finish().unwrap();
+
+            let mut loaded = Vec::new();
+            let stats = load_snapshot_from_reader(buf.as_slice(), |rec| {
+                loaded.push(rec);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(stats, saved, "len={len}");
+            assert_eq!(loaded, vec![record], "len={len}");
+        }
     }
 
     #[test]
