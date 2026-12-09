@@ -96,7 +96,7 @@ flowchart LR
 - **RESP2** (full support) and **RESP3** (`HELLO 3`, Maps, Sets, Booleans, Nulls, Push frames).
 - Pipelining (batched socket reads/writes, amortized syscalls).
 - Inline commands (`PING\r\n`) for diagnostics and `redis-cli` compatibility.
-- TLS 1.3 via `rustls` (optional mTLS).
+- TLS 1.3 via `rustls` (optional mTLS: `--tls-client-ca <PEM>` enables client-certificate verification; `--tls-client-auth required|optional`, default `required`; off when the CA flag is absent).
 
 ### 4.2 Command Matrix (MVP)
 - **Connection / Server:** `PING`, `ECHO`, `HELLO`, `AUTH`, `QUIT`, `INFO`, `DBSIZE`, `FLUSHDB`, `MEMORY USAGE`, `COMMAND DOCS` (minimal).
