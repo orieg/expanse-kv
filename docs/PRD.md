@@ -178,6 +178,10 @@ All performance and memory claims in this project are governed by the following 
 5. **Preconditions & dynamic provenance capture:** Every gate specifies exact operating preconditions (core count, key/value size, distribution, pipeline depth, verified idle host load). The harness dynamically captures CPU model, kernel, start/end load averages, `expanse-trie` version/SHA, and `harness_sha` into JSON artifacts—no hardcoded environment constants.
 6. **Phase-local metric decomposition:** Early phases gate only the local sub-metrics they deliver (parser throughput, local engine correctness, memory envelope); end-to-end networked QPS and p99 latency are gated only in Phase 3 once the full server exists.
 7. **Numeric tagging:** Every number in this PRD and its reports is tagged `(target)`, `(projected)`, or `(measured: <hardware>, <commit>)`.
+8. **Disclosed harness asymmetries in `scripts/bench_comparative.sh` (issue #146):**
+   - **Dragonfly seccomp:** the Dragonfly container runs with `--security-opt seccomp=unconfined` so it can use `io_uring`, which Docker's default seccomp profile blocks. The Valkey containers and the `expanse-kv` host process run without this relaxation and do not use `io_uring`.
+   - **`SCAN` workload scope:** the `prefix_scan` cell times a full cursor sweep (`SCAN` from cursor `0` until the server returns `0`, `MATCH org:0000:* COUNT 100`), one connection per port with all ports swept concurrently, reporting the slowest port. It measures sweep throughput, not single-call or cursor-seek latency.
+   - **RSS sources:** `expanse-kv` RSS is `VmRSS` read from `/proc/<pid>/status`; Valkey and Dragonfly RSS is each server's self-reported `used_memory_rss` from `INFO memory`, summed across Valkey shards. The two sources have not been cross-checked on a common process, so cross-engine memory ratios carry this accounting difference.
 
 ---
 
