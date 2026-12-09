@@ -1,6 +1,9 @@
 //! Core in-memory KV engine (`docs/PRD.md` §3, §4.2, §7 Phase 2).
 
 use crate::cursor::{collect_prefix, scan_prefix_batch, scan_range_forward, scan_range_reverse};
+use crate::eviction::{
+    Popped, Selector, ShardEvictionState, ShardView, VictimSelector, candidate_unchanged,
+};
 use crate::slab::{INLINE_MAX_LEN, KeyType, SlotEntry, SlotPayload, ValueSlab};
 use core::fmt;
 use expanse_kv_core::key::{
@@ -329,19 +332,6 @@ impl fmt::Display for EngineError {
 
 impl std::error::Error for EngineError {}
 
-/// Maximum number of candidate keys retained per shard for `allkeys-lru`.
-const LRU_POOL_CAP: usize = 16;
-
-/// Per-shard rotating key bookmark and bounded eviction candidate pool for
-/// `allkeys-lru` (`docs/PRD.md` §3.5).
-#[derive(Default)]
-struct LruEvictionState {
-    /// Encoded string key bookmark where the next 16-key scan resumes.
-    cursor: Option<Vec<u8>>,
-    /// Candidate `(lru24, raw_key)` pairs sorted ascending by `lru24` (oldest first).
-    pool: Vec<(u32, Vec<u8>)>,
-}
-
 #[repr(align(64))]
 struct EngineShard {
     /// Ordered map for String (`0x01`), Hash (`0x02`), ZSet (`0x03`, `0x04`).
@@ -350,9 +340,9 @@ struct EngineShard {
     ttl: SyncExpanseOrderedBytesMap,
     /// Coordinates multi-step compound mutations within this shard.
     mutation_lock: Mutex<()>,
-    /// Rotating bookmark + candidate pool for `allkeys-lru` eviction (accessed
-    /// under `mutation_lock`).
-    lru_state: Mutex<LruEvictionState>,
+    /// Eviction-policy state for this shard, such as the `allkeys-lru`
+    /// rotating bookmark and candidate pool (accessed under `mutation_lock`).
+    eviction_state: Mutex<ShardEvictionState>,
 }
 
 impl EngineShard {
@@ -361,7 +351,7 @@ impl EngineShard {
             data: SyncExpanseOrderedBytesMap::new(),
             ttl: SyncExpanseOrderedBytesMap::new(),
             mutation_lock: Mutex::new(()),
-            lru_state: Mutex::new(LruEvictionState::default()),
+            eviction_state: Mutex::new(ShardEvictionState::default()),
         }
     }
 }
@@ -369,6 +359,11 @@ impl EngineShard {
 /// Multi-threaded, memory-safe in-memory KV engine backed by `expanse-trie`.
 pub struct Engine {
     config: EngineConfig,
+    /// Victim selector for `config.eviction_policy` (`crate::eviction`).
+    selector: Selector,
+    /// Whether reads refresh the slab LRU clock: `max_memory > 0` and the
+    /// selected policy tracks LRU.
+    touch_lru: bool,
     /// Power-of-two partitioned `expanse-trie` shards (`P` shards, default 16).
     shards: Box<[EngineShard]>,
     /// `shards.len() - 1` bitmask for fast shard routing.
@@ -413,8 +408,11 @@ impl Engine {
         for _ in 0..num_shards {
             shards.push(EngineShard::new());
         }
+        let selector = Selector::for_policy(config.eviction_policy);
         Self {
             config,
+            selector,
+            touch_lru: config.max_memory > 0 && selector.tracks_lru(),
             shards: shards.into_boxed_slice(),
             shard_mask: num_shards - 1,
             bitmaps: SyncExpanseSet::new(),
@@ -513,7 +511,7 @@ impl Engine {
 
     #[inline]
     fn touch_lru_if_enabled(&self, handle: u64) {
-        if self.config.max_memory > 0 && self.config.eviction_policy == EvictionPolicy::AllKeysLru {
+        if self.touch_lru {
             self.slab.touch_lru(handle, self.lru24_now());
         }
     }
@@ -569,9 +567,10 @@ impl Engine {
         for s in &self.shards {
             s.data.clear();
             s.ttl.clear();
-            let mut lru = s.lru_state.lock().expect("lru state lock poisoned");
-            lru.cursor = None;
-            lru.pool.clear();
+            s.eviction_state
+                .lock()
+                .expect("eviction state lock poisoned")
+                .reset();
         }
         self.bitmaps.clear();
         self.slab.clear();
@@ -749,7 +748,7 @@ impl Engine {
         if limit == 0 || self.mem_used() <= limit {
             return (Vec::new(), Ok(()));
         }
-        if self.config.eviction_policy == EvictionPolicy::NoEviction {
+        if !self.selector.evicts() {
             return (Vec::new(), Err(EngineError::Oom));
         }
         // Fraction-bounded headroom (at most 1/64 of max_memory, capped at 64 KiB)
@@ -802,7 +801,7 @@ impl Engine {
         if limit == 0 || self.mem_used() <= limit {
             return Ok(());
         }
-        if self.config.eviction_policy == EvictionPolicy::NoEviction {
+        if !self.selector.evicts() {
             return Err(EngineError::Oom);
         }
         if self.defer_eviction.load(Ordering::Acquire) {
@@ -832,14 +831,14 @@ impl Engine {
         }
     }
 
-    /// Enforces `config.max_memory` according to `config.eviction_policy`.
+    /// Enforces `config.max_memory` according to the configured eviction policy.
     /// Caller MUST hold `shard.mutation_lock` for `shard_idx`.
     fn enforce_memory_limit_locked(&self, shard_idx: usize) -> Result<(), EngineError> {
         let limit = self.config.max_memory;
         if limit == 0 || self.mem_used() <= limit {
             return Ok(());
         }
-        if self.config.eviction_policy == EvictionPolicy::NoEviction {
+        if !self.selector.evicts() {
             return Err(EngineError::Oom);
         }
         if self.defer_eviction.load(Ordering::Acquire) {
@@ -874,8 +873,7 @@ impl Engine {
     /// any shard `mutation_lock`.
     #[must_use]
     pub fn peek_eviction_candidate(&self, start_shard: usize) -> Option<EvictionCandidate> {
-        if self.config.max_memory == 0 || self.config.eviction_policy == EvictionPolicy::NoEviction
-        {
+        if self.config.max_memory == 0 || !self.selector.evicts() {
             return None;
         }
         let n = self.shards.len();
@@ -885,43 +883,8 @@ impl Engine {
                 .mutation_lock
                 .lock()
                 .expect("mutation lock poisoned");
-            match self.config.eviction_policy {
-                EvictionPolicy::NoEviction => return None,
-                EvictionPolicy::VolatileTtl => {
-                    let shard = &self.shards[sid];
-                    let mut kbuf = Vec::new();
-                    for _ in 0..16 {
-                        let batch = scan_prefix_batch(&shard.ttl, &[], None, 1);
-                        let Some((tk, _)) = batch.into_iter().next() else {
-                            break;
-                        };
-                        let Ok((expiry_ms, key)) = decode_ttl_key(&tk) else {
-                            shard.ttl.remove(&tk);
-                            continue;
-                        };
-                        encode_string_key(key, &mut kbuf);
-                        let matches = shard.data.reader().get(&kbuf).is_some_and(|handle| {
-                            self.slab.with_entry(handle, |e| e.expiry_ms) == Some(Some(expiry_ms))
-                        });
-                        if matches {
-                            return Some(EvictionCandidate::VolatileTtl {
-                                key: key.to_vec(),
-                                expiry_ms,
-                            });
-                        }
-                        shard.ttl.remove(&tk);
-                    }
-                }
-                EvictionPolicy::AllKeysLru => {
-                    if let Some((key, handle, lru24, version)) = self.pick_lru_victim_locked(sid) {
-                        return Some(EvictionCandidate::Lru {
-                            key,
-                            handle,
-                            lru24,
-                            version,
-                        });
-                    }
-                }
+            if let Some(candidate) = self.selector.peek(&self.eviction_view(sid)) {
+                return Some(candidate);
             }
         }
         None
@@ -954,105 +917,23 @@ impl Engine {
         let Some(cur_handle) = shard.data.reader().get(&kbuf) else {
             return false;
         };
-        let unchanged = match candidate {
-            EvictionCandidate::Lru {
-                handle,
-                lru24,
-                version,
-                ..
-            } => {
-                cur_handle == *handle
-                    && self.slab.entry_version(cur_handle) == Some((*lru24, *version))
-            }
-            EvictionCandidate::VolatileTtl { expiry_ms, .. } => {
-                self.slab.with_entry(cur_handle, |e| e.expiry_ms) == Some(Some(*expiry_ms))
-            }
-        };
-        if !unchanged {
+        if !candidate_unchanged(candidate, cur_handle, &self.slab) {
             return false;
         }
         self.delete_key_locked(key)
     }
 
-    /// Selects and pops the oldest LRU candidate from `shard_idx`'s rotating
-    /// 16-entry pool without deleting it. Caller MUST hold `shard.mutation_lock`.
-    fn pick_lru_victim_locked(&self, shard_idx: usize) -> Option<(Vec<u8>, u64, u32, u64)> {
+    /// Victim-selection view of shard `shard_idx`. Caller MUST hold that
+    /// shard's `mutation_lock` while using the view.
+    #[inline]
+    pub(crate) fn eviction_view(&self, shard_idx: usize) -> ShardView<'_> {
         let shard = &self.shards[shard_idx];
-        // Advance the shard's rotating key bookmark by up to 16 keys (wrapping
-        // around at the tail) and merge into the bounded 16-entry eviction
-        // candidate pool so shared-prefix keyspaces (e.g. `user:%05d`) are
-        // swept uniformly without starving suffixes.
-        let mut lru_state = shard.lru_state.lock().expect("lru state lock poisoned");
-        let mut sample = scan_prefix_batch(
-            &shard.data,
-            &[PREFIX_STRING],
-            lru_state.cursor.as_deref(),
-            LRU_POOL_CAP,
-        );
-        let wrapped = sample.len() < LRU_POOL_CAP;
-        if wrapped {
-            let wrap = scan_prefix_batch(
-                &shard.data,
-                &[PREFIX_STRING],
-                None,
-                LRU_POOL_CAP - sample.len(),
-            );
-            sample.extend(wrap);
+        ShardView {
+            data: &shard.data,
+            ttl: &shard.ttl,
+            slab: &self.slab,
+            state: &shard.eviction_state,
         }
-        if sample.is_empty() {
-            lru_state.cursor = None;
-            lru_state.pool.clear();
-            return None;
-        }
-        lru_state.cursor = if wrapped && sample.len() < LRU_POOL_CAP {
-            None
-        } else {
-            sample.last().map(|(ek, _)| ek.clone())
-        };
-
-        // Refresh existing pool entries against live slab timestamps and prune
-        // keys that were already deleted.
-        let mut kbuf = Vec::new();
-        let reader = shard.data.reader();
-        let mut refreshed: Vec<(u32, Vec<u8>, u64, u64)> =
-            Vec::with_capacity(lru_state.pool.len() + sample.len());
-        for (_, raw_key) in lru_state.pool.drain(..) {
-            encode_string_key(&raw_key, &mut kbuf);
-            if let Some(handle) = reader.get(&kbuf)
-                && let Some((lru, ver)) = self.slab.entry_version(handle)
-            {
-                refreshed.push((lru, raw_key, handle, ver));
-            }
-        }
-        drop(reader);
-
-        // Merge newly sampled candidates, deduplicating by raw key.
-        for (ek, handle) in sample {
-            let Ok(raw_key) = decode_string_key(&ek) else {
-                continue;
-            };
-            let Some((lru, ver)) = self.slab.entry_version(handle) else {
-                continue;
-            };
-            if let Some(existing) = refreshed
-                .iter_mut()
-                .find(|(_, k, _, _)| k.as_slice() == raw_key)
-            {
-                existing.0 = lru;
-                existing.2 = handle;
-                existing.3 = ver;
-            } else {
-                refreshed.push((lru, raw_key.to_vec(), handle, ver));
-            }
-        }
-        if refreshed.is_empty() {
-            return None;
-        }
-        refreshed.sort_unstable_by_key(|a| a.0);
-        refreshed.truncate(LRU_POOL_CAP);
-        let (lru, vkey, handle, ver) = refreshed.remove(0);
-        lru_state.pool = refreshed.into_iter().map(|(l, k, _, _)| (l, k)).collect();
-        Some((vkey, handle, lru, ver))
     }
 
     /// Evicts up to 64 keys from `shard_idx` until `mem_used() <= target_mem`.
@@ -1067,49 +948,28 @@ impl Engine {
         if limit == 0 || self.mem_used() <= target_mem {
             return Ok(());
         }
-        let shard = &self.shards[shard_idx];
-        match self.config.eviction_policy {
-            EvictionPolicy::NoEviction => Err(EngineError::Oom),
-            EvictionPolicy::VolatileTtl => {
-                for _ in 0..64 {
-                    if self.mem_used() <= target_mem {
-                        return Ok(());
-                    }
-                    let batch = scan_prefix_batch(&shard.ttl, &[], None, 1);
-                    let Some((tk, _)) = batch.into_iter().next() else {
-                        return Err(EngineError::Oom);
-                    };
-                    shard.ttl.remove(&tk);
-                    if let Ok((_, key)) = decode_ttl_key(&tk)
-                        && self.delete_key_locked(key)
-                    {
-                        self.record_inline_evicted(key, &mut out);
-                    }
-                }
-                if self.mem_used() <= target_mem {
-                    Ok(())
-                } else {
-                    Err(EngineError::Oom)
-                }
+        if !self.selector.evicts() {
+            return Err(EngineError::Oom);
+        }
+        let view = self.eviction_view(shard_idx);
+        for _ in 0..64 {
+            if self.mem_used() <= target_mem {
+                return Ok(());
             }
-            EvictionPolicy::AllKeysLru => {
-                for _ in 0..64 {
-                    if self.mem_used() <= target_mem {
-                        return Ok(());
-                    }
-                    let Some((vkey, _, _, _)) = self.pick_lru_victim_locked(shard_idx) else {
-                        return Err(EngineError::Oom);
-                    };
-                    if self.delete_key_locked(&vkey) {
-                        self.record_inline_evicted(&vkey, &mut out);
+            match self.selector.pop(&view) {
+                Popped::Victim(key) => {
+                    if self.delete_key_locked(&key) {
+                        self.record_inline_evicted(&key, &mut out);
                     }
                 }
-                if self.mem_used() <= target_mem {
-                    Ok(())
-                } else {
-                    Err(EngineError::Oom)
-                }
+                Popped::Skip => {}
+                Popped::Exhausted => return Err(EngineError::Oom),
             }
+        }
+        if self.mem_used() <= target_mem {
+            Ok(())
+        } else {
+            Err(EngineError::Oom)
         }
     }
 
@@ -2665,6 +2525,41 @@ fn next_f64_up(v: f64) -> Result<f64, EngineError> {
     }
     let v = if v == 0.0 { 0.0 } else { v };
     Ok(v.next_up())
+}
+
+/// Seam access for the eviction conformance suite (`crate::eviction`).
+#[cfg(test)]
+impl Engine {
+    /// Number of shards after power-of-two rounding.
+    pub(crate) fn shard_count(&self) -> usize {
+        self.shards.len()
+    }
+
+    /// Shard index owning `key`.
+    pub(crate) fn shard_of(&self, key: &[u8]) -> usize {
+        self.shard_idx(key)
+    }
+
+    /// Runs `f` on shard `sid`'s eviction view under its `mutation_lock`.
+    pub(crate) fn with_eviction_view<R>(
+        &self,
+        sid: usize,
+        f: impl FnOnce(&Selector, &ShardView<'_>) -> R,
+    ) -> R {
+        let _guard = self.shards[sid]
+            .mutation_lock
+            .lock()
+            .expect("mutation lock poisoned");
+        f(&self.selector, &self.eviction_view(sid))
+    }
+
+    /// Live `(lru24, expiry_ms)` of `key`'s header entry, or `None` if absent.
+    pub(crate) fn eviction_meta(&self, key: &[u8]) -> Option<(u32, Option<u64>)> {
+        let mut kbuf = Vec::new();
+        encode_string_key(key, &mut kbuf);
+        let handle = self.shard_for(key).data.reader().get(&kbuf)?;
+        self.slab.with_entry(handle, |e| (e.lru24, e.expiry_ms))
+    }
 }
 
 #[cfg(test)]
