@@ -1204,8 +1204,13 @@ impl ServerState {
     /// Rewrites and compacts the configured AOF file atomically using stateless
     /// key-bookmark scans (`AGENTS.md` §2.5), then reopens the live `AofWriter`.
     ///
+    /// Always synchronous and always inside the `BGREWRITEAOF` job slot, so it
+    /// never overlaps a background rewrite.
+    ///
     /// # Errors
-    /// Returns an error string if AOF is not enabled or rewrite fails.
+    /// Returns an error string if AOF is not enabled, if an AOF rewrite job is
+    /// already in progress (`ERR Background append only file rewriting already
+    /// in progress`), or if the rewrite fails.
     pub fn rewrite_aof(&self) -> Result<(), String> {
         self.run_bgrewriteaof_sync(false)
     }

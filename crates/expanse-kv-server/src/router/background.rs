@@ -18,8 +18,9 @@
 //! value, field and member of the live keyspace, so a background job
 //! transiently needs roughly one extra copy of the live data in memory until
 //! the file is written. The capture itself still runs under the exclusive
-//! gate, so foreground commands pause for the in-memory copy, not for the
-//! disk write.
+//! gate, so foreground commands pause for the in-memory copy. A `BGSAVE` does
+//! not pause them for the disk write; a `BGREWRITEAOF` pauses them once more
+//! at the end (see "Foreground pauses" below).
 //!
 //! # `BGREWRITEAOF` ordering under `background-pit`
 //!
@@ -35,23 +36,39 @@
 //!    to the live AOF with unchanged ordering, fsync policy and fault latch.
 //! 3. The background thread writes the compacted base (from the capture) to a
 //!    temporary file and syncs it.
-//! 4. It then takes `tx_gate.write()` again, drains and flushes the staging
-//!    buffer to the live AOF, and copies the live AOF's bytes from the switch
-//!    offset to its end verbatim into the temporary file. That tail is every
-//!    frame logged after the capture, in log order, framed as logged
-//!    (including `MULTI`/`EXEC` frames and eviction `DEL`s).
-//! 5. Still under the gate it syncs, opens the replacement append handle,
-//!    renames over the live AOF and installs the new handle, exactly as the
-//!    synchronous rewrite does after its scan.
+//! 4. Without the gate, it flushes the staging buffer to the live AOF and
+//!    reads the live AOF length under `io_mutex` (a frame boundary, since
+//!    frames are written whole under `io_mutex` and a failed write latches the
+//!    fault before `io_mutex` is released), then copies the live AOF bytes
+//!    from the switch offset up to that length verbatim into the temporary
+//!    file and syncs them. The live AOF is append-only, so those bytes are
+//!    final.
+//! 5. It then takes `tx_gate.write()`, drains every issued ticket, flushes
+//!    the staging buffer again and copies only the bytes appended since step
+//!    4. Together, steps 4 and 5 copy every frame logged after the capture, in
+//!    log order, framed as logged (including `MULTI`/`EXEC` frames and
+//!    eviction `DEL`s).
+//! 6. Still under the gate (and holding `io_mutex` then `buf_mutex`) it
+//!    syncs, opens the replacement append handle, renames over the live AOF
+//!    and installs the new handle, exactly as the synchronous rewrite does
+//!    after its scan.
 //!
 //! Replaying the new file therefore applies the captured state followed by
-//! every later frame once, in log order. If the AOF latches a fault before
-//! step 4, the background rewrite is abandoned with an error (the live AOF
-//! and its fault are left untouched, and the temporary file is removed); a
-//! `BGREWRITEAOF` issued while the AOF is faulted always runs the synchronous
-//! recovery path. Only one AOF rewrite can run at a time (the job slot), and
-//! every caller of `rewrite_aof_inner` goes through that slot, so the live
-//! AOF cannot be replaced between the switch point and step 4.
+//! every later frame once, in log order. If the AOF latches a fault at any
+//! point before the rename (checked before every base record and at both
+//! flushes), the background rewrite is abandoned with an error at once,
+//! freeing the job slot; the live AOF and its fault are left untouched and
+//! the temporary file is removed. A `BGREWRITEAOF` issued while the AOF is
+//! faulted always runs the synchronous recovery path. Only one AOF rewrite
+//! can run at a time (the job slot), and every caller of `rewrite_aof_inner`
+//! goes through that slot, so the live AOF cannot be replaced between the
+//! switch point and step 6.
+//!
+//! **Foreground pauses (unmeasured, `(target)`).** Commands pause under the
+//! exclusive gate twice: for the in-memory capture (grows with the keyspace
+//! size) and for step 5 and 6 (grows with the bytes logged while step 4 ran,
+//! i.e. the write rate times the duration of the ungated tail copy, plus one
+//! sync of those bytes, the rename and a directory sync).
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -64,8 +81,8 @@ use crate::persist_jobs::JobPhase;
 use crate::persist_jobs::{JobGuard, JobKind};
 
 use super::{
-    AofBufferState, AofError, AofIoState, Arc, BackgroundMode, KeyType, Mutex, Ordering,
-    PersistJobs, ServerState, SnapshotRecord, TxWriteGuard, Weak, format_score,
+    AofBufferState, AofError, AofIoState, Arc, BackgroundMode, KeyType, Mutex, MutexGuard,
+    Ordering, PersistJobs, ServerState, SnapshotRecord, TxWriteGuard, Weak, format_score,
     rewrite_aof_atomic_and_open_file, save_snapshot_atomic, sync_parent_dir,
 };
 
@@ -186,9 +203,19 @@ fn write_record_as_aof(record: &SnapshotRecord, sink: &mut AofRewriteSink) -> Re
     Ok(())
 }
 
-/// Copies the live AOF from the switch offset to its current end into `sink`.
-fn copy_aof_tail(sp: &mut AofSwitchPoint, sink: &mut AofRewriteSink) -> Result<(), AofError> {
-    let end = sp.reader.metadata()?.len();
+/// Message for a background rewrite abandoned because the AOF latched a fault.
+const FAULTED_DURING_REWRITE: &str =
+    "ERR AOF entered an error state during the background rewrite; run BGREWRITEAOF to recover";
+
+/// Copies the live AOF bytes `[sp.offset, end)` into `sink` and advances
+/// `sp.offset` to `end`. The caller read `end` under `io_mutex` with no fault
+/// latched, so it is a frame boundary; bytes below it are never rewritten
+/// (the live AOF is append-only until the rename).
+fn copy_aof_range(
+    sp: &mut AofSwitchPoint,
+    end: u64,
+    sink: &mut AofRewriteSink,
+) -> Result<(), AofError> {
     if end < sp.offset {
         return Err(io_other(format!(
             "live AOF shrank below the rewrite switch point ({end} < {})",
@@ -204,6 +231,7 @@ fn copy_aof_tail(sp: &mut AofSwitchPoint, sink: &mut AofRewriteSink) -> Result<(
         sink.write_raw_frames(&chunk[..want])?;
         remaining -= want as u64;
     }
+    sp.offset = end;
     Ok(())
 }
 
@@ -223,6 +251,7 @@ impl ServerState {
     /// `SAVE`: synchronous snapshot on the calling thread. Excludes, and is
     /// excluded by, a running `BGSAVE` (both write the same file).
     pub(super) fn run_save(&self) -> Result<(), String> {
+        self.require_snapshot_path()?;
         let job = self.persist_jobs.try_begin_save().map_err(overlap_string)?;
         let res = self.save_snapshot();
         job.finish(res.is_ok());
@@ -233,6 +262,7 @@ impl ServerState {
     /// `true` when the caller (deferred admin in `EXEC`) already holds
     /// `tx_gate.write()`.
     pub(super) fn run_bgsave(&self, gate_held: bool) -> Result<(), String> {
+        self.require_snapshot_path()?;
         let job = self
             .persist_jobs
             .try_begin(JobKind::BgSave)
@@ -247,14 +277,34 @@ impl ServerState {
         }
     }
 
+    /// Configuration errors are returned before a job slot is claimed, so
+    /// they neither occupy the slot nor change the last-job status.
+    fn require_snapshot_path(&self) -> Result<&Path, String> {
+        self.snapshot_path
+            .as_deref()
+            .ok_or_else(|| "ERR snapshot path not configured (--snapshot)".to_string())
+    }
+
+    fn require_aof(&self) -> Result<(), String> {
+        if self.aof.is_some() && self.aof_io.is_some() {
+            Ok(())
+        } else {
+            Err("ERR AOF not configured (--aof)".to_string())
+        }
+    }
+
     fn bgsave_background_pit(&self, job: JobGuard, gate_held: bool) -> Result<(), String> {
-        let Some(path) = self.snapshot_path.clone() else {
-            job.finish(false);
-            return Err("ERR snapshot path not configured (--snapshot)".to_string());
-        };
-        let records = {
+        let path = self.require_snapshot_path()?.to_path_buf();
+        let captured = {
             let _gate = (!gate_held).then(|| self.tx_gate.write());
             self.capture_keyspace()
+        };
+        let records = match captured {
+            Ok(records) => records,
+            Err(msg) => {
+                job.finish(false);
+                return Err(format!("ERR snapshot save failed: {msg}"));
+            }
         };
         spawn_job("expanse-kv-bgsave", job, move |jobs| {
             write_snapshot_file(&path, &records, jobs)
@@ -271,6 +321,7 @@ impl ServerState {
 
     /// Synchronous AOF rewrite (pre-#145 path) inside the job slot.
     pub(super) fn run_bgrewriteaof_sync(&self, gate_held: bool) -> Result<(), String> {
+        self.require_aof()?;
         let job = self
             .persist_jobs
             .try_begin(JobKind::AofRewrite)
@@ -281,14 +332,13 @@ impl ServerState {
     }
 
     fn bgrewriteaof_background_pit(&self, gate_held: bool) -> Result<(), String> {
+        let (Some(buf_mutex), Some(io_mutex)) = (&self.aof, &self.aof_io) else {
+            return Err("ERR AOF not configured (--aof)".to_string());
+        };
         let job = self
             .persist_jobs
             .try_begin(JobKind::AofRewrite)
             .map_err(overlap_string)?;
-        let (Some(buf_mutex), Some(io_mutex)) = (&self.aof, &self.aof_io) else {
-            job.finish(false);
-            return Err("ERR AOF not configured (--aof)".to_string());
-        };
         let shared = self.shared_self.get().and_then(Weak::upgrade);
         let gate = (!gate_held).then(|| self.tx_gate.write());
 
@@ -311,8 +361,15 @@ impl ServerState {
             Ok(sp) => sp,
             Err(_flush_err) => return run_sync(job),
         };
-        let records = self.capture_keyspace();
+        let captured = self.capture_keyspace();
         drop(gate);
+        let records = match captured {
+            Ok(records) => records,
+            Err(msg) => {
+                job.finish(false);
+                return Err(format!("ERR AOF rewrite failed: {msg}"));
+            }
+        };
         spawn_job("expanse-kv-bgrewriteaof", job, move |jobs| {
             shared.finish_background_rewrite(switch, &records, jobs)
         })
@@ -320,12 +377,22 @@ impl ServerState {
 
     /// Captures a point-in-time copy of the logical keyspace in key order.
     ///
-    /// The caller holds `tx_gate.write()`. The scan, per-key reads and expiry
-    /// computation are the same as `save_snapshot`, so a quiescent keyspace
-    /// yields byte-identical files in both modes. Pages are bounded and no
-    /// reclamation pin is held across I/O (`AGENTS.md` §2.5): there is no I/O
-    /// here.
-    fn capture_keyspace(&self) -> Vec<SnapshotRecord> {
+    /// The caller holds `tx_gate.write()`. The scan order, per-key reads and
+    /// expiry computation are the same as `save_snapshot` and
+    /// `rewrite_aof_inner`, so a quiescent keyspace yields byte-identical
+    /// files in both modes. Pages are bounded and no reclamation pin is held
+    /// across I/O (`AGENTS.md` §2.5): there is no I/O here.
+    ///
+    /// Fails closed: an engine error while reading a key that the scan
+    /// returned aborts the capture (as `rewrite_aof_inner` does) instead of
+    /// writing a partial value or silently dropping the key. A key that
+    /// disappears between the scan and its read (expiry) is skipped.
+    ///
+    /// The synchronous paths are not rewritten on top of this function: they
+    /// stream key by key without materializing a copy, `save_snapshot` fails
+    /// open on these errors, and the default mode must stay unchanged. The
+    /// cross-mode byte-identity tests pin the equivalence instead.
+    fn capture_keyspace(&self) -> Result<Vec<SnapshotRecord>, String> {
         let now_ms = self.engine.now_ms();
         let mut records = Vec::new();
         let mut cursor: Option<Vec<u8>> = None;
@@ -343,7 +410,11 @@ impl ServerState {
                 };
                 let record = match ktype {
                     KeyType::String => {
-                        let Ok(Some(value)) = self.engine.get(&key) else {
+                        let Some(value) = self
+                            .engine
+                            .get(&key)
+                            .map_err(|e| format!("engine read error during capture: {e}"))?
+                        else {
                             continue;
                         };
                         SnapshotRecord::String {
@@ -355,7 +426,11 @@ impl ServerState {
                     KeyType::Hash => {
                         let mut fields = Vec::new();
                         let mut hcur: Option<Vec<u8>> = None;
-                        while let Ok(hp) = self.engine.hscan(&key, hcur.as_deref(), 256) {
+                        loop {
+                            let hp = self
+                                .engine
+                                .hscan(&key, hcur.as_deref(), 256)
+                                .map_err(|e| format!("engine hscan error during capture: {e}"))?;
                             fields.extend(hp.items);
                             hcur = hp.next_cursor;
                             if hcur.is_none() {
@@ -369,9 +444,10 @@ impl ServerState {
                         }
                     }
                     KeyType::ZSet => {
-                        let Ok(items) = self.engine.zrange_by_rank(&key, 0, -1, false) else {
-                            continue;
-                        };
+                        let items = self
+                            .engine
+                            .zrange_by_rank(&key, 0, -1, false)
+                            .map_err(|e| format!("engine zrange error during capture: {e}"))?;
                         let entries = items.into_iter().map(|(m, s)| (s, m)).collect();
                         SnapshotRecord::ZSet {
                             key,
@@ -380,9 +456,10 @@ impl ServerState {
                         }
                     }
                     KeyType::Bitmap => {
-                        let Ok(bits) = self.engine.bitmap_set_offsets(&key) else {
-                            continue;
-                        };
+                        let bits = self
+                            .engine
+                            .bitmap_set_offsets(&key)
+                            .map_err(|e| format!("engine bitmap error during capture: {e}"))?;
                         SnapshotRecord::Bitmap {
                             key,
                             bits,
@@ -397,7 +474,7 @@ impl ServerState {
                 break;
             }
         }
-        records
+        Ok(records)
     }
 
     /// Waits until every issued AOF sequence ticket has been emitted into the
@@ -463,8 +540,28 @@ impl ServerState {
         }
     }
 
+    /// Flushes the staging buffer to the live AOF under `io_mutex` and returns
+    /// the live AOF length, which is then a frame boundary. Fails, without
+    /// reading a length, if a fault is latched (a failed write may have left a
+    /// partial frame; faults are latched while `io_mutex` is held).
+    fn flush_and_measure_live_aof(
+        &self,
+        sp: &AofSwitchPoint,
+        buf_mutex: &Mutex<AofBufferState>,
+        io: &mut AofIoState,
+    ) -> Result<u64, AofError> {
+        if let Err(msg) = self.swap_and_write_under_io(io, buf_mutex, 0) {
+            self.latch_aof_fault(buf_mutex, msg.clone());
+            return Err(io_other(msg));
+        }
+        if self.aof_faulted.load(Ordering::Acquire) {
+            return Err(io_other(FAULTED_DURING_REWRITE));
+        }
+        Ok(sp.reader.metadata()?.len())
+    }
+
     /// Background half of a `background-pit` `BGREWRITEAOF` (module docs,
-    /// steps 3 to 5).
+    /// steps 3 to 6).
     fn finish_background_rewrite(
         &self,
         mut sp: AofSwitchPoint,
@@ -480,60 +577,72 @@ impl ServerState {
         #[cfg(not(test))]
         let _ = jobs;
 
-        // Declared before the closure; dropped in reverse order (I/O lock
-        // before the gate) on every return path.
+        // Declared before the closure and dropped in reverse order on every
+        // return path: `buf_mutex`, then `io_mutex`, then the gate.
         let mut gate: Option<TxWriteGuard<'_>> = None;
-        let mut io_guard: Option<std::sync::MutexGuard<'_, AofIoState>> = None;
+        let mut io_guard: Option<MutexGuard<'_, AofIoState>> = None;
+        let mut buf_guard: Option<MutexGuard<'_, AofBufferState>> = None;
         let target = sp.path.clone();
         let rewritten = rewrite_aof_atomic_and_open_file(&target, self.aof_fsync, |sink| {
+            // Step 3: the compacted base. A fault latched meanwhile abandons
+            // the job at once, freeing the slot for the synchronous recovery.
             #[cfg(test)]
             let mut first = true;
             for record in records {
+                if self.aof_faulted.load(Ordering::Acquire) {
+                    return Err(io_other(FAULTED_DURING_REWRITE));
+                }
                 write_record_as_aof(record, sink)?;
                 #[cfg(test)]
                 if std::mem::take(&mut first) {
                     jobs.run_hook(JobKind::AofRewrite, JobPhase::AfterFirstRecord)?;
                 }
             }
-            // Sync the base outside the gate so the gated section only syncs
-            // the tail.
             sink.flush_and_sync_data()?;
             #[cfg(test)]
             jobs.run_hook(JobKind::AofRewrite, JobPhase::BeforeFinalize)?;
 
+            // Step 4: copy the tail logged so far without the gate. Writers
+            // keep appending past `end`; nothing below `end` changes.
+            let end = {
+                let mut io = io_mutex.lock().map_err(|_| {
+                    let msg = "ERR AOF I/O mutex poisoned".to_string();
+                    self.latch_aof_fault(buf_mutex, msg.clone());
+                    io_other(msg)
+                })?;
+                self.flush_and_measure_live_aof(&sp, buf_mutex, &mut io)?
+            };
+            copy_aof_range(&mut sp, end, sink)?;
+            sink.flush_and_sync_data()?;
+            #[cfg(test)]
+            jobs.run_hook(JobKind::AofRewrite, JobPhase::AfterPreCopy)?;
+
+            // Step 5: under the gate, drain and copy only the remaining delta.
             gate = Some(self.tx_gate.write());
             self.drain_aof_tickets(buf_mutex).map_err(io_other)?;
-            if self.aof_faulted.load(Ordering::Acquire) {
-                return Err(io_other(
-                    "ERR AOF entered an error state during the background rewrite; run BGREWRITEAOF to recover",
-                ));
-            }
             let mut io = io_mutex.lock().map_err(|_| {
                 let msg = "ERR AOF I/O mutex poisoned".to_string();
                 self.latch_aof_fault(buf_mutex, msg.clone());
                 io_other(msg)
             })?;
-            if let Err(msg) = self.swap_and_write_under_io(&mut io, buf_mutex, 0) {
-                self.latch_aof_fault(buf_mutex, msg.clone());
-                return Err(io_other(msg));
-            }
-            copy_aof_tail(&mut sp, sink)?;
+            let end = self.flush_and_measure_live_aof(&sp, buf_mutex, &mut io)?;
+            copy_aof_range(&mut sp, end, sink)?;
+            // Take `buf_mutex` before the rename (lock order io -> buf, as in
+            // `rewrite_aof_inner`) so the new handle can always be installed.
+            let buf = buf_mutex.lock().map_err(|_| {
+                self.aof_faulted.store(true, Ordering::Release);
+                io_other("ERR AOF buffer mutex poisoned")
+            })?;
             io_guard = Some(io);
+            buf_guard = Some(buf);
             Ok(())
         });
         let (_written, new_file) = rewritten.map_err(|e| format!("ERR AOF rewrite failed: {e}"))?;
-        let Some(mut io) = io_guard.take() else {
-            return Err("ERR AOF rewrite finished without holding the AOF I/O lock".to_string());
-        };
-        let mut buf = match buf_mutex.lock() {
-            Ok(g) => g,
-            Err(_) => {
-                self.aof_faulted.store(true, Ordering::Release);
-                return Err("ERR AOF buffer mutex poisoned".to_string());
-            }
+        let (Some(mut io), Some(mut buf)) = (io_guard.take(), buf_guard.take()) else {
+            return Err("ERR AOF rewrite finished without holding the AOF locks".to_string());
         };
 
-        // From here on this mirrors the tail of `rewrite_aof_inner`.
+        // Step 6 mirrors the tail of `rewrite_aof_inner`.
         io.file = new_file;
         buf.staging.clear();
         io.flush_buf.clear();
@@ -717,22 +826,31 @@ mod tests {
             .collect()
     }
 
-    /// Parks a job at one `(kind, phase)` until released and reports arrival.
+    /// Parks a job at chosen phases until released, reports each arrival and
+    /// records every phase of `kind` the job passed through.
     struct Hold {
-        reached: mpsc::Receiver<()>,
+        reached: mpsc::Receiver<JobPhase>,
         release: mpsc::Sender<()>,
+        seen: Arc<Mutex<Vec<JobPhase>>>,
     }
 
-    /// Installs a hook that parks the job at `(kind, phase)`. With `fail`, the
-    /// parked phase returns an error once released.
-    fn hold_at(jobs: &PersistJobs, kind: JobKind, phase: JobPhase, fail: bool) -> Hold {
+    /// Installs a hook that parks the job at each of `phases` of `kind`. With
+    /// `fail`, a parked phase returns an error once released.
+    fn hold_phases(jobs: &PersistJobs, kind: JobKind, phases: &[JobPhase], fail: bool) -> Hold {
         let (reached_tx, reached_rx) = mpsc::channel();
         let (release_tx, release_rx) = mpsc::channel::<()>();
         let reached_tx = Mutex::new(reached_tx);
         let release_rx = Mutex::new(release_rx);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let seen_hook = Arc::clone(&seen);
+        let phases = phases.to_vec();
         let hook: JobHook = Arc::new(move |k, p| {
-            if k == kind && p == phase {
-                reached_tx.lock().unwrap().send(()).unwrap();
+            if k != kind {
+                return Ok(());
+            }
+            seen_hook.lock().unwrap().push(p);
+            if phases.contains(&p) {
+                reached_tx.lock().unwrap().send(p).unwrap();
                 release_rx.lock().unwrap().recv().unwrap();
                 if fail {
                     return Err(std::io::Error::other("injected job failure"));
@@ -744,7 +862,49 @@ mod tests {
         Hold {
             reached: reached_rx,
             release: release_tx,
+            seen,
         }
+    }
+
+    fn hold_at(jobs: &PersistJobs, kind: JobKind, phase: JobPhase, fail: bool) -> Hold {
+        hold_phases(jobs, kind, &[phase], fail)
+    }
+
+    /// Dispatches a command without `finalize_batch_aof`, so under `everysec`
+    /// its AOF frame stays in the staging buffer, not yet written to the file.
+    fn stage(state: &ServerState, conn: &mut ConnState, args: &[&[u8]]) -> Vec<u8> {
+        let mut reader = state.engine.reader();
+        let mut out = Vec::new();
+        conn.pending_aof_replies.clear();
+        state.handle_command(args, conn, &mut reader, &mut out);
+        conn.pending_aof_replies.clear();
+        out
+    }
+
+    /// Every key with its type, value and TTL, in key order, read through
+    /// commands.
+    fn dump(state: &ServerState) -> Vec<(Vec<u8>, Vec<u8>)> {
+        let mut out = Vec::new();
+        let mut cursor: Option<Vec<u8>> = None;
+        loop {
+            let page = state.engine.scan(cursor.as_deref(), b"", 256);
+            for key in page.items {
+                let mut v = exec(state, &[b"TYPE", &key]);
+                let read: Vec<&[u8]> = match v.as_slice() {
+                    b"+hash\r\n" => vec![b"HGETALL", &key],
+                    b"+zset\r\n" => vec![b"ZRANGE", &key, b"0", b"-1", b"WITHSCORES"],
+                    _ => vec![b"GET", &key],
+                };
+                v.extend(exec(state, &read));
+                v.extend(exec(state, &[b"PTTL", &key]));
+                out.push((key, v));
+            }
+            cursor = page.next_cursor;
+            if cursor.is_none() {
+                break;
+            }
+        }
+        out
     }
 
     #[test]
@@ -1053,30 +1213,313 @@ mod tests {
 
     #[test]
     fn background_bgrewriteaof_inside_multi_observes_the_whole_transaction() {
-        let dir = temp_dir("rewrite-multi");
+        for fsync in [FsyncPolicy::Always, FsyncPolicy::EverySec] {
+            let dir = temp_dir("rewrite-multi");
+            let aof_path = dir.join("appendonly.aof");
+            let state = share(
+                ServerState::from_config(&aof_cfg(&dir, BackgroundMode::BackgroundPit, fsync))
+                    .unwrap(),
+            );
+            let mut conn = ConnState::new(true);
+            exec_on(&state, &mut conn, &[b"MULTI"]);
+            exec_on(&state, &mut conn, &[b"INCR", b"c"]);
+            exec_on(&state, &mut conn, &[b"BGREWRITEAOF"]);
+            exec_on(&state, &mut conn, &[b"SET", b"a", b"1"]);
+            assert_eq!(
+                exec_on(&state, &mut conn, &[b"EXEC"]),
+                b"*3\r\n:1\r\n+Background append only file rewriting started\r\n+OK\r\n"
+            );
+            state.wait_for_persist_jobs();
+            assert_eq!(info_field(&state, "aof_last_bgrewrite_status"), "ok");
+            state.flush_aof().unwrap();
+            let replayed = replay_copy(&aof_path);
+            assert_eq!(
+                exec(&replayed, &[b"GET", b"c"]),
+                b"$1\r\n1\r\n",
+                "{fsync:?}"
+            );
+            assert_eq!(exec(&replayed, &[b"GET", b"a"]), b"$1\r\n1\r\n");
+        }
+    }
+
+    #[test]
+    fn background_bgrewriteaof_writes_frames_still_staged_at_the_switch_and_finalize() {
+        let dir = temp_dir("rewrite-staged");
         let aof_path = dir.join("appendonly.aof");
         let state = share(
             ServerState::from_config(&aof_cfg(
                 &dir,
                 BackgroundMode::BackgroundPit,
-                FsyncPolicy::Always,
+                FsyncPolicy::EverySec,
             ))
             .unwrap(),
         );
         let mut conn = ConnState::new(true);
-        exec_on(&state, &mut conn, &[b"MULTI"]);
-        exec_on(&state, &mut conn, &[b"INCR", b"c"]);
-        exec_on(&state, &mut conn, &[b"BGREWRITEAOF"]);
-        exec_on(&state, &mut conn, &[b"SET", b"a", b"1"]);
-        assert_eq!(
-            exec_on(&state, &mut conn, &[b"EXEC"]),
-            b"*3\r\n:1\r\n+Background append only file rewriting started\r\n+OK\r\n"
+        assert_eq!(exec(&state, &[b"INCR", b"c"]), b":1\r\n");
+        // Staged, not written, when BGREWRITEAOF takes the switch point: it
+        // belongs to the captured state and must not reappear in the tail.
+        assert_eq!(stage(&state, &mut conn, &[b"INCR", b"c"]), b":2\r\n");
+
+        let hold = hold_phases(
+            &state.persist_jobs,
+            JobKind::AofRewrite,
+            &[JobPhase::BeforeFinalize, JobPhase::AfterPreCopy],
+            false,
         );
+        assert_eq!(
+            exec(&state, &[b"BGREWRITEAOF"]),
+            b"+Background append only file rewriting started\r\n"
+        );
+        // Staged before the ungated tail copy.
+        assert_eq!(hold.reached.recv().unwrap(), JobPhase::BeforeFinalize);
+        assert_eq!(stage(&state, &mut conn, &[b"INCR", b"c"]), b":3\r\n");
+        hold.release.send(()).unwrap();
+        // Staged after it: only the gated delta copy can carry it.
+        assert_eq!(hold.reached.recv().unwrap(), JobPhase::AfterPreCopy);
+        assert_eq!(stage(&state, &mut conn, &[b"INCR", b"c"]), b":4\r\n");
+        hold.release.send(()).unwrap();
         state.wait_for_persist_jobs();
         assert_eq!(info_field(&state, "aof_last_bgrewrite_status"), "ok");
+
+        state.flush_aof().unwrap();
         let replayed = replay_copy(&aof_path);
-        assert_eq!(exec(&replayed, &[b"GET", b"c"]), b"$1\r\n1\r\n");
-        assert_eq!(exec(&replayed, &[b"GET", b"a"]), b"$1\r\n1\r\n");
+        assert_eq!(exec(&replayed, &[b"GET", b"c"]), b"$1\r\n4\r\n");
+    }
+
+    #[test]
+    fn background_bgrewriteaof_keeps_eviction_deletes_logged_during_the_job() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        let dir = temp_dir("rewrite-evict");
+        let aof_path = dir.join("appendonly.aof");
+        let state = share(
+            ServerState::from_config(&ServerConfig {
+                engine: EngineConfig {
+                    max_memory: 24 * 1024,
+                    eviction_policy: EvictionPolicy::AllKeysLru,
+                    shards: 1,
+                },
+                ..aof_cfg(&dir, BackgroundMode::BackgroundPit, FsyncPolicy::EverySec)
+            })
+            .unwrap(),
+        );
+        let val = vec![b'x'; 1024];
+        for i in 0..12u32 {
+            let key = format!("pre:{i:03}").into_bytes();
+            assert_eq!(exec(&state, &[b"SET", &key, &val]), b"+OK\r\n");
+        }
+        let hold = hold_phases(
+            &state.persist_jobs,
+            JobKind::AofRewrite,
+            &[JobPhase::BeforeFinalize, JobPhase::AfterPreCopy],
+            false,
+        );
+        assert_eq!(
+            exec(&state, &[b"BGREWRITEAOF"]),
+            b"+Background append only file rewriting started\r\n"
+        );
+        let evictions_before = state.aof_eviction_concurrent_total.load(Ordering::Relaxed)
+            + state.aof_eviction_slow_path_total.load(Ordering::Relaxed);
+        let mut conn = ConnState::new(true);
+        for phase in [JobPhase::BeforeFinalize, JobPhase::AfterPreCopy] {
+            assert_eq!(hold.reached.recv().unwrap(), phase);
+            for i in 0..30u32 {
+                let key = format!("during:{phase:?}:{i:03}").into_bytes();
+                // Alternate written and staged frames.
+                let reply = if i % 2 == 0 {
+                    exec(&state, &[b"SET", &key, &val])
+                } else {
+                    stage(&state, &mut conn, &[b"SET", &key, &val])
+                };
+                assert_eq!(reply, b"+OK\r\n");
+            }
+            hold.release.send(()).unwrap();
+        }
+        state.wait_for_persist_jobs();
+        assert_eq!(info_field(&state, "aof_last_bgrewrite_status"), "ok");
+        let evictions = state.aof_eviction_concurrent_total.load(Ordering::Relaxed)
+            + state.aof_eviction_slow_path_total.load(Ordering::Relaxed)
+            - evictions_before;
+        assert!(evictions > 0, "expected evictions during the job");
+
+        state.flush_aof().unwrap();
+        let raw = std::fs::read(&aof_path).unwrap();
+        assert!(raw.windows(7).any(|w| w == b"$3\r\nDEL"), "no DEL frames");
+        let replayed = replay_copy(&aof_path);
+        let live = dump(&state);
+        assert!(live.len() < 72, "evictions must have removed keys");
+        assert_eq!(dump(&replayed), live);
+    }
+
+    #[test]
+    fn background_bgrewriteaof_racing_concurrent_writers_replays_to_live_state() {
+        use std::sync::atomic::AtomicUsize;
+        for fsync in [FsyncPolicy::Always, FsyncPolicy::EverySec] {
+            let dir = temp_dir("rewrite-stress");
+            let aof_path = dir.join("appendonly.aof");
+            let state = share(
+                ServerState::from_config(&aof_cfg(&dir, BackgroundMode::BackgroundPit, fsync))
+                    .unwrap(),
+            );
+            let ops = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let writers: Vec<_> = (0..4u32)
+                .map(|t| {
+                    let state = Arc::clone(&state);
+                    let ops = Arc::clone(&ops);
+                    let stop = Arc::clone(&stop);
+                    std::thread::spawn(move || {
+                        let mut conn = ConnState::new(true);
+                        let mut i = 0u32;
+                        while !stop.load(Ordering::Acquire) {
+                            let k = format!("k{}", i % 37).into_bytes();
+                            let own = format!("t{t}:{}", i % 11).into_bytes();
+                            let v = format!("{t}:{i}").into_bytes();
+                            match i % 5 {
+                                0 => {
+                                    exec_on(&state, &mut conn, &[b"INCR", b"shared"]);
+                                }
+                                1 => {
+                                    stage(&state, &mut conn, &[b"SET", &k, &v]);
+                                }
+                                2 => {
+                                    exec_on(&state, &mut conn, &[b"HSET", b"h", &own, &v]);
+                                }
+                                3 => {
+                                    exec_on(&state, &mut conn, &[b"MULTI"]);
+                                    exec_on(&state, &mut conn, &[b"INCRBY", &own, b"3"]);
+                                    exec_on(&state, &mut conn, &[b"DEL", &k]);
+                                    exec_on(&state, &mut conn, &[b"EXEC"]);
+                                }
+                                _ => {
+                                    exec_on(&state, &mut conn, &[b"ZADD", b"z", b"1", &own]);
+                                }
+                            }
+                            i += 1;
+                            ops.fetch_add(1, Ordering::AcqRel);
+                        }
+                    })
+                })
+                .collect();
+            let wait_ops = |n: usize| {
+                let target = ops.load(Ordering::Acquire) + n;
+                while ops.load(Ordering::Acquire) < target {
+                    std::thread::yield_now();
+                }
+            };
+
+            wait_ops(200);
+            let hold = hold_phases(
+                &state.persist_jobs,
+                JobKind::AofRewrite,
+                &[JobPhase::BeforeFinalize, JobPhase::AfterPreCopy],
+                false,
+            );
+            assert_eq!(
+                exec(&state, &[b"BGREWRITEAOF"]),
+                b"+Background append only file rewriting started\r\n"
+            );
+            for _ in 0..2 {
+                hold.reached.recv().unwrap();
+                wait_ops(200);
+                hold.release.send(()).unwrap();
+            }
+            // The gated finalize races the writers, which keep running.
+            state.wait_for_persist_jobs();
+            assert_eq!(info_field(&state, "aof_last_bgrewrite_status"), "ok");
+            // A second, unparked rewrite races them as well.
+            state.persist_jobs.set_hook(None);
+            assert_eq!(
+                exec(&state, &[b"BGREWRITEAOF"]),
+                b"+Background append only file rewriting started\r\n"
+            );
+            state.wait_for_persist_jobs();
+            wait_ops(200);
+            stop.store(true, Ordering::Release);
+            for w in writers {
+                w.join().unwrap();
+            }
+            assert_eq!(info_field(&state, "aof_last_bgrewrite_status"), "ok");
+
+            state.flush_aof().unwrap();
+            let replayed = replay_copy(&aof_path);
+            assert_eq!(dump(&replayed), dump(&state), "{fsync:?}");
+        }
+    }
+
+    #[test]
+    fn background_bgrewriteaof_fault_during_the_base_write_frees_the_slot_at_once() {
+        let dir = temp_dir("rewrite-fault-early");
+        let aof_path = dir.join("appendonly.aof");
+        let mut raw = ServerState::from_config(&aof_cfg(
+            &dir,
+            BackgroundMode::BackgroundPit,
+            FsyncPolicy::Always,
+        ))
+        .unwrap();
+        let fail_next = Arc::new(AtomicBool::new(false));
+        let fail_hook = Arc::clone(&fail_next);
+        raw.aof_io_fault_hook = Some(Arc::new(move |op, _path, _bytes| {
+            if op == AofIoOp::Append && fail_hook.swap(false, Ordering::SeqCst) {
+                return Err("injected append error".to_string());
+            }
+            Ok(())
+        }));
+        let state = share(raw);
+        populate(&state);
+
+        let hold = hold_at(
+            &state.persist_jobs,
+            JobKind::AofRewrite,
+            JobPhase::AfterFirstRecord,
+            false,
+        );
+        assert_eq!(
+            exec(&state, &[b"BGREWRITEAOF"]),
+            b"+Background append only file rewriting started\r\n"
+        );
+        hold.reached.recv().unwrap();
+        fail_next.store(true, Ordering::SeqCst);
+        let reply = exec(&state, &[b"SET", b"lost", b"1"]);
+        assert!(reply.starts_with(b"-ERR AOF append failed"), "{reply:?}");
+        hold.release.send(()).unwrap();
+        state.wait_for_persist_jobs();
+
+        // Abandoned before the rest of the base, not at the finalize step.
+        let seen = hold.seen.lock().unwrap().clone();
+        assert_eq!(
+            seen,
+            vec![JobPhase::BeforeWrite, JobPhase::AfterFirstRecord],
+            "the job must stop at the next record once the fault latches"
+        );
+        assert_eq!(info_field(&state, "aof_last_bgrewrite_status"), "err");
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+
+        // Recovery is available immediately.
+        state.persist_jobs.set_hook(None);
+        assert_eq!(
+            exec(&state, &[b"BGREWRITEAOF"]),
+            b"+Background append only file rewriting started\r\n"
+        );
+        assert!(!state.aof_faulted.load(Ordering::Acquire));
+        let replayed = replay_copy(&aof_path);
+        assert_eq!(dump(&replayed), dump(&state));
+    }
+
+    #[test]
+    fn configuration_errors_do_not_occupy_the_slot_or_change_the_status() {
+        let state = share(ServerState::from_config(&ServerConfig::default()).unwrap());
+        for mode_cmd in [&b"SAVE"[..], b"BGSAVE"] {
+            assert_eq!(
+                exec(&state, &[mode_cmd]),
+                b"-ERR snapshot path not configured (--snapshot)\r\n"
+            );
+        }
+        assert_eq!(
+            exec(&state, &[b"BGREWRITEAOF"]),
+            b"-ERR AOF not configured (--aof)\r\n"
+        );
+        assert_eq!(info_field(&state, "rdb_last_bgsave_status"), "ok");
+        assert_eq!(info_field(&state, "aof_last_bgrewrite_status"), "ok");
     }
 
     #[test]

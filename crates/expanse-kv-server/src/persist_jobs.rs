@@ -109,8 +109,11 @@ pub(crate) enum JobPhase {
     /// before the file is synced and renamed.
     AfterFirstRecord,
     /// `BGREWRITEAOF` only: after the compacted base is written and synced,
-    /// before the exclusive gate is taken to append the tail and rename.
+    /// before the tail logged so far is copied without the gate.
     BeforeFinalize,
+    /// `BGREWRITEAOF` only: after that ungated tail copy, before the
+    /// exclusive gate is taken to copy the remaining delta and rename.
+    AfterPreCopy,
 }
 
 /// Test-only hook. Returning an error aborts the job at that phase.
