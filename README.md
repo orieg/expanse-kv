@@ -135,6 +135,10 @@ Optional persistence and TLS 1.3 flags:
   --tls-cert ./certs/server.pem --tls-key ./certs/server.key
 ```
 
+Mutual TLS is opt-in: add `--tls-client-ca ./certs/client-ca.pem` to require a
+client certificate signed by that CA, and `--tls-client-auth optional` to also
+accept clients that present none.
+
 > **Note:** `--fsync everysec` carries a best-effort ~1 s acknowledged-write
 > loss window on both process `SIGKILL` and power loss (void while the AOF is
 > faulted). Use `--fsync always` if zero acknowledged-write loss across process
