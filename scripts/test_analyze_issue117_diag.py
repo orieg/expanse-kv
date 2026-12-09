@@ -534,6 +534,40 @@ class TestAnalyzeIssue117Diag(unittest.TestCase):
         self.assertEqual(s["p99_slow_path_overlap_with_wait_share"]["k"], 0)
         self.assertEqual(s["h2a_verdict"], "INCONCLUSIVE")
 
+    def test_verify_p99_tail_dir_recomputes_and_detects_mismatch(self) -> None:
+        import gzip
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            p99_dir = root / "p99_tail"
+            p99_dir.mkdir()
+            expected_cells: dict[str, dict] = {}
+            for cell in mod.ALL_CELLS:
+                recs = [
+                    _make_batch(50_000 + i * 100, start_ns=i * 100_000, slow_path_hits=1 if i == 0 else 0, evict_steps=1, skipped=1, tx_read_ns=20_000)
+                    for i in range(10)
+                ]
+                gz_path = p99_dir / f"{cell}.p99.ndjson.gz"
+                with gzip.open(gz_path, "wt", encoding="utf-8") as fh:
+                    for r in recs:
+                        fh.write(json.dumps(r) + "\n")
+                s = mod.summarize_batches(
+                    [_make_batch(1_000 + i, start_ns=i * 10_000) for i in range(990)] + recs,
+                    is_evict_cell=(cell != mod.NOPRESSURE_CELL),
+                )
+                expected_cells[cell] = s
+            cmp_path = root / "expected.json"
+            cmp_path.write_text(json.dumps({"cells": expected_cells}), encoding="utf-8")
+
+            rc = mod.main(["--verify-p99-tail-dir", str(p99_dir), "--compare-json", str(cmp_path)])
+            self.assertEqual(rc, 0)
+
+            # Mutating expected n_p99 must fail loud.
+            expected_cells[mod.NOPRESSURE_CELL]["n_p99"] += 1
+            cmp_path.write_text(json.dumps({"cells": expected_cells}), encoding="utf-8")
+            with self.assertRaises(ValueError):
+                mod.recompute_p99_tail_dir(p99_dir, cmp_path)
+
 
 if __name__ == "__main__":
     unittest.main()

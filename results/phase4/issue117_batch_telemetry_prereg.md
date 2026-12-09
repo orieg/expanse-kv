@@ -82,3 +82,49 @@ For each cell's NDJSON telemetry dump:
 
 - **No causal microarchitectural claims (`AGENTS.md` §8.13):** Only directly instrumented lock-wait, path-count, and symbol-diff quantities are reported.
 - **Fail closed (`AGENTS.md` §8.1):** Missing/empty/malformed NDJSON, `_meta.written_records` mismatch, `dropped_records > 0`, `< 1000` `(target)` batches, missing `--timed-raw-dir` on non-`--scratch` runs, `INVALID_NULL` in Phase A, missing `pre`/`mid`/`post` host snapshots, dirty host snapshots, or non-finite numbers force `status = "UNRUN"`, emit **zero** hypothesis verdicts (`cells = {}`, `h3_new = null`, `timed_reanchor = null`, `observer_effect = null`), and exit non-zero.
+
+---
+
+## 5. Results (2026-12-09)
+
+- **Status:** `COMPLETE` (`errors: []`, `0` SIGKILL fallbacks, `0` dropped telemetry records across all 5 cells, `785` pre-window `--populate-only` batches excluded per cell; lock commit `50c1b17`, `main_diag` `62aa604`).
+- **Hardware & environment:** `AMD EPYC 9R14`, `16 vCPU` (`0-7` server, `8-15` client), `30 GiB RAM`, `Amazon Linux 2023`, `Linux 6.1.190-237.446.amzn2023.x86_64`, `tsc` clocksource, `XFS` on `gp3` (`75 GiB` free), `rustc 1.100.1`, `perf 6.1.190`.
+- **Host hygiene (`AGENTS.md` §8.11):** `75 / 75` host snapshots clean (`dirty_count = 0`, `phases_seen = [pre, mid, post]`, `max_loadavg_1m = 6.97`).
+- **Artifacts:** [`results/phase4/issue117_batch_telemetry/`](issue117_batch_telemetry/) (`issue117_locked_run.json`, `timed_raw/`, `observer_effect/`, `telemetry/windows.json`, `telemetry/cli_*.json`, `telemetry/pop_*.json`, `telemetry/p99_tail/*.p99.ndjson.gz`, `logs/host_snapshots.jsonl`, `perf/diff_*.txt`, and `SHA256SUMS`).
+  - **Reproducibility note:** The committed `telemetry/p99_tail/*.p99.ndjson.gz` files contain the exact tie-inclusive p99-tail records used by the analyzer and can be independently verified via `python3 scripts/analyze_issue117_diag.py --verify-p99-tail-dir results/phase4/issue117_batch_telemetry/telemetry/p99_tail --compare-json results/phase4/issue117_batch_telemetry/issue117_locked_run.json`. All-batch shares (`all_*`) and cross-worker overlap against non-p99 slow-path batches require the full `2.2 GiB` per-batch NDJSONs, which are held out of the repository with their SHA-256 digests recorded in `results/phase4/issue117_batch_telemetry/SHA256SUMS`.
+
+### 5.1 Phase A Timed Re-Anchor (`B = 4 × 3`, seeds `300..311`)
+
+All measurements below are `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)`. All `5 / 5` null controls (`main_null / main`) pass `[0.96, 1.04]`.
+
+| Cell | `main_null / main` 95% CI `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)` | Null Status | `main / parent` 95% CI `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)` | Client `p99` `main` vs `parent` (`us`) `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)` |
+| :--- | :--- | :--- | :--- | :--- |
+| `evict_nopressure_p16_everysec` | `0.9914 [0.9631, 1.0196]` | `OK` | `0.8935 [0.8788, 0.9083]` | `1,287.2` vs `1,152.1` |
+| `evict_p16_no` | `1.0092 [0.9955, 1.0230]` | `OK` | `0.7012 [0.6947, 0.7077]` | `8,754.9` vs `3,432.7` |
+| `evict_p16_everysec` | `0.9990 [0.9866, 1.0114]` | `OK` | `0.7118 [0.7043, 0.7192]` | `8,871.4` vs `3,466.4` |
+| `evict_p1_no` | `0.9997 [0.9869, 1.0126]` | `OK` | `0.7341 [0.7274, 0.7407]` | `5,311.1` vs `322.3` |
+| `evict_p1_everysec` | `1.0052 [1.0035, 1.0069]` | `OK` | `0.7401 [0.7301, 0.7501]` | `5,338.1` vs `326.2` |
+
+- **Observer-effect check (`evict_nopressure_p16_everysec`, identical `RUSTFLAGS`):** `main_diag / main` QPS ratio `0.9538` (`446,355` vs `467,960` QPS; `observer_overhead_disclosure_required = false`), `p99` ratio `1.0238` (`1,320.7` vs `1,290.0 us`) `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)`.
+
+### 5.2 Phase B Per-Batch Telemetry Verdicts
+
+All measurements below are `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)`.
+
+| Cell | Retained `n` | `srv_p99` vs `cli_p99` (`us`) | `p99_slow_path_overlap_with_wait` 95% CI (vs `all`) | `p99` `tx_gate_read_wait` mean | `p99_conc` / `p99_skip` | Verdicts |
+| :--- | :--- | :--- | :--- | :--- | :--- | :--- |
+| `evict_nopressure_p16_everysec` | `1,124,928` | `403.6` vs `1,287.2` | `0.0000 [0.0000, 0.0003]` (`0.0000`) | `0.0011` | `0.0000` / `0.0000` | `H2a = null`, `H2b = null`, **`H3-new = CONSISTENT_WITH_H3_NEW`** (`combined_aof_wait_share = 0.6373` vs `0.0298` threshold: `aof_cond = 0.4334`, `buf_mutex = 0.1990`, `io_mutex = 0.0049`; `aof_key_gate = 0.0615`) |
+| `evict_p16_no` | `168,672` | `5,966.5` vs `8,754.9` | `0.6858 [0.6633, 0.7075]` (`0.1144`) | `0.5585` | `1.0000` / `1.0000` | **`H2a = CONSISTENT_WITH_H2A`**, **`H2b = CONSISTENT_WITH_H2B`** |
+| `evict_p16_everysec` | `168,672` | `6,075.4` vs `8,871.4` | `0.6497 [0.6266, 0.6721]` (`0.1171`) | `0.5052` | `0.9864` / `0.9864` | **`H2a = CONSISTENT_WITH_H2A`**, **`H2b = CONSISTENT_WITH_H2B`** |
+| `evict_p1_no` | `2,249,952` | `213.0` vs `5,311.1` | `0.5186 [0.5120, 0.5251]` (`0.0084`) | `0.4533` | `0.7138` / `0.7167` | **`H2a = CONSISTENT_WITH_H2A`**, **`H2b = CONSISTENT_WITH_H2B`** |
+| `evict_p1_everysec` | `2,249,952` | `216.7` vs `5,338.1` | `0.5410 [0.5345, 0.5475]` (`0.0086`) | `0.4757` | `0.6967` / `0.6998` | **`H2a = CONSISTENT_WITH_H2A`**, **`H2b = CONSISTENT_WITH_H2B`** |
+
+### 5.3 Required Disclosures & Scope Limits (`AGENTS.md` §8.13)
+
+1. **`P = 1` server-vs-client tail gap:** Server batch `p99` is `213–217 us` versus client `p99` `5.31–5.34 ms` `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)`; approximately `96%` of the client `p99` tail lies outside measured server batches (`process_accum_batch`) and is not explained by this run. The `CONSISTENT_WITH_H2A` verdict on `evict_p1_{no,everysec}` applies to server batches only.
+2. **`P = 16` server-vs-client coverage:** Server batch `p99` covers approximately `68%` of client `p99` (`5.97–6.08 ms` of `8.75–8.87 ms`) `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)`.
+3. **`H3-new` baseline limit:** `H3-new` is an absolute wait share on `main_diag` (`buf_mutex + aof_cond + io_mutex = 0.6373`) with no `parent` (`19321a0`) telemetry; it shows where batch wall time is spent on current `main`, not how much PR `#105` added.
+4. **Observer-effect overhead:** `qps_ratio_diag_over_main = 0.9538` (`4.6%` instrumentation overhead) `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)` sits just above the `0.95` `(target)` disclosure trigger and is disclosed explicitly here alongside the telemetry verdicts.
+5. **Forced frame pointers:** All arms (`parent`, `main`, `main_null`, `main_diag`) were built with `RUSTFLAGS="-C force-frame-pointers=yes"`; absolute QPS and `p99` numbers are not directly comparable to the earlier §1 `#117` anchors.
+6. **New observation (non-preregistered):** On the four steady-eviction cells, Phase A throughput `main / parent` is `0.70–0.74` (`0.7012` to `0.7401`) `(measured: AMD EPYC 9R14 16 vCPU, 62aa604 / 50c1b17)`. This is reported as an observation rather than a pre-registered hypothesis verdict.
+7. **No unmeasured causal claims:** Only directly instrumented lock-wait, path-count, and `perf diff` quantities are reported above (`AGENTS.md` §8.13).

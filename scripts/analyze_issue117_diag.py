@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import argparse
 import bisect
+import gzip
 import json
 import math
 import pathlib
@@ -677,11 +678,100 @@ def check_host_snapshots(
     }
 
 
+def recompute_p99_tail_dir(
+    p99_dir: pathlib.Path,
+    compare_json: pathlib.Path | None = None,
+) -> dict[str, Any]:
+    """Recomputes p99-tail shares and wait shares from committed per-cell
+    gzipped p99-tail NDJSON files (`<cell>.p99.ndjson.gz`). Note: all-batch
+    shares (`all_*`) and cross-worker overlap against non-p99 slow-path
+    batches require the full per-batch NDJSONs held out of the repository
+    (with SHA-256 digests recorded in SHA256SUMS)."""
+    expected = (
+        json.loads(compare_json.read_text(encoding="utf-8"))
+        if compare_json is not None
+        else None
+    )
+    out: dict[str, Any] = {}
+    for cell in ALL_CELLS:
+        gz_path = p99_dir / f"{cell}.p99.ndjson.gz"
+        if not gz_path.is_file():
+            raise ValueError(f"missing p99-tail file: {gz_path}")
+        recs: list[dict[str, int]] = []
+        with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
+            for lineno, raw in enumerate(fh, start=1):
+                line = raw.strip()
+                if not line:
+                    continue
+                obj = json.loads(line)
+                if not isinstance(obj, dict):
+                    raise ValueError(f"{gz_path}:{lineno}: expected JSON object")
+                rec = {field: int(obj[field]) for field in REQUIRED_BATCH_FIELDS}
+                if rec["duration_ns"] != rec["end_ns"] - rec["start_ns"]:
+                    raise ValueError(f"{gz_path}:{lineno}: duration_ns mismatch")
+                recs.append(rec)
+        if not recs:
+            raise ValueError(f"empty p99-tail file: {gz_path}")
+        n_p99 = len(recs)
+        threshold_ns = min(r["duration_ns"] for r in recs)
+
+        def _share(pred_key: str) -> dict[str, Any]:
+            k = sum(1 for r in recs if r[pred_key] > 0)
+            return wilson_ci95(k, n_p99)
+
+        waits: dict[str, dict[str, float]] = {}
+        for key in WAIT_FIELDS:
+            ratios = [
+                (r[key] / r["duration_ns"]) if r["duration_ns"] > 0 else 0.0
+                for r in recs
+            ]
+            waits[key] = {
+                "mean_share": sum(ratios) / len(ratios),
+                "median_share": median(ratios),
+            }
+
+        cell_res = {
+            "n_p99": n_p99,
+            "p99_threshold_ns": threshold_ns,
+            "p99_slow_path_share": _share("slow_path_hits"),
+            "p99_concurrent_evict_share": _share("evict_concurrent_steps"),
+            "p99_skipped_ticket_share": _share("skipped_aof_tickets"),
+            "p99_wait_shares": waits,
+        }
+        if expected is not None:
+            exp_cell = expected["cells"][cell]
+            if cell_res["n_p99"] != exp_cell["n_p99"]:
+                raise ValueError(
+                    f"{cell}: n_p99 mismatch ({cell_res['n_p99']} vs {exp_cell['n_p99']})"
+                )
+            if cell_res["p99_threshold_ns"] != exp_cell["p99_threshold_ns"]:
+                raise ValueError(
+                    f"{cell}: p99_threshold_ns mismatch ({cell_res['p99_threshold_ns']} vs {exp_cell['p99_threshold_ns']})"
+                )
+            for s_key in (
+                "p99_slow_path_share",
+                "p99_concurrent_evict_share",
+                "p99_skipped_ticket_share",
+            ):
+                if cell_res[s_key]["k"] != exp_cell[s_key]["k"] or cell_res[s_key]["n"] != exp_cell[s_key]["n"]:
+                    raise ValueError(f"{cell}: {s_key} mismatch")
+            for w_key in WAIT_FIELDS:
+                for stat in ("mean_share", "median_share"):
+                    got = cell_res["p99_wait_shares"][w_key][stat]
+                    exp = exp_cell["p99_wait_shares"][w_key][stat]
+                    if not math.isclose(got, exp, rel_tol=1e-9, abs_tol=1e-12):
+                        raise ValueError(f"{cell}: {w_key}.{stat} mismatch ({got} vs {exp})")
+        out[cell] = cell_res
+    return out
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Analyze #117 per-batch telemetry NDJSON.")
-    parser.add_argument("--telemetry-dir", required=True, type=pathlib.Path)
-    parser.add_argument("--snapshots-jsonl", required=True, type=pathlib.Path)
-    parser.add_argument("--out-json", required=True, type=pathlib.Path)
+    parser.add_argument("--verify-p99-tail-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--compare-json", type=pathlib.Path, default=None)
+    parser.add_argument("--telemetry-dir", type=pathlib.Path, default=None)
+    parser.add_argument("--snapshots-jsonl", type=pathlib.Path, default=None)
+    parser.add_argument("--out-json", type=pathlib.Path, default=None)
     parser.add_argument("--timed-raw-dir", type=pathlib.Path, default=None)
     parser.add_argument("--observer-dir", type=pathlib.Path, default=None)
     parser.add_argument("--blocks", type=int, default=4)
@@ -692,6 +782,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--max-pre-loadavg-1m", type=float, default=8.0)
     parser.add_argument("--scratch", action="store_true")
     args = parser.parse_args(argv)
+
+    if args.verify_p99_tail_dir is not None:
+        recomputed = recompute_p99_tail_dir(args.verify_p99_tail_dir, args.compare_json)
+        if args.out_json is not None:
+            args.out_json.parent.mkdir(parents=True, exist_ok=True)
+            args.out_json.write_text(json.dumps(recomputed, indent=2) + "\n", encoding="utf-8")
+        print(f"[analyze_issue117_diag] verified p99_tail cells={len(recomputed)} match={args.compare_json is not None}")
+        return 0
+
+    if args.telemetry_dir is None or args.snapshots_jsonl is None or args.out_json is None:
+        parser.error("--telemetry-dir, --snapshots-jsonl, and --out-json are required unless --verify-p99-tail-dir is set")
 
     errors: list[str] = []
     snaps: dict[str, Any] | None = None
