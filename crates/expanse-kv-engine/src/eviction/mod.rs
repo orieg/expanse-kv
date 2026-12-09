@@ -61,10 +61,11 @@ impl ShardEvictionState {
 }
 
 /// Outcome of popping one victim for inline eviction.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Popped {
-    /// Raw user key to delete.
-    Victim(Vec<u8>),
+    /// A victim was selected and passed to the `on_victim` callback exactly
+    /// once.
+    Victim,
     /// A selection step that yielded nothing to delete (for example a
     /// malformed index entry that was discarded); the caller may try again.
     Skip,
@@ -88,9 +89,11 @@ pub(crate) trait VictimSelector {
     /// returned key exists in `view` at the time of the call.
     fn peek(&self, view: &ShardView<'_>) -> Option<EvictionCandidate>;
 
-    /// Removes the next victim from the policy's own bookkeeping and returns
-    /// its key for the engine to delete.
-    fn pop(&self, view: &ShardView<'_>) -> Popped;
+    /// Removes the next victim from the policy's own bookkeeping and passes
+    /// its raw key to `on_victim`, which performs the delete. The key is
+    /// borrowed from the policy's own buffers, so selection adds no copy of
+    /// it; `on_victim` is called at most once and only for [`Popped::Victim`].
+    fn pop<F: FnOnce(&[u8])>(&self, view: &ShardView<'_>, on_victim: F) -> Popped;
 }
 
 /// Configured victim selector; one variant per policy.
@@ -145,11 +148,11 @@ impl VictimSelector for Selector {
     }
 
     #[inline]
-    fn pop(&self, view: &ShardView<'_>) -> Popped {
+    fn pop<F: FnOnce(&[u8])>(&self, view: &ShardView<'_>, on_victim: F) -> Popped {
         match self {
-            Self::NoEviction(p) => p.pop(view),
-            Self::VolatileTtl(p) => p.pop(view),
-            Self::AllKeysLru(p) => p.pop(view),
+            Self::NoEviction(p) => p.pop(view, on_victim),
+            Self::VolatileTtl(p) => p.pop(view, on_victim),
+            Self::AllKeysLru(p) => p.pop(view, on_victim),
         }
     }
 }

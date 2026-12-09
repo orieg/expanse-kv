@@ -24,7 +24,7 @@ impl VictimSelector for NoEviction {
     }
 
     #[inline]
-    fn pop(&self, _view: &ShardView<'_>) -> Popped {
+    fn pop<F: FnOnce(&[u8])>(&self, _view: &ShardView<'_>, _on_victim: F) -> Popped {
         Popped::Exhausted
     }
 }

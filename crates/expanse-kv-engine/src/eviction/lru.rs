@@ -145,9 +145,12 @@ impl VictimSelector for AllKeysLru {
         })
     }
 
-    fn pop(&self, view: &ShardView<'_>) -> Popped {
+    fn pop<F: FnOnce(&[u8])>(&self, view: &ShardView<'_>, on_victim: F) -> Popped {
         match Self::pick(view) {
-            Some(p) => Popped::Victim(p.key),
+            Some(p) => {
+                on_victim(&p.key);
+                Popped::Victim
+            }
             None => Popped::Exhausted,
         }
     }

@@ -114,8 +114,9 @@ fn drain(eng: &Engine, path: Path) -> (Vec<Victim>, BTreeSet<Vec<u8>>) {
             let picked = eng.with_eviction_view(sid, |sel, view| match path {
                 Path::Peek => sel.peek(view).map(|c| c.key().to_vec()),
                 Path::Pop => loop {
-                    match sel.pop(view) {
-                        Popped::Victim(k) => break Some(k),
+                    let mut key = None;
+                    match sel.pop(view, |k| key = Some(k.to_vec())) {
+                        Popped::Victim => break key,
                         Popped::Skip => {}
                         Popped::Exhausted => break None,
                     }

@@ -956,13 +956,13 @@ impl Engine {
             if self.mem_used() <= target_mem {
                 return Ok(());
             }
-            match self.selector.pop(&view) {
-                Popped::Victim(key) => {
-                    if self.delete_key_locked(&key) {
-                        self.record_inline_evicted(&key, &mut out);
-                    }
+            let popped = self.selector.pop(&view, |key| {
+                if self.delete_key_locked(key) {
+                    self.record_inline_evicted(key, &mut out);
                 }
-                Popped::Skip => {}
+            });
+            match popped {
+                Popped::Victim | Popped::Skip => {}
                 Popped::Exhausted => return Err(EngineError::Oom),
             }
         }

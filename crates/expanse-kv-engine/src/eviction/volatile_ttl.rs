@@ -52,16 +52,20 @@ impl VictimSelector for VolatileTtl {
         None
     }
 
-    /// Removes the head expiry-index entry and returns its key. A malformed
-    /// entry is discarded and reported as [`Popped::Skip`].
-    fn pop(&self, view: &ShardView<'_>) -> Popped {
+    /// Removes the head expiry-index entry and passes its key, borrowed from
+    /// the index entry, to `on_victim`. A malformed entry is discarded and
+    /// reported as [`Popped::Skip`].
+    fn pop<F: FnOnce(&[u8])>(&self, view: &ShardView<'_>, on_victim: F) -> Popped {
         let batch = scan_prefix_batch(view.ttl, &[], None, 1);
         let Some((tk, _)) = batch.into_iter().next() else {
             return Popped::Exhausted;
         };
         view.ttl.remove(&tk);
         match decode_ttl_key(&tk) {
-            Ok((_, key)) => Popped::Victim(key.to_vec()),
+            Ok((_, key)) => {
+                on_victim(key);
+                Popped::Victim
+            }
             Err(_) => Popped::Skip,
         }
     }
