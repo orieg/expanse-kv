@@ -4,7 +4,9 @@
 use std::collections::{BTreeMap, HashSet};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use std::sync::{
+    Arc, Condvar, Mutex, MutexGuard, OnceLock, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+};
 
 use expanse_kv_core::resp::{
     encode_array_header, encode_bulk_string, encode_integer, encode_null, encode_null_bulk,
@@ -34,6 +36,9 @@ fn encode_double(v: f64, out: &mut Vec<u8>) {
 use crate::config::ServerConfig;
 use crate::cursor::{CursorNamespace, CursorTable, InputCursor, parse_input_cursor};
 use crate::metrics::ServerMetrics;
+use crate::persist_jobs::{BackgroundMode, PersistJobs};
+
+mod background;
 
 /// Number of cache-line-padded reader stripes in [`StripedTxGate`].
 /// Power of two matching the maximum worker thread count so each worker thread
@@ -615,6 +620,18 @@ pub struct ServerState {
     /// Number of times a live command entered the exclusive eviction-logging
     /// slow path (fallback for large values, `MSET`, or OOM).
     pub aof_eviction_slow_path_total: AtomicU64,
+    /// Background persistence job state for `BGSAVE` / `BGREWRITEAOF`
+    /// (overlap rejection, last status, `INFO persistence` fields; #145).
+    pub persist_jobs: Arc<PersistJobs>,
+    /// Execution strategy for `BGSAVE` (`--bgsave-mode`).
+    pub bgsave_mode: BackgroundMode,
+    /// Execution strategy for `BGREWRITEAOF` (`--bgrewriteaof-mode`).
+    pub bgrewriteaof_mode: BackgroundMode,
+    /// Weak handle to the `Arc` that shares this state, installed by
+    /// [`ServerState::install_shared_handle`]. A background `BGREWRITEAOF`
+    /// needs it to finalize on its worker thread; without it that command
+    /// runs synchronously.
+    shared_self: OnceLock<Weak<ServerState>>,
     /// Test-only deterministic hook invoked immediately after
     /// `AofSeqTicket::acquire` and before engine mutation to test per-key
     /// `AofKeyGate` serialization against sequence-inversion races.
@@ -677,6 +694,10 @@ impl ServerState {
             cursors: Mutex::new(CursorTable::new()),
             aof_eviction_concurrent_total: AtomicU64::new(0),
             aof_eviction_slow_path_total: AtomicU64::new(0),
+            persist_jobs: PersistJobs::new(),
+            bgsave_mode: config.bgsave_mode,
+            bgrewriteaof_mode: config.bgrewriteaof_mode,
+            shared_self: OnceLock::new(),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -916,6 +937,10 @@ impl ServerState {
             cursors: Mutex::new(CursorTable::new()),
             aof_eviction_concurrent_total: AtomicU64::new(0),
             aof_eviction_slow_path_total: AtomicU64::new(0),
+            persist_jobs: PersistJobs::new(),
+            bgsave_mode: config.bgsave_mode,
+            bgrewriteaof_mode: config.bgrewriteaof_mode,
+            shared_self: OnceLock::new(),
             #[cfg(test)]
             aof_pre_apply_hook: None,
             #[cfg(test)]
@@ -1182,7 +1207,7 @@ impl ServerState {
     /// # Errors
     /// Returns an error string if AOF is not enabled or rewrite fails.
     pub fn rewrite_aof(&self) -> Result<(), String> {
-        self.rewrite_aof_inner(false)
+        self.run_bgrewriteaof_sync(false)
     }
 
     fn rewrite_aof_inner(&self, in_tx: bool) -> Result<(), String> {
@@ -2009,21 +2034,21 @@ impl ServerState {
                     for (idx, op) in deferred {
                         let slot = &mut replies[idx];
                         match op {
-                            DeferredAdmin::Save => match self.save_snapshot() {
+                            DeferredAdmin::Save => match self.run_save() {
                                 Ok(()) => encode_simple_string(b"OK", slot),
                                 Err(msg) => {
                                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                                     encode_simple_error(msg.as_bytes(), slot);
                                 }
                             },
-                            DeferredAdmin::BgSave => match self.save_snapshot() {
+                            DeferredAdmin::BgSave => match self.run_bgsave(true) {
                                 Ok(()) => encode_simple_string(b"Background saving started", slot),
                                 Err(msg) => {
                                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                                     encode_simple_error(msg.as_bytes(), slot);
                                 }
                             },
-                            DeferredAdmin::BgRewriteAof => match self.rewrite_aof_inner(true) {
+                            DeferredAdmin::BgRewriteAof => match self.run_bgrewriteaof(true) {
                                 Ok(()) => encode_simple_string(
                                     b"Background append only file rewriting started",
                                     slot,
@@ -2045,10 +2070,12 @@ impl ServerState {
                         && out.len() > reply_start
                         && out[reply_start] != b'-'
                     {
-                        // Note: if `BGREWRITEAOF` ran and succeeded in `deferred`,
-                        // `rewrite_aof_inner(true)` already flushed and synced
-                        // all staged records and advanced `flushed_seq`/`synced_seq`,
-                        // so `record_read_aof_dep` takes the zero-lock fast path.
+                        // Note: if a synchronous `BGREWRITEAOF` ran and succeeded in
+                        // `deferred`, `rewrite_aof_inner(true)` already flushed and
+                        // synced all staged records and advanced `flushed_seq`/`synced_seq`,
+                        // so `record_read_aof_dep` takes the zero-lock fast path
+                        // (a `background-pit` rewrite has written them to the live
+                        // AOF at its switch point).
                         // For `SAVE`/`BGSAVE` with queued reads (e.g. `MULTI; GET k;
                         // SAVE; EXEC`), this flushes the touched stripes before
                         // returning the EXEC reply.
@@ -2679,11 +2706,17 @@ impl ServerState {
         // Acquire tx_gate at most once per call stack (never re-entrantly) and
         // hold it across both the engine operation and the trailing AOF append:
         // - Inside EXEC (`in_tx`), the outer EXEC already holds an exclusive write guard.
-        // - `BGREWRITEAOF` acquires its own exclusive write guard in `rewrite_aof_inner`.
+        // - `BGREWRITEAOF` acquires its own exclusive write guard in `rewrite_aof_inner`
+        //   (or in the background strategy's capture step).
+        // - `BGSAVE` under `--bgsave-mode background-pit` acquires its own
+        //   exclusive write guard for the point-in-time capture.
         // - `MSET`, `FLUSHDB`, and `FLUSHALL` acquire an exclusive write guard so
         //   multi-key / whole-db mutations stay strictly ordered against every key.
         // - All other commands acquire this worker's cache-padded read stripe.
-        let _tx_guard = if in_tx || cmd == b"BGREWRITEAOF" {
+        let _tx_guard = if in_tx
+            || cmd == b"BGREWRITEAOF"
+            || (cmd == b"BGSAVE" && self.bgsave_mode == BackgroundMode::BackgroundPit)
+        {
             TxGuard::None
         } else if matches!(cmd, b"MSET" | b"FLUSHDB" | b"FLUSHALL") {
             TxGuard::Write {
@@ -2835,15 +2868,30 @@ impl ServerState {
                     // Faulted AOF: keep INFO available for operator diagnosis
                     // while omitting keyspace/memory counts that could reflect
                     // an unflushed tail.
-                    let info = "# Server\r\nredis_version:7.2.0-expanse-kv\r\n\r\n# Persistence\r\naof_enabled:1\r\naof_faulted:1\r\n";
+                    let mut info = String::from(
+                        "# Server\r\nredis_version:7.2.0-expanse-kv\r\n\r\n# Persistence\r\naof_enabled:1\r\naof_faulted:1\r\n",
+                    );
+                    self.persist_jobs.write_info_fields(
+                        self.bgsave_mode,
+                        self.bgrewriteaof_mode,
+                        &mut info,
+                    );
                     encode_bulk_string(info.as_bytes(), out);
                 } else {
                     let aof_enabled = usize::from(self.aof.is_some());
-                    let info = format!(
-                        "# Server\r\nredis_version:7.2.0-expanse-kv\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_faulted:0\r\n\r\n# Keyspace\r\ndb0:keys={}\r\n# Memory\r\nused_memory:{}\r\n",
+                    let mut info = format!(
+                        "# Server\r\nredis_version:7.2.0-expanse-kv\r\n\r\n# Persistence\r\naof_enabled:{aof_enabled}\r\naof_faulted:0\r\n"
+                    );
+                    self.persist_jobs.write_info_fields(
+                        self.bgsave_mode,
+                        self.bgrewriteaof_mode,
+                        &mut info,
+                    );
+                    info.push_str(&format!(
+                        "\r\n# Keyspace\r\ndb0:keys={}\r\n# Memory\r\nused_memory:{}\r\n",
                         self.engine.dbsize(),
                         self.engine.mem_used()
-                    );
+                    ));
                     encode_bulk_string(info.as_bytes(), out);
                 }
             }
@@ -2855,7 +2903,7 @@ impl ServerState {
                         out,
                     );
                 } else {
-                    match self.save_snapshot() {
+                    match self.run_save() {
                         Ok(()) => encode_simple_string(b"OK", out),
                         Err(msg) => {
                             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -2872,7 +2920,7 @@ impl ServerState {
                         out,
                     );
                 } else {
-                    match self.save_snapshot() {
+                    match self.run_bgsave(false) {
                         Ok(()) => encode_simple_string(b"Background saving started", out),
                         Err(msg) => {
                             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
@@ -2889,7 +2937,7 @@ impl ServerState {
                         out,
                     );
                 } else {
-                    match self.rewrite_aof_inner(false) {
+                    match self.run_bgrewriteaof(false) {
                         Ok(()) => encode_simple_string(
                             b"Background append only file rewriting started",
                             out,

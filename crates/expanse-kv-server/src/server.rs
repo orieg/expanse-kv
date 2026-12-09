@@ -72,6 +72,7 @@ impl RunningServer {
             }
         };
         let state = Arc::new(ServerState::from_config(config)?);
+        state.install_shared_handle();
         let addr_str = format!("{}:{}", config.bind, config.port);
         let listener = TcpListener::bind(&addr_str)
             .await
@@ -126,7 +127,8 @@ impl RunningServer {
     /// Runs the accept loop, active TTL expiry background task, and optional
     /// `/metrics` HTTP server until `shutdown_rx` signals `true`.
     ///
-    /// On shutdown, flushes and fsyncs the AOF file if enabled.
+    /// On shutdown, waits for any running `BGSAVE` / `BGREWRITEAOF` job, then
+    /// flushes and fsyncs the AOF file if enabled.
     ///
     /// # Errors
     /// Returns an error string if flushing persistence on shutdown fails.
@@ -280,6 +282,8 @@ impl RunningServer {
         for h in worker_threads {
             drop(h.join());
         }
+        // Let a running BGSAVE / BGREWRITEAOF finish before the final flush.
+        self.state.wait_for_persist_jobs();
         self.state.flush_aof()?;
         Ok(())
     }

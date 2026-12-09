@@ -6,5 +6,6 @@
 pub mod config;
 pub mod cursor;
 pub mod metrics;
+pub mod persist_jobs;
 pub mod router;
 pub mod server;

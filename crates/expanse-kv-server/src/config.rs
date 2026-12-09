@@ -6,6 +6,8 @@ use std::path::PathBuf;
 use expanse_kv_engine::{EngineConfig, EvictionPolicy};
 use expanse_kv_persist::aof::FsyncPolicy;
 
+use crate::persist_jobs::BackgroundMode;
+
 /// Runtime configuration for the `expanse-kv` TCP server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ServerConfig {
@@ -31,6 +33,10 @@ pub struct ServerConfig {
     pub tls_key: Option<PathBuf>,
     /// Interval in milliseconds between background active TTL expiry sweeps.
     pub active_expire_interval_ms: u64,
+    /// Execution strategy for `BGSAVE` (`--bgsave-mode`, default `sync`).
+    pub bgsave_mode: BackgroundMode,
+    /// Execution strategy for `BGREWRITEAOF` (`--bgrewriteaof-mode`, default `sync`).
+    pub bgrewriteaof_mode: BackgroundMode,
 }
 
 impl Default for ServerConfig {
@@ -47,6 +53,8 @@ impl Default for ServerConfig {
             tls_cert: None,
             tls_key: None,
             active_expire_interval_ms: 100,
+            bgsave_mode: BackgroundMode::Sync,
+            bgrewriteaof_mode: BackgroundMode::Sync,
         }
     }
 }
@@ -92,6 +100,8 @@ OPTIONS:
   --aof <PATH>              Enable Append-Only File persistence at PATH
   --fsync <POLICY>          always | everysec | no (default: everysec)
   --snapshot <PATH>         Binary CRC64 snapshot path for SAVE/BGSAVE
+  --bgsave-mode <MODE>      sync | background-pit (default: sync)
+  --bgrewriteaof-mode <MODE> sync | background-pit (default: sync)
   --tls-cert <PATH>         PEM certificate chain path to enable TLS
   --tls-key <PATH>          PEM private key path (required with --tls-cert)
 ";
@@ -180,6 +190,20 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, CliError> {
                 i += 1;
                 cfg.snapshot_path = Some(PathBuf::from(next_value(args, i, "--snapshot")?));
             }
+            "--bgsave-mode" => {
+                i += 1;
+                let v = next_value(args, i, "--bgsave-mode")?;
+                cfg.bgsave_mode = v
+                    .parse()
+                    .map_err(|e| CliError(format!("invalid --bgsave-mode: {e}")))?;
+            }
+            "--bgrewriteaof-mode" => {
+                i += 1;
+                let v = next_value(args, i, "--bgrewriteaof-mode")?;
+                cfg.bgrewriteaof_mode = v
+                    .parse()
+                    .map_err(|e| CliError(format!("invalid --bgrewriteaof-mode: {e}")))?;
+            }
             "--tls-cert" => {
                 i += 1;
                 cfg.tls_cert = Some(PathBuf::from(next_value(args, i, "--tls-cert")?));
@@ -252,5 +276,32 @@ mod tests {
         assert_eq!(cfg.engine.eviction_policy, EvictionPolicy::VolatileTtl);
         assert_eq!(cfg.requirepass.as_deref(), Some("secret"));
         assert_eq!(cfg.fsync_policy, FsyncPolicy::Always);
+        assert_eq!(cfg.bgsave_mode, BackgroundMode::Sync);
+        assert_eq!(cfg.bgrewriteaof_mode, BackgroundMode::Sync);
+    }
+
+    #[test]
+    fn background_mode_flags_parse_and_reject_unknown_values() {
+        let args: Vec<String> = [
+            "serve",
+            "--bgsave-mode",
+            "background-pit",
+            "--bgrewriteaof-mode",
+            "background-pit",
+        ]
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+        let CliAction::Serve(cfg) = parse_cli_args(&args).unwrap() else {
+            panic!("expected Serve action");
+        };
+        assert_eq!(cfg.bgsave_mode, BackgroundMode::BackgroundPit);
+        assert_eq!(cfg.bgrewriteaof_mode, BackgroundMode::BackgroundPit);
+
+        let bad: Vec<String> = ["serve", "--bgsave-mode", "fork"]
+            .iter()
+            .map(|s| (*s).to_string())
+            .collect();
+        assert!(parse_cli_args(&bad).is_err());
     }
 }
