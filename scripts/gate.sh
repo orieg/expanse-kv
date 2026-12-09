@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
-# Local mirror of the CI jobs in .github/workflows/ci.yml (AGENTS.md §4).
-# Every step must pass; the script stops at the first failure.
+# Local pre-commit gate: runs all CI jobs in .github/workflows/ci.yml plus
+# local feature-gated diagnostic telemetry clippy/tests and analyzer tests
+# (AGENTS.md §4). Every step must pass; the script stops at the first failure.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -14,6 +15,12 @@ cargo clippy --workspace --all-targets --locked -- -D warnings
 
 step "tests"
 cargo test --workspace --locked
+
+step "diag-batch-telemetry clippy & tests (feature-gated)"
+cargo clippy -p expanse-kv --all-targets --features diag-batch-telemetry --locked -- -D warnings
+cargo test -p expanse-kv --features diag-batch-telemetry --locked --lib router::tests::diag_batch_telemetry
+cargo test -p expanse-kv --features diag-batch-telemetry --locked --test server_integration diag_batch_telemetry
+python3 scripts/test_analyze_issue117_diag.py
 
 step "expanse-kv-core without std"
 cargo check -p expanse-kv-core --no-default-features --locked

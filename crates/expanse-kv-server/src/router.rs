@@ -31,6 +31,7 @@ fn encode_double(v: f64, out: &mut Vec<u8>) {
     out.extend_from_slice(b"\r\n");
 }
 
+use crate::batch_telemetry;
 use crate::config::ServerConfig;
 use crate::cursor::{CursorNamespace, CursorTable, InputCursor, parse_input_cursor};
 use crate::metrics::ServerMetrics;
@@ -88,10 +89,13 @@ impl StripedTxGate {
     /// Panics if the underlying stripe lock is poisoned.
     #[inline]
     pub fn read(&self, worker_stripe: usize) -> RwLockReadGuard<'_, ()> {
-        self.stripes[worker_stripe & (TX_GATE_STRIPES - 1)]
+        let timer = batch_telemetry::WaitTimer::start();
+        let guard = self.stripes[worker_stripe & (TX_GATE_STRIPES - 1)]
             .0
             .read()
-            .expect("tx gate stripe poisoned")
+            .expect("tx gate stripe poisoned");
+        batch_telemetry::record_tx_gate_read_wait_ns(timer.elapsed_ns());
+        guard
     }
 
     /// Returns `true` when an exclusive operation (`EXEC`, `MSET`,
@@ -108,6 +112,7 @@ impl StripedTxGate {
     /// # Panics
     /// Panics if the exclusive mutex or any stripe lock is poisoned.
     pub fn write(&self) -> TxWriteGuard<'_> {
+        let timer = batch_telemetry::WaitTimer::start();
         self.writers_waiting.0.fetch_add(1, Ordering::Relaxed);
         let exclusive = self
             .exclusive_lock
@@ -117,6 +122,7 @@ impl StripedTxGate {
         for stripe in &self.stripes {
             guards.push(stripe.0.write().expect("tx gate stripe poisoned"));
         }
+        batch_telemetry::record_tx_gate_write_wait_ns(timer.elapsed_ns());
         TxWriteGuard {
             gate: self,
             guards,
@@ -187,27 +193,30 @@ impl AofKeyGate {
     #[inline]
     fn lock_single(&self, key: &[u8]) -> AofKeyGuard<'_> {
         let idx = aof_key_stripe(key);
-        AofKeyGuard::Single {
-            _guard: self.stripes[idx].0.lock().expect("aof key stripe poisoned"),
-        }
+        let timer = batch_telemetry::WaitTimer::start();
+        let guard = self.stripes[idx].0.lock().expect("aof key stripe poisoned");
+        batch_telemetry::record_aof_key_gate_wait_ns(timer.elapsed_ns());
+        AofKeyGuard::Single { _guard: guard }
     }
 
     fn lock_multi(&self, keys: &[&[u8]]) -> AofKeyGuard<'_> {
         let mut idxs: Vec<usize> = keys.iter().map(|k| aof_key_stripe(k)).collect();
         idxs.sort_unstable();
         idxs.dedup();
+        let timer = batch_telemetry::WaitTimer::start();
         if idxs.len() == 1 {
-            return AofKeyGuard::Single {
-                _guard: self.stripes[idxs[0]]
-                    .0
-                    .lock()
-                    .expect("aof key stripe poisoned"),
-            };
+            let guard = self.stripes[idxs[0]]
+                .0
+                .lock()
+                .expect("aof key stripe poisoned");
+            batch_telemetry::record_aof_key_gate_wait_ns(timer.elapsed_ns());
+            return AofKeyGuard::Single { _guard: guard };
         }
         let mut guards = Vec::with_capacity(idxs.len());
         for idx in idxs {
             guards.push(self.stripes[idx].0.lock().expect("aof key stripe poisoned"));
         }
+        batch_telemetry::record_aof_key_gate_wait_ns(timer.elapsed_ns());
         AofKeyGuard::Multi { _guards: guards }
     }
 }
@@ -541,6 +550,7 @@ impl<'a> AofSeqTicket<'a> {
 impl Drop for AofSeqTicket<'_> {
     fn drop(&mut self) {
         if let Some(seq) = self.seq.take() {
+            batch_telemetry::record_skipped_aof_ticket();
             // Note: under `FsyncPolicy::Always`, if a no-op command already
             // published `seq + 1` to `aof_stripe_last_seq` before skipping its
             // slot here, the first subsequent reader on that stripe will pay
@@ -1037,12 +1047,16 @@ impl ServerState {
     ) -> Result<(), String> {
         io.flush_buf.clear();
         let snap_seq = {
+            let buf_timer = batch_telemetry::WaitTimer::start();
             let mut buf = buf_mutex
                 .lock()
                 .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
+            batch_telemetry::record_buf_mutex_wait_ns(buf_timer.elapsed_ns());
             while buf.faulted.is_none() && buf.next_emit_seq < min_emit_seq {
                 buf.waiters += 1;
+                let cond_timer = batch_telemetry::WaitTimer::start();
                 let wait_res = self.aof_cond.wait(buf);
+                batch_telemetry::record_aof_cond_wait_ns(cond_timer.elapsed_ns());
                 match wait_res {
                     Ok(mut g) => {
                         g.waiters = g.waiters.saturating_sub(1);
@@ -1571,6 +1585,7 @@ impl ServerState {
             }
         }
 
+        let io_timer = batch_telemetry::WaitTimer::start();
         let mut io = match io_mutex.lock() {
             Ok(g) => g,
             Err(_) => {
@@ -1584,6 +1599,7 @@ impl ServerState {
                 return Err((msg, watermark));
             }
         };
+        batch_telemetry::record_io_mutex_wait_ns(io_timer.elapsed_ns());
 
         let already_covered = if sync_data {
             io.synced_seq >= target_seq
@@ -2168,9 +2184,11 @@ impl ServerState {
         };
 
         let own_result: Result<(), String> = {
+            let buf_timer = batch_telemetry::WaitTimer::start();
             let mut st = buf_mutex
                 .lock()
                 .map_err(|_| "ERR AOF buffer mutex poisoned".to_string())?;
+            batch_telemetry::record_buf_mutex_wait_ns(buf_timer.elapsed_ns());
 
             if seq != st.next_emit_seq {
                 st.pending.insert(
@@ -2179,7 +2197,9 @@ impl ServerState {
                 );
                 while st.next_emit_seq <= seq {
                     st.waiters += 1;
+                    let cond_timer = batch_telemetry::WaitTimer::start();
                     let wait_res = self.aof_cond.wait(st);
+                    batch_telemetry::record_aof_cond_wait_ns(cond_timer.elapsed_ns());
                     match wait_res {
                         Ok(mut g) => {
                             g.waiters = g.waiters.saturating_sub(1);
@@ -2337,6 +2357,7 @@ impl ServerState {
     ) {
         self.aof_eviction_slow_path_total
             .fetch_add(1, Ordering::Relaxed);
+        batch_telemetry::record_slow_path_hit();
         let reply_start = out.len();
         let tx_write = self.tx_gate.write();
         if self.aof_faulted.load(Ordering::Acquire) {
@@ -2514,6 +2535,7 @@ impl ServerState {
         let tok = seq_ticket.commit_raw_buffered(encode_buf, 1)?.unwrap_or(0);
         self.aof_eviction_concurrent_total
             .fetch_add(1, Ordering::Relaxed);
+        batch_telemetry::record_evict_concurrent_step();
         Ok(Some((true, tok)))
     }
 
@@ -11007,6 +11029,249 @@ mod tests {
 
         drop(reader);
         drop(state);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(feature = "diag-batch-telemetry")]
+    #[test]
+    fn diag_batch_telemetry_records_exact_slow_path_and_nopressure_counts() {
+        use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+        let dir = std::env::temp_dir().join(format!(
+            "expanse-kv-batch-telemetry-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. No-pressure SET (maxmemory = 0, AOF enabled): zero slow-path hits,
+        // zero concurrent eviction steps, zero skipped AOF tickets.
+        let nopressure_cfg = ServerConfig {
+            aof_path: Some(dir.join("nopressure.aof")),
+            fsync_policy: FsyncPolicy::EverySec,
+            engine: EngineConfig {
+                max_memory: 0,
+                eviction_policy: EvictionPolicy::NoEviction,
+                shards: 4,
+            },
+            ..ServerConfig::default()
+        };
+        let np_state = ServerState::from_config(&nopressure_cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        let mut reader = np_state.engine.reader();
+        let mut out = Vec::new();
+
+        batch_telemetry::clear_for_test();
+        batch_telemetry::begin_batch(0, 1);
+        np_state.handle_command(&[b"SET", b"np:k", b"val"], &mut conn, &mut reader, &mut out);
+        np_state.finalize_batch_aof(&mut conn, &mut out);
+        batch_telemetry::end_batch(1);
+        assert_eq!(out, b"+OK\r\n");
+
+        let np_recs = batch_telemetry::take_records_for_test();
+        assert_eq!(np_recs.len(), 1);
+        assert_eq!(np_recs[0].cmds, 1);
+        assert_eq!(np_recs[0].slow_path_hits, 0);
+        assert_eq!(np_recs[0].evict_concurrent_steps, 0);
+        assert_eq!(np_recs[0].skipped_aof_tickets, 0);
+        assert!(np_recs[0].end_ns >= np_recs[0].start_ns);
+        drop(reader);
+        drop(np_state);
+
+        // 2. Full-cache SET forcing dispatch_with_eviction_slow_path:
+        // Fill a 32 KiB cache with small 512 B keys, then insert a 20 KiB value
+        // pushing `mem_used` ~20 KiB over `max_memory` (> 16 x 512 B concurrent
+        // victim budget), so the next `SET` exhausts concurrent eviction and
+        // enters `dispatch_with_eviction_slow_path` exactly once.
+        let evict_cfg = ServerConfig {
+            aof_path: Some(dir.join("evict.aof")),
+            fsync_policy: FsyncPolicy::EverySec,
+            engine: EngineConfig {
+                max_memory: 32 * 1024,
+                eviction_policy: EvictionPolicy::AllKeysLru,
+                shards: 1,
+            },
+            ..ServerConfig::default()
+        };
+        let ev_state = ServerState::from_config(&evict_cfg).unwrap();
+        let mut ev_conn = ConnState::new(true);
+        let mut ev_reader = ev_state.engine.reader();
+        let mut ev_out = Vec::new();
+        let small_val = vec![b'a'; 512];
+        for i in 0..80u32 {
+            let k = format!("k:{i:03}");
+            ev_out.clear();
+            ev_state.handle_command(
+                &[b"SET", k.as_bytes(), &small_val],
+                &mut ev_conn,
+                &mut ev_reader,
+                &mut ev_out,
+            );
+            ev_state.finalize_batch_aof(&mut ev_conn, &mut ev_out);
+            assert_eq!(ev_out, b"+OK\r\n");
+        }
+        let big_val = vec![b'b'; 20 * 1024];
+        ev_out.clear();
+        ev_state.handle_command(
+            &[b"SET", b"big:key", &big_val],
+            &mut ev_conn,
+            &mut ev_reader,
+            &mut ev_out,
+        );
+        ev_state.finalize_batch_aof(&mut ev_conn, &mut ev_out);
+        assert_eq!(ev_out, b"+OK\r\n");
+
+        ev_out.clear();
+        batch_telemetry::clear_for_test();
+        batch_telemetry::begin_batch(0, 2);
+        ev_state.handle_command(
+            &[b"SET", b"trigger:key", &small_val],
+            &mut ev_conn,
+            &mut ev_reader,
+            &mut ev_out,
+        );
+        ev_state.finalize_batch_aof(&mut ev_conn, &mut ev_out);
+        batch_telemetry::end_batch(1);
+        assert_eq!(ev_out, b"+OK\r\n");
+
+        // Dump to NDJSON and parse exact field values (no substring match).
+        let parse_u64_field = |line: &str, field: &str| -> u64 {
+            let needle = format!("\"{field}\":");
+            let start = line
+                .find(&needle)
+                .unwrap_or_else(|| panic!("missing field {field} in {line}"))
+                + needle.len();
+            let rest = &line[start..];
+            let end = rest.find([',', '}']).unwrap_or(rest.len());
+            rest[..end]
+                .parse::<u64>()
+                .unwrap_or_else(|e| panic!("bad u64 for {field} in {line}: {e}"))
+        };
+
+        let dump_path = dir.join("telemetry.ndjson");
+        let dumped = batch_telemetry::dump_to_path(&dump_path).unwrap();
+        assert_eq!(dumped, 1);
+        let raw = std::fs::read_to_string(&dump_path).unwrap();
+        let lines: Vec<&str> = raw.lines().collect();
+        assert_eq!(lines.len(), 2, "expected 1 batch line + 1 _meta line");
+        let rec_line = lines[0];
+        let meta_line = lines[1];
+        assert_eq!(parse_u64_field(rec_line, "cmds"), 1);
+        assert_eq!(parse_u64_field(rec_line, "slow_path_hits"), 1);
+        assert_eq!(
+            parse_u64_field(rec_line, "evict_concurrent_steps"),
+            (CONCURRENT_EVICT_MAX_ATTEMPTS * CONCURRENT_EVICT_MAX_VICTIMS_PER_ATTEMPT) as u64,
+            "expected exactly 4 attempts x 4 victims before slow path: {rec_line}"
+        );
+        assert_eq!(
+            parse_u64_field(rec_line, "skipped_aof_tickets"),
+            (1 + CONCURRENT_EVICT_MAX_ATTEMPTS) as u64,
+            "expected 1 initial + 4 retry skipped AOF tickets before slow path: {rec_line}"
+        );
+        assert_eq!(
+            parse_u64_field(rec_line, "duration_ns"),
+            parse_u64_field(rec_line, "end_ns") - parse_u64_field(rec_line, "start_ns")
+        );
+        assert_eq!(parse_u64_field(meta_line, "written_records"), 1);
+        assert_eq!(parse_u64_field(meta_line, "dropped_records"), 0);
+
+        // 3. Deterministic contended wait attribution: holder acquires
+        // `tx_gate.write()`, signals readiness, then waits on an atomic
+        // handshake until the waiter is entering `tx_gate.read(0)` and holds
+        // for 2 ms before releasing; asserts the wait lands in
+        // `tx_gate_read_wait_ns` (>= 500 us, proving blocking) while unrelated
+        // wait fields remain 0.
+        let gate = std::sync::Arc::new(StripedTxGate::new());
+        let gate_bg = std::sync::Arc::clone(&gate);
+        let waiter_entering = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let waiter_entering_bg = std::sync::Arc::clone(&waiter_entering);
+        let (tx_ready, rx_ready) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _wg = gate_bg.write();
+            tx_ready.send(()).unwrap();
+            while !waiter_entering_bg.load(std::sync::atomic::Ordering::Acquire) {
+                std::thread::yield_now();
+            }
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_millis(2) {
+                std::thread::yield_now();
+            }
+        });
+        rx_ready.recv().unwrap();
+        batch_telemetry::clear_for_test();
+        batch_telemetry::begin_batch(0, 3);
+        waiter_entering.store(true, std::sync::atomic::Ordering::Release);
+        let _rg = gate.read(0);
+        drop(_rg);
+        batch_telemetry::end_batch(1);
+        holder.join().unwrap();
+
+        let wait_recs = batch_telemetry::take_records_for_test();
+        assert_eq!(wait_recs.len(), 1);
+        assert!(
+            wait_recs[0].tx_gate_read_wait_ns >= 500_000,
+            "expected contended tx_gate_read_wait_ns >= 500 us (25% of 2 ms hold), got {}",
+            wait_recs[0].tx_gate_read_wait_ns
+        );
+        assert_eq!(wait_recs[0].tx_gate_write_wait_ns, 0);
+        assert_eq!(wait_recs[0].aof_key_gate_wait_ns, 0);
+        assert_eq!(wait_recs[0].buf_mutex_wait_ns, 0);
+        assert_eq!(wait_recs[0].aof_cond_wait_ns, 0);
+        assert_eq!(wait_recs[0].io_mutex_wait_ns, 0);
+
+        // 4. Deterministic aof_cond vs buf_mutex split: block a thread inside
+        // `swap_and_write_under_io`'s `aof_cond.wait(...)` until `buf.waiters`
+        // reaches 1, then advance `next_emit_seq` and notify; assert the wait
+        // is attributed to `aof_cond_wait_ns` (fails if routed into buf_mutex).
+        drop(ev_reader);
+        let cond_state = std::sync::Arc::new(ev_state);
+        let cond_state_bg = std::sync::Arc::clone(&cond_state);
+        let cond_worker = std::thread::spawn(move || {
+            let buf_mutex = cond_state_bg.aof.as_ref().expect("aof enabled");
+            let mut io_guard = cond_state_bg
+                .aof_io
+                .as_ref()
+                .expect("aof_io enabled")
+                .lock()
+                .unwrap();
+            let target_seq = buf_mutex.lock().unwrap().next_emit_seq + 1;
+            batch_telemetry::clear_for_test();
+            batch_telemetry::begin_batch(1, 4);
+            cond_state_bg
+                .swap_and_write_under_io(&mut io_guard, buf_mutex, target_seq)
+                .expect("swap_and_write_under_io succeeds after notify");
+            batch_telemetry::end_batch(1);
+            batch_telemetry::take_records_for_test()
+        });
+        let buf_mutex = cond_state.aof.as_ref().expect("aof enabled");
+        let cond_deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        loop {
+            let mut g = buf_mutex.lock().unwrap();
+            if g.waiters > 0 {
+                g.next_emit_seq += 1;
+                cond_state.aof_cond.notify_all();
+                break;
+            }
+            drop(g);
+            assert!(
+                !cond_worker.is_finished(),
+                "cond_worker exited before entering aof_cond.wait"
+            );
+            assert!(
+                std::time::Instant::now() < cond_deadline,
+                "timed out waiting for cond_worker to enter aof_cond.wait"
+            );
+            std::thread::yield_now();
+        }
+        let cond_recs = cond_worker.join().unwrap();
+        assert_eq!(cond_recs.len(), 1);
+        assert!(
+            cond_recs[0].aof_cond_wait_ns > 0,
+            "expected aof_cond_wait_ns > 0 when blocked in aof_cond.wait, got {}",
+            cond_recs[0].aof_cond_wait_ns
+        );
+        assert_eq!(cond_recs[0].io_mutex_wait_ns, 0);
+
+        drop(cond_state);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
