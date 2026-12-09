@@ -962,6 +962,33 @@ impl AofRewriteSink {
         self.commands_written += 1;
         Ok(())
     }
+
+    /// Copies already-encoded, complete RESP command frames verbatim into the
+    /// temporary rewrite file.
+    ///
+    /// The caller guarantees `frames` is a whole number of valid AOF frames (for
+    /// example, a byte range of a live AOF that starts and ends on frame
+    /// boundaries). The bytes are not parsed, so they do not advance the
+    /// command count returned by the rewrite.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on write failure.
+    pub fn write_raw_frames(&mut self, frames: &[u8]) -> Result<(), AofError> {
+        self.writer.write_all(frames)?;
+        Ok(())
+    }
+
+    /// Flushes buffered bytes and calls `sync_data()` on the temporary rewrite
+    /// file, so a later final sync only has to cover bytes written after this
+    /// call.
+    ///
+    /// # Errors
+    /// Returns [`AofError::Io`] on flush or sync failure.
+    pub fn flush_and_sync_data(&mut self) -> Result<(), AofError> {
+        self.writer.flush()?;
+        self.writer.get_ref().sync_data()?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1436,6 +1463,31 @@ mod tests {
             replayed[1],
             vec![b"SET".to_vec(), b"after_rw".to_vec(), b"ok".to_vec()]
         );
+
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn rewrite_sink_raw_frames_follow_encoded_commands_in_order() {
+        let path = unique_temp_path("raw-frames");
+        let _ = std::fs::remove_file(&path);
+        let mut tail = Vec::new();
+        encode_aof_command(&[b"MULTI"], &mut tail);
+        encode_aof_command(&[b"INCR", b"n"], &mut tail);
+        encode_aof_command(&[b"EXEC"], &mut tail);
+        let (written, _file) = rewrite_aof_atomic_and_open_file(&path, FsyncPolicy::No, |sink| {
+            sink.write_command(&[b"SET", b"n", b"41"])?;
+            sink.flush_and_sync_data()?;
+            sink.write_raw_frames(&tail)
+        })
+        .unwrap();
+        // Raw frames are copied verbatim and are not counted as commands.
+        assert_eq!(written, 1);
+
+        let mut expected = Vec::new();
+        encode_aof_command(&[b"SET", b"n", b"41"], &mut expected);
+        expected.extend_from_slice(&tail);
+        assert_eq!(std::fs::read(&path).unwrap(), expected);
 
         let _ = std::fs::remove_file(&path);
     }
