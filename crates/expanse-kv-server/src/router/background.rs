@@ -49,9 +49,16 @@
 //!    log order, framed as logged (including `MULTI`/`EXEC` frames and
 //!    eviction `DEL`s).
 //! 6. Still under the gate (and holding `io_mutex` then `buf_mutex`) it
-//!    syncs, opens the replacement append handle, renames over the live AOF
-//!    and installs the new handle, exactly as the synchronous rewrite does
-//!    after its scan.
+//!    checks that the staging buffer is empty and every issued sequence
+//!    ticket has been emitted; otherwise it abandons the rewrite without
+//!    renaming (fail closed). It then syncs, opens the replacement append
+//!    handle, renames over the live AOF and installs the new handle, exactly
+//!    as the synchronous rewrite does after its scan.
+//!
+//! Writes acknowledged while the job runs follow the live AOF's fsync policy
+//! as usual (synced before the reply under `always`, at the next flush under
+//! `everysec` / `no`); they reach the new file only when its tail is copied in
+//! steps 4 and 5, not immediately.
 //!
 //! Replaying the new file therefore applies the captured state followed by
 //! every later frame once, in log order. If the AOF latches a fault at any
@@ -81,9 +88,9 @@ use crate::persist_jobs::JobPhase;
 use crate::persist_jobs::{JobGuard, JobKind};
 
 use super::{
-    AofBufferState, AofError, AofIoState, Arc, BackgroundMode, KeyType, Mutex, MutexGuard,
-    Ordering, PersistJobs, ServerState, SnapshotRecord, TxWriteGuard, Weak, format_score,
-    rewrite_aof_atomic_and_open_file, save_snapshot_atomic, sync_parent_dir,
+    AofBufferState, AofError, AofIoState, Arc, AtomicBool, BackgroundMode, KeyType, Mutex,
+    MutexGuard, Ordering, PersistJobs, ServerState, SnapshotRecord, TxWriteGuard, Weak,
+    format_score, rewrite_aof_atomic_and_open_file, save_snapshot_atomic, sync_parent_dir,
 };
 
 /// Live-AOF position that corresponds exactly to a point-in-time capture.
@@ -211,10 +218,14 @@ const FAULTED_DURING_REWRITE: &str =
 /// `sp.offset` to `end`. The caller read `end` under `io_mutex` with no fault
 /// latched, so it is a frame boundary; bytes below it are never rewritten
 /// (the live AOF is append-only until the rename).
+///
+/// Checks `faulted` before every chunk so a fault latched mid-copy abandons
+/// the rewrite promptly.
 fn copy_aof_range(
     sp: &mut AofSwitchPoint,
     end: u64,
     sink: &mut AofRewriteSink,
+    faulted: &AtomicBool,
 ) -> Result<(), AofError> {
     if end < sp.offset {
         return Err(io_other(format!(
@@ -226,6 +237,9 @@ fn copy_aof_range(
     let mut remaining = end - sp.offset;
     let mut chunk = vec![0u8; 256 * 1024];
     while remaining > 0 {
+        if faulted.load(Ordering::Acquire) {
+            return Err(io_other(FAULTED_DURING_REWRITE));
+        }
         let want = usize::try_from(remaining.min(chunk.len() as u64)).unwrap_or(chunk.len());
         sp.reader.read_exact(&mut chunk[..want])?;
         sink.write_raw_frames(&chunk[..want])?;
@@ -560,6 +574,19 @@ impl ServerState {
         Ok(sp.reader.metadata()?.len())
     }
 
+    /// Returns an error unless the staging buffer is empty and every issued
+    /// sequence ticket has been emitted (`next_emit_seq == issued`).
+    fn check_rewrite_complete(buf: &AofBufferState, issued: u64) -> Result<(), String> {
+        if !buf.staging.is_empty() || buf.next_emit_seq != issued {
+            return Err(format!(
+                "ERR AOF rewrite abandoned before rename: {} staged bytes, emitted sequence {} of {issued} issued",
+                buf.staging.len(),
+                buf.next_emit_seq
+            ));
+        }
+        Ok(())
+    }
+
     /// Background half of a `background-pit` `BGREWRITEAOF` (module docs,
     /// steps 3 to 6).
     fn finish_background_rewrite(
@@ -612,8 +639,11 @@ impl ServerState {
                 })?;
                 self.flush_and_measure_live_aof(&sp, buf_mutex, &mut io)?
             };
-            copy_aof_range(&mut sp, end, sink)?;
+            copy_aof_range(&mut sp, end, sink, &self.aof_faulted)?;
             sink.flush_and_sync_data()?;
+            if self.aof_faulted.load(Ordering::Acquire) {
+                return Err(io_other(FAULTED_DURING_REWRITE));
+            }
             #[cfg(test)]
             jobs.run_hook(JobKind::AofRewrite, JobPhase::AfterPreCopy)?;
 
@@ -626,13 +656,22 @@ impl ServerState {
                 io_other(msg)
             })?;
             let end = self.flush_and_measure_live_aof(&sp, buf_mutex, &mut io)?;
-            copy_aof_range(&mut sp, end, sink)?;
+            copy_aof_range(&mut sp, end, sink, &self.aof_faulted)?;
             // Take `buf_mutex` before the rename (lock order io -> buf, as in
             // `rewrite_aof_inner`) so the new handle can always be installed.
             let buf = buf_mutex.lock().map_err(|_| {
                 self.aof_faulted.store(true, Ordering::Release);
                 io_other("ERR AOF buffer mutex poisoned")
             })?;
+            #[cfg(test)]
+            jobs.run_hook(JobKind::AofRewrite, JobPhase::BeforeRename)?;
+            // Fail closed before the rename: with the gate, `io_mutex` and
+            // `buf_mutex` held, every issued frame must already be in the
+            // live AOF and therefore in the copied tail. A staged frame or an
+            // issued-but-unemitted ticket here would be missing from the new
+            // file, so the rewrite is abandoned and the live AOF kept.
+            Self::check_rewrite_complete(&buf, self.aof_next_seq.load(Ordering::Acquire))
+                .map_err(io_other)?;
             io_guard = Some(io);
             buf_guard = Some(buf);
             Ok(())
@@ -1503,6 +1542,116 @@ mod tests {
         assert!(!state.aof_faulted.load(Ordering::Acquire));
         let replayed = replay_copy(&aof_path);
         assert_eq!(dump(&replayed), dump(&state));
+    }
+
+    #[test]
+    fn background_bgrewriteaof_aborts_before_rename_when_a_ticket_is_unemitted() {
+        let dir = temp_dir("rewrite-precheck");
+        let aof_path = dir.join("appendonly.aof");
+        let state = share(
+            ServerState::from_config(&aof_cfg(
+                &dir,
+                BackgroundMode::BackgroundPit,
+                FsyncPolicy::EverySec,
+            ))
+            .unwrap(),
+        );
+        populate(&state);
+        assert_eq!(exec(&state, &[b"SET", b"gone", b"x"]), b"+OK\r\n");
+        assert_eq!(exec(&state, &[b"DEL", b"gone"]), b":1\r\n");
+
+        // At the last moment before the rename (gate, io_mutex and buf_mutex
+        // held), simulate a ticket issued but never emitted: the failure a
+        // missed drain would cause. Record the live AOF as it is then.
+        let weak = Arc::downgrade(&state);
+        let path = aof_path.clone();
+        let at_rename: Arc<Mutex<Option<Vec<u8>>>> = Arc::new(Mutex::new(None));
+        let at_rename_hook = Arc::clone(&at_rename);
+        let hook: JobHook = Arc::new(move |k, p| {
+            if k == JobKind::AofRewrite && p == JobPhase::BeforeRename {
+                let st = weak.upgrade().expect("state alive");
+                st.aof_next_seq.fetch_add(1, Ordering::AcqRel);
+                *at_rename_hook.lock().unwrap() = Some(std::fs::read(&path)?);
+            }
+            Ok(())
+        });
+        state.persist_jobs.set_hook(Some(hook));
+
+        assert_eq!(
+            exec(&state, &[b"BGREWRITEAOF"]),
+            b"+Background append only file rewriting started\r\n"
+        );
+        state.wait_for_persist_jobs();
+        state.persist_jobs.set_hook(None);
+        state.aof_next_seq.fetch_sub(1, Ordering::AcqRel);
+
+        assert_eq!(info_field(&state, "aof_last_bgrewrite_status"), "err");
+        let before = at_rename
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("job reached the rename check");
+        let after = std::fs::read(&aof_path).unwrap();
+        assert_eq!(after, before, "the live AOF must be unchanged: no rename");
+        assert!(
+            String::from_utf8_lossy(&after).contains("gone"),
+            "the uncompacted live AOF must still be in place"
+        );
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
+        assert!(!state.aof_faulted.load(Ordering::Acquire));
+
+        // The kept AOF still accepts writes and replays to the live state.
+        assert_eq!(exec(&state, &[b"INCR", b"ctr"]), b":11\r\n");
+        state.flush_aof().unwrap();
+        assert_eq!(dump(&replay_copy(&aof_path)), dump(&state));
+    }
+
+    #[test]
+    fn rewrite_completeness_check_rejects_staged_bytes_and_unemitted_tickets() {
+        let mut buf = AofBufferState::new(PathBuf::from("unused.aof"));
+        assert_eq!(ServerState::check_rewrite_complete(&buf, 0), Ok(()));
+        buf.next_emit_seq = 7;
+        assert_eq!(ServerState::check_rewrite_complete(&buf, 7), Ok(()));
+        assert!(ServerState::check_rewrite_complete(&buf, 8).is_err());
+        buf.staging.extend_from_slice(b"*1\r\n$4\r\nPING\r\n");
+        assert!(ServerState::check_rewrite_complete(&buf, 7).is_err());
+    }
+
+    #[test]
+    fn tail_copy_stops_when_the_fault_latch_is_set() {
+        let dir = temp_dir("tail-copy-fault");
+        let live = dir.join("live.aof");
+        let mut frames = Vec::new();
+        for i in 0..50_000u32 {
+            let v = i.to_string();
+            expanse_kv_persist::aof::encode_aof_command(&[b"SET", b"k", v.as_bytes()], &mut frames);
+        }
+        std::fs::write(&live, &frames).unwrap();
+        let end = frames.len() as u64;
+        assert!(end > 256 * 1024, "needs more than one chunk");
+
+        for faulted in [true, false] {
+            let target = dir.join(format!("copy-{faulted}.aof"));
+            let mut sp = AofSwitchPoint {
+                path: live.clone(),
+                reader: File::open(&live).unwrap(),
+                offset: 0,
+            };
+            let flag = AtomicBool::new(faulted);
+            let res = rewrite_aof_atomic_and_open_file(&target, FsyncPolicy::No, |sink| {
+                copy_aof_range(&mut sp, end, sink, &flag)
+            });
+            if faulted {
+                assert!(res.is_err());
+                assert!(!target.exists(), "an aborted copy must not be renamed");
+                assert_eq!(sp.offset, 0);
+            } else {
+                assert!(res.is_ok());
+                assert_eq!(std::fs::read(&target).unwrap(), frames);
+                assert_eq!(sp.offset, end);
+            }
+        }
+        assert!(tmp_files(&dir).is_empty(), "{:?}", tmp_files(&dir));
     }
 
     #[test]

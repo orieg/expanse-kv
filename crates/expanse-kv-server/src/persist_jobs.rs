@@ -114,6 +114,9 @@ pub(crate) enum JobPhase {
     /// `BGREWRITEAOF` only: after that ungated tail copy, before the
     /// exclusive gate is taken to copy the remaining delta and rename.
     AfterPreCopy,
+    /// `BGREWRITEAOF` only: under the gate with `io_mutex` and `buf_mutex`
+    /// held, immediately before the pre-rename completeness check.
+    BeforeRename,
 }
 
 /// Test-only hook. Returning an error aborts the job at that phase.
