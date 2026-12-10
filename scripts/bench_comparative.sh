@@ -155,6 +155,12 @@ wait_port() {
   exit 1
 }
 
+# RSS sources differ by arm (issue #146). The expanse-kv arm is a host
+# process, so its RSS is VmRSS read from /proc/<pid>/status by this script.
+# The Valkey and Dragonfly arms run in containers, so their RSS is each
+# server's self-reported `used_memory_rss` from `INFO memory`, summed across
+# Valkey shards (query_redis_rss_and_dbsize). The two sources have not been
+# cross-checked against each other on the same process.
 rss_kb_pid() {
   awk '/^VmRSS:/ {print $2}' "/proc/$1/status" 2>/dev/null || echo 0
 }
@@ -243,6 +249,10 @@ start_arm() {
     fi
   elif [[ "$arm" == "dragonfly" ]]; then
     local cname="ekv-fair-dragonfly-$$"
+    # seccomp=unconfined lets Dragonfly use io_uring, which Docker's default
+    # seccomp profile blocks. The Valkey containers and the expanse-kv host
+    # process run without this relaxation; they do not use io_uring
+    # (issue #146).
     docker run -d --name "$cname" --network=host \
       --security-opt seccomp=unconfined --ulimit memlock=-1 \
       --cpuset-cpus="$SERVER_CPUS" \
@@ -391,6 +401,10 @@ for b in $(seq 0 $((BLOCKS - 1))); do
       --replicates "$REPS_PER_BLOCK" --seed-offset "$seed_off" \
       > "$arm_bdir/rw50_c32_p16.json"
 
+    # prefix_scan times a full cursor sweep (SCAN from cursor 0 until the
+    # server returns 0, MATCH org:0000:* COUNT 100), one connection per port,
+    # all ports swept concurrently; the reported time is the slowest port.
+    # It is not a single-call or seek latency (issue #146).
     taskset -c "$CLIENT_CPUS" "$BIN_BENCH" \
       --ports "$ACTIVE_PORTS" --n-keys "$N_KEYS" --skip-populate \
       --workload prefix_scan --replicates "$REPS_PER_BLOCK" \
@@ -515,6 +529,7 @@ cells = [
     ("rw95_zipf_c32_p16", "95/5 GET/SET Zipfian s=0.99 equal-pipeline routed (32 conns, P=16, 64B)"),
     ("rw50_c32_p16", "50/50 GET/SET uniform (32 conns, P=16, 64B)"),
     ("rw95_256b_c32_p16", "95/5 GET/SET uniform overflow (32 conns, P=16, 256B)"),
+    # Full cursor sweep, not single-call seek latency (issue #146).
     ("prefix_scan", "SCAN MATCH org:0000:* COUNT 100 (full sweep)"),
 ]
 
