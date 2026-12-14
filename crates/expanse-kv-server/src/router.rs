@@ -676,7 +676,7 @@ impl ServerState {
     /// Returns an error string if snapshot loading, AOF replay, or opening fails.
     pub fn from_config(config: &ServerConfig) -> Result<Self, String> {
         let temp = Self {
-            engine: Engine::new(config.engine),
+            engine: Engine::with_routing(config.engine, config.shard_routing),
             metrics: ServerMetrics::default(),
             requirepass: None,
             aof: None,

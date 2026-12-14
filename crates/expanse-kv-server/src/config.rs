@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+use expanse_kv_engine::{EngineConfig, EvictionPolicy, ShardRouting};
 use expanse_kv_persist::aof::FsyncPolicy;
 
 use crate::persist_jobs::BackgroundMode;
@@ -20,6 +20,9 @@ pub struct ServerConfig {
     pub metrics_port: Option<u16>,
     /// Underlying storage engine configuration.
     pub engine: EngineConfig,
+    /// Key-to-shard routing policy for the engine (default
+    /// [`ShardRouting::Hash`]). In-memory placement only; never persisted.
+    pub shard_routing: ShardRouting,
     /// Optional password required via `AUTH` / `HELLO ... AUTH`.
     pub requirepass: Option<String>,
     /// Optional path to an Append-Only File for write logging and startup replay.
@@ -50,6 +53,7 @@ impl Default for ServerConfig {
             port: 6379,
             metrics_port: None,
             engine: EngineConfig::default(),
+            shard_routing: ShardRouting::Hash,
             requirepass: None,
             aof_path: None,
             fsync_policy: FsyncPolicy::EverySec,

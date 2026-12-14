@@ -3274,22 +3274,8 @@ mod tests {
 
     #[test]
     fn legacy_shard_for_key_mutant_fails_on_8_16_24_byte_sequential_keys() {
-        // Exact pre-fix hash from main (15964b7) without fmix64 finalizer.
-        fn legacy_shard_for_key(key: &[u8], shard_mask: usize) -> usize {
-            if shard_mask == 0 {
-                return 0;
-            }
-            const K: u64 = 0x517c_c1b7_2722_0a95;
-            let mut h = (key.len() as u64).wrapping_mul(K);
-            let (chunks, rem) = key.as_chunks::<8>();
-            for &chunk in chunks {
-                h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
-            }
-            for &b in rem {
-                h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-            }
-            ((h ^ (h >> 32)) as usize) & shard_mask
-        }
+        // The pre-finalizer hash, now selectable as `ShardRouting::HashLegacy`.
+        use crate::routing::hash_legacy as legacy_shard_for_key;
 
         let bound = max_shard_bound(1_000, 16);
         for make_key in [

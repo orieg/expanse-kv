@@ -33,17 +33,29 @@ pub enum ShardRouting {
     /// masked to the low `log2(P)` bits.
     #[default]
     Hash,
+    /// The same word-at-a-time hash without the `fmix64` finalizer, folded as
+    /// `h ^ (h >> 32)`: the routing that preceded the finalizer. Ablation
+    /// only; it concentrates sequential 8/16/24-byte keys on few shards.
+    HashLegacy,
+    /// Order-preserving range routing: the first 8 key bytes, zero-padded and
+    /// read big-endian, select the shard by their top `log2(P)` bits. Each
+    /// shard owns one contiguous byte-lexicographic key range fixed by `P`
+    /// alone, so routing needs no data-dependent split points. Ablation only;
+    /// keys sharing a leading byte share a shard.
+    RangePrefix,
 }
 
 impl ShardRouting {
     /// Every routing policy, in declaration order.
-    pub const ALL: &'static [Self] = &[Self::Hash];
+    pub const ALL: &'static [Self] = &[Self::Hash, Self::HashLegacy, Self::RangePrefix];
 
     /// Stable configuration name (`--shard-routing <NAME>`).
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
             Self::Hash => "hash",
+            Self::HashLegacy => "hash-legacy",
+            Self::RangePrefix => "range-prefix",
         }
     }
 
@@ -101,6 +113,8 @@ pub(crate) struct ShardRouter {
     policy: ShardRouting,
     /// `P - 1`, with `P` a power of two.
     mask: usize,
+    /// `log2(P)`.
+    bits: u32,
 }
 
 impl ShardRouter {
@@ -117,6 +131,7 @@ impl ShardRouter {
         Self {
             policy,
             mask: shards - 1,
+            bits: shards.trailing_zeros(),
         }
     }
 
@@ -130,6 +145,8 @@ impl ShardRouter {
     pub(crate) fn route(&self, key: &[u8]) -> usize {
         match self.policy {
             ShardRouting::Hash => hash_fmix64(key, self.mask),
+            ShardRouting::HashLegacy => hash_legacy(key, self.mask),
+            ShardRouting::RangePrefix => range_prefix(key, self.bits),
         }
     }
 }
@@ -160,4 +177,40 @@ pub(crate) fn hash_fmix64(key: &[u8], shard_mask: usize) -> usize {
     h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
     h ^= h >> 33;
     (h as usize) & shard_mask
+}
+
+/// The shard hash that preceded [`hash_fmix64`]: the same accumulation folded
+/// as `h ^ (h >> 32)` with no finalizer.
+#[inline]
+pub(crate) fn hash_legacy(key: &[u8], shard_mask: usize) -> usize {
+    if shard_mask == 0 {
+        return 0;
+    }
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut h = (key.len() as u64).wrapping_mul(K);
+    let (chunks, rem) = key.as_chunks::<8>();
+    for &chunk in chunks {
+        h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
+    }
+    for &b in rem {
+        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
+    }
+    ((h ^ (h >> 32)) as usize) & shard_mask
+}
+
+/// Top `bits` bits of the zero-padded big-endian first 8 bytes of `key`.
+///
+/// Monotone in byte-lexicographic order: if `a <= b` then
+/// `range_prefix(a) <= range_prefix(b)`, because the padded 8-byte prefix of
+/// `a` compares no greater than that of `b` (a proper prefix pads with `0x00`,
+/// the smallest byte).
+#[inline]
+pub(crate) fn range_prefix(key: &[u8], bits: u32) -> usize {
+    if bits == 0 {
+        return 0;
+    }
+    let mut word = [0u8; 8];
+    let n = key.len().min(8);
+    word[..n].copy_from_slice(&key[..n]);
+    (u64::from_be_bytes(word) >> (64 - bits)) as usize
 }
