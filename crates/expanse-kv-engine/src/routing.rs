@@ -18,7 +18,9 @@
 //!
 //! Adding a policy: add a [`ShardRouting`] variant, its name in
 //! [`ShardRouting::ALL`] and [`ShardRouting::name`], and an arm in
-//! `ShardRouter::route`.
+//! `ShardRouter::route`. The conformance suite in
+//! `tests/shard_routing_conformance.rs` iterates [`ShardRouting::ALL`], so the
+//! new policy runs every check without further registration.
 
 use core::fmt;
 use core::str::FromStr;
