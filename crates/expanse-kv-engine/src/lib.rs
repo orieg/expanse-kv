@@ -11,10 +11,12 @@
 pub mod cursor;
 pub mod engine;
 mod eviction;
+pub mod routing;
 pub mod slab;
 
 pub use engine::{
     Engine, EngineConfig, EngineError, EngineReader, EvictionCandidate, EvictionPolicy, LexBound,
     ScanPage, ScoreBound, SetOptions, ZRangeRankOptions,
 };
+pub use routing::{ShardRouting, UnknownShardRouting};
 pub use slab::KeyType;
