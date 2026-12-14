@@ -55,6 +55,7 @@ fn config(routing: ShardRouting, snapshot: Option<&Path>, aof: Option<&Path>) ->
 
 fn open(cfg: &ServerConfig) -> ServerState {
     let state = ServerState::from_config(cfg).unwrap();
+    assert_eq!(state.engine.shard_routing(), cfg.shard_routing);
     state.engine.set_clock_ms(FIXED_CLOCK_MS);
     state
 }
