@@ -4,6 +4,7 @@ use crate::cursor::{collect_prefix, scan_prefix_batch, scan_range_forward, scan_
 use crate::eviction::{
     Popped, Selector, ShardEvictionState, ShardView, VictimSelector, candidate_unchanged,
 };
+use crate::routing::{ShardRouter, ShardRouting};
 use crate::slab::{INLINE_MAX_LEN, KeyType, SlotEntry, SlotPayload, ValueSlab};
 use core::fmt;
 use expanse_kv_core::key::{
@@ -20,34 +21,6 @@ use expanse_trie::sync::{StrReader, SyncExpanseOrderedBytesMap, SyncExpanseSet};
 /// preventing client-controlled `COUNT` values from causing OOM aborts.
 pub const MAX_SCAN_COUNT: usize = 10_000;
 
-/// Fast word-at-a-time 64-bit key hash with Murmur3 `fmix64` finalizer avalanche
-/// for shard routing (`P` power of 2).
-///
-/// The finalizer avalanches all 64 bits of the accumulated state (including
-/// trailing bytes of 8/16/24-byte keys in the upper bits of the final 8-byte
-/// chunk) into the low `shard_mask` bits.
-#[inline]
-fn shard_for_key(key: &[u8], shard_mask: usize) -> usize {
-    if shard_mask == 0 {
-        return 0;
-    }
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h = (key.len() as u64).wrapping_mul(K);
-    let (chunks, rem) = key.as_chunks::<8>();
-    for &chunk in chunks {
-        h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
-    }
-    for &b in rem {
-        h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xc4ce_b9fe_1a85_ec53);
-    h ^= h >> 33;
-    (h as usize) & shard_mask
-}
-
 /// Reusable optimistic reader handle for [`Engine`].
 ///
 /// Wraps one `StrReader` per shard and carries a reusable stack buffer so
@@ -55,7 +28,7 @@ fn shard_for_key(key: &[u8], shard_mask: usize) -> usize {
 /// stack zero-initialization.
 pub struct EngineReader<'a> {
     str_readers: Vec<StrReader<'a>>,
-    shard_mask: usize,
+    router: ShardRouter,
     escape_buf: [u8; 512],
 }
 
@@ -106,7 +79,7 @@ fn escape_string_key_into_buf(key: &[u8], out: &mut [u8; 512]) -> Option<usize> 
 impl<'a> EngineReader<'a> {
     #[inline]
     fn get_string_handle(&mut self, key: &[u8]) -> Option<u64> {
-        let sid = shard_for_key(key, self.shard_mask);
+        let sid = self.router.route(key);
         if let Some(len) = escape_string_key_into_buf(key, &mut self.escape_buf) {
             let nfs = NulFreeStr::new(&self.escape_buf[..len]).expect("escaped key has no NUL");
             self.str_readers[sid].get(nfs)
@@ -366,8 +339,10 @@ pub struct Engine {
     touch_lru: bool,
     /// Power-of-two partitioned `expanse-trie` shards (`P` shards, default 16).
     shards: Box<[EngineShard]>,
-    /// `shards.len() - 1` bitmask for fast shard routing.
+    /// `shards.len() - 1` bitmask for round-robin shard iteration.
     shard_mask: usize,
+    /// Key-to-shard routing policy bound to `shards.len()` (`crate::routing`).
+    router: ShardRouter,
     /// Single shared `SyncExpanseSet` for all sparse bitmaps (`(id << 32) | offset`).
     bitmaps: SyncExpanseSet,
     /// Generational in-memory value slab.
@@ -400,9 +375,17 @@ impl Default for Engine {
 }
 
 impl Engine {
-    /// Creates a new empty engine with `config`.
+    /// Creates a new empty engine with `config` and the default
+    /// [`ShardRouting`].
     #[must_use]
     pub fn new(config: EngineConfig) -> Self {
+        Self::with_routing(config, ShardRouting::default())
+    }
+
+    /// Creates a new empty engine with `config`, routing keys to shards with
+    /// `routing`.
+    #[must_use]
+    pub fn with_routing(config: EngineConfig, routing: ShardRouting) -> Self {
         let num_shards = config.shards.max(1).next_power_of_two();
         let mut shards = Vec::with_capacity(num_shards);
         for _ in 0..num_shards {
@@ -415,6 +398,7 @@ impl Engine {
             touch_lru: config.max_memory > 0 && selector.tracks_lru(),
             shards: shards.into_boxed_slice(),
             shard_mask: num_shards - 1,
+            router: ShardRouter::new(routing, num_shards),
             bitmaps: SyncExpanseSet::new(),
             slab: ValueSlab::new(),
             key_count: AtomicU64::new(0),
@@ -475,9 +459,24 @@ impl Engine {
         self.shard_idx(key)
     }
 
+    /// Configured key-to-shard [`ShardRouting`].
+    #[inline]
+    #[must_use]
+    pub const fn shard_routing(&self) -> ShardRouting {
+        self.router.policy()
+    }
+
+    /// Number of shards after power-of-two rounding of
+    /// [`EngineConfig::shards`].
+    #[inline]
+    #[must_use]
+    pub fn num_shards(&self) -> usize {
+        self.shards.len()
+    }
+
     #[inline]
     fn shard_idx(&self, key: &[u8]) -> usize {
-        shard_for_key(key, self.shard_mask)
+        self.router.route(key)
     }
 
     #[inline]
@@ -540,7 +539,7 @@ impl Engine {
             .collect();
         EngineReader {
             str_readers,
-            shard_mask: self.shard_mask,
+            router: self.router,
             escape_buf: [0u8; 512],
         }
     }
@@ -2565,6 +2564,7 @@ impl Engine {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::routing::hash_fmix64 as shard_for_key;
 
     #[test]
     fn strings_incr_ttl_and_scan_work_end_to_end() {
@@ -3274,22 +3274,8 @@ mod tests {
 
     #[test]
     fn legacy_shard_for_key_mutant_fails_on_8_16_24_byte_sequential_keys() {
-        // Exact pre-fix hash from main (15964b7) without fmix64 finalizer.
-        fn legacy_shard_for_key(key: &[u8], shard_mask: usize) -> usize {
-            if shard_mask == 0 {
-                return 0;
-            }
-            const K: u64 = 0x517c_c1b7_2722_0a95;
-            let mut h = (key.len() as u64).wrapping_mul(K);
-            let (chunks, rem) = key.as_chunks::<8>();
-            for &chunk in chunks {
-                h = (h.rotate_left(5) ^ u64::from_le_bytes(chunk)).wrapping_mul(K);
-            }
-            for &b in rem {
-                h = (h.rotate_left(5) ^ u64::from(b)).wrapping_mul(K);
-            }
-            ((h ^ (h >> 32)) as usize) & shard_mask
-        }
+        // The pre-finalizer hash, now selectable as `ShardRouting::HashLegacy`.
+        use crate::routing::hash_legacy as legacy_shard_for_key;
 
         let bound = max_shard_bound(1_000, 16);
         for make_key in [

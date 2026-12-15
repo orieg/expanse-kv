@@ -3,7 +3,7 @@
 use std::fmt;
 use std::path::PathBuf;
 
-use expanse_kv_engine::{EngineConfig, EvictionPolicy};
+use expanse_kv_engine::{EngineConfig, EvictionPolicy, ShardRouting};
 use expanse_kv_persist::aof::FsyncPolicy;
 
 use crate::persist_jobs::BackgroundMode;
@@ -20,6 +20,9 @@ pub struct ServerConfig {
     pub metrics_port: Option<u16>,
     /// Underlying storage engine configuration.
     pub engine: EngineConfig,
+    /// Key-to-shard routing policy for the engine (default
+    /// [`ShardRouting::Hash`]). In-memory placement only; never persisted.
+    pub shard_routing: ShardRouting,
     /// Optional password required via `AUTH` / `HELLO ... AUTH`.
     pub requirepass: Option<String>,
     /// Optional path to an Append-Only File for write logging and startup replay.
@@ -50,6 +53,7 @@ impl Default for ServerConfig {
             port: 6379,
             metrics_port: None,
             engine: EngineConfig::default(),
+            shard_routing: ShardRouting::Hash,
             requirepass: None,
             aof_path: None,
             fsync_policy: FsyncPolicy::EverySec,
@@ -101,6 +105,7 @@ OPTIONS:
   --metrics-port <PORT>     Optional HTTP /metrics listen port
   --maxmemory <BYTES>       Memory cap in bytes (0 = unbounded)
   --eviction <POLICY>       noeviction | volatile-ttl | allkeys-lru
+  --shard-routing <POLICY>  hash | hash-legacy | range-prefix (default: hash)
   --requirepass <PASS>      Require AUTH password on client connections
   --aof <PATH>              Enable Append-Only File persistence at PATH
   --fsync <POLICY>          always | everysec | no (default: everysec)
@@ -176,6 +181,13 @@ pub fn parse_cli_args(args: &[String]) -> Result<CliAction, CliError> {
                     "allkeys-lru" => EvictionPolicy::AllKeysLru,
                     _ => return Err(CliError(format!("invalid --eviction policy: `{v}`"))),
                 };
+            }
+            "--shard-routing" => {
+                i += 1;
+                let v = next_value(args, i, "--shard-routing")?;
+                cfg.shard_routing = v
+                    .parse()
+                    .map_err(|e| CliError(format!("invalid --shard-routing: {e}")))?;
             }
             "--requirepass" => {
                 i += 1;
@@ -342,6 +354,40 @@ mod tests {
             .map(|s| (*s).to_string())
             .collect();
         assert!(parse_cli_args(&bad).is_err());
+    }
+
+    #[test]
+    fn shard_routing_flag_selects_policy_and_defaults_to_hash() {
+        let CliAction::Serve(plain) = parse(&["serve"]).unwrap() else {
+            panic!("expected Serve");
+        };
+        assert_eq!(plain.shard_routing, ShardRouting::Hash);
+        for (name, want) in [
+            ("hash", ShardRouting::Hash),
+            ("hash-legacy", ShardRouting::HashLegacy),
+            ("range-prefix", ShardRouting::RangePrefix),
+        ] {
+            let CliAction::Serve(cfg) = parse(&["serve", "--shard-routing", name]).unwrap() else {
+                panic!("expected Serve");
+            };
+            assert_eq!(cfg.shard_routing, want);
+            assert_eq!(
+                *cfg,
+                ServerConfig {
+                    shard_routing: want,
+                    ..ServerConfig::default()
+                }
+            );
+        }
+        assert_eq!(
+            cli_err(&["serve", "--shard-routing", "range"]),
+            "invalid --shard-routing: unknown shard routing `range` \
+             (expected hash | hash-legacy | range-prefix)"
+        );
+        assert_eq!(
+            cli_err(&["serve", "--shard-routing"]),
+            "missing value for `--shard-routing`"
+        );
     }
 
     fn parse(args: &[&str]) -> Result<CliAction, CliError> {
