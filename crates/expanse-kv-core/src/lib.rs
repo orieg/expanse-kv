@@ -5,6 +5,7 @@
 //!
 //! - the order-preserving IEEE-754 `f64` score codec ([`score`]);
 //! - the composite key codecs and type-prefix registry ([`key`]);
+//! - canonical decimal integer parsing ([`int`]);
 //! - the zero-copy RESP2 and RESP3 streaming parser and encoder ([`resp`]).
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -12,6 +13,7 @@
 
 extern crate alloc;
 
+pub mod int;
 pub mod key;
 pub mod resp;
 pub mod score;

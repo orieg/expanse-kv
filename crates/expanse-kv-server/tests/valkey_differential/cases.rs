@@ -284,6 +284,9 @@ const WRONGPASS: &[u8] = b"WRONGPASS invalid password";
 const NOAUTH: &[u8] = b"NOAUTH";
 const INVALID_EXPIRE: &[u8] = b"ERR invalid expire time in 'set' command";
 const INVALID_CURSOR: &[u8] = b"ERR invalid cursor";
+const NOPROTO: &[u8] = b"NOPROTO";
+const HELLO_NOT_INT: &[u8] = b"ERR Protocol version is not an integer or out of range";
+const AUTH_NO_PASSWORD: &[u8] = b"ERR AUTH <password> called without any password configured";
 
 /// `INFO persistence` fields Valkey and `expanse-kv` both carry.
 const PERSISTENCE_FIELDS: &[&str] = &[
@@ -405,14 +408,13 @@ pub const CASES: &[Case] = &[
     .resp2_only(),
     Case::new(
         "hello_non_integer_protocol",
-        "HELLO with a non-numeric protocol version. docs/PRD.md is silent on \
-         the error kind.",
-        &[k(
-            &[b"HELLO", b"two"],
-            E::Unpinned(
-                "expanse-kv replies -NOPROTO; Redis documents an ERR for a non-integer version",
-            ),
-        )],
+        "HELLO with a non-numeric protocol version is an ERR; an integer \
+         other than 2 or 3 is NOPROTO (pinned against Valkey 8.1).",
+        &[
+            k(&[b"HELLO", b"two"], err(HELLO_NOT_INT)),
+            k(&[b"HELLO", b"+3"], err(HELLO_NOT_INT)),
+            k(&[b"HELLO", b"4"], err(NOPROTO)),
+        ],
     )
     .resp2_only(),
     Case::new(
@@ -436,14 +438,9 @@ pub const CASES: &[Case] = &[
     ),
     Case::new(
         "auth_password_without_requirepass",
-        "AUTH <password> when no password is configured. docs/PRD.md is \
-         silent.",
-        &[k(
-            &[b"AUTH", b"anything"],
-            E::Unpinned(
-                "expanse-kv replies +OK; Redis documents an ERR when no password is configured",
-            ),
-        )],
+        "AUTH <password> when no password is configured is an ERR (pinned \
+         against Valkey 8.1).",
+        &[k(&[b"AUTH", b"anything"], err(AUTH_NO_PASSWORD))],
     ),
     Case::new(
         "auth_non_default_username_without_requirepass",
@@ -472,11 +469,9 @@ pub const CASES: &[Case] = &[
     .resp2_only(),
     Case::new(
         "requirepass_ping_before_auth",
-        "PING before AUTH on a server with requirepass. docs/PRD.md is silent.",
-        &[k(
-            &[b"PING"],
-            E::Unpinned("expanse-kv allows PING before AUTH; Redis rejects it with NOAUTH"),
-        )],
+        "PING before AUTH on a server with requirepass is rejected with \
+         NOAUTH (pinned against Valkey 8.1).",
+        &[k(&[b"PING"], err(NOAUTH))],
     )
     .profile(Profile::RequirePass)
     .resp2_only(),
@@ -558,19 +553,13 @@ pub const CASES: &[Case] = &[
     .profile(Profile::Disposable),
     Case::new(
         "dbsize_flushdb_argument_validation",
-        "DBSIZE with an argument and FLUSHDB with an unknown option. \
-         docs/PRD.md is silent.",
+        "DBSIZE takes no argument; FLUSHDB takes only ASYNC or SYNC (pinned \
+         against Valkey 8.1).",
         &[
-            k(
-                &[b"DBSIZE", b"extra"],
-                E::Unpinned(
-                    "expanse-kv accepts extra arguments; Redis replies with an arity error",
-                ),
-            ),
-            k(
-                &[b"FLUSHDB", b"BOGUS"],
-                E::Unpinned("expanse-kv accepts any option; Redis replies with a syntax error"),
-            ),
+            k(&[b"DBSIZE", b"extra"], err(ARITY)),
+            k(&[b"FLUSHDB", b"BOGUS"], err(SYNTAX)),
+            k(&[b"FLUSHDB", b"ASYNC", b"SYNC"], err(SYNTAX)),
+            k(&[b"FLUSHDB", b"sync"], OK),
         ],
     )
     .profile(Profile::Disposable),
@@ -782,23 +771,20 @@ pub const CASES: &[Case] = &[
     ),
     Case::new(
         "incr_on_signed_decimal_strings",
-        "INCR on `+5`, `-0` and ` 1`. Redis accepts only canonical decimal \
-         integers; docs/PRD.md is silent.",
+        "INCR and INCRBY accept only canonical decimal integers: `+5`, `-0`, \
+         `05` and ` 1` are rejected (pinned against Valkey 8.1).",
         &[
             x(&[b"SET", b"{ns}n", b"+5"], OK),
-            k(
-                &[b"INCR", b"{ns}n"],
-                E::Unpinned(
-                    "the engine parses with Rust's i64 parser, which accepts a leading `+`",
-                ),
-            ),
+            k(&[b"INCR", b"{ns}n"], err(NOT_INT)),
             x(&[b"SET", b"{ns}m", b"-0"], OK),
-            k(
-                &[b"INCR", b"{ns}m"],
-                E::Unpinned("the engine parses with Rust's i64 parser, which accepts `-0`"),
-            ),
+            k(&[b"INCR", b"{ns}m"], err(NOT_INT)),
+            x(&[b"SET", b"{ns}z", b"05"], OK),
+            k(&[b"INCR", b"{ns}z"], err(NOT_INT)),
             x(&[b"SET", b"{ns}w", b" 1"], OK),
             k(&[b"INCR", b"{ns}w"], err(NOT_INT)),
+            k(&[b"INCRBY", b"{ns}c", b"+1"], err(NOT_INT)),
+            k(&[b"DECRBY", b"{ns}c", b"-0"], err(NOT_INT)),
+            x(&[b"INCRBY", b"{ns}c", b"-7"], int(-7)),
         ],
     ),
     Case::new(
@@ -1399,10 +1385,7 @@ pub const CASES: &[Case] = &[
             x(&[b"SET", b"{ns}s", b"v"], OK),
             k(
                 &[b"ZRANGE", b"{ns}z", b"0", b"-1", b"LIMIT", b"0", b"1"],
-                E::Unpinned(
-                    "expanse-kv applies LIMIT to a rank range; Redis rejects LIMIT \
-                     without BYSCORE or BYLEX with a syntax error",
-                ),
+                err(SYNTAX),
             ),
             k(
                 &[b"ZRANGE", b"{ns}z", b"0", b"1", b"BYSCORE", b"BYLEX"],

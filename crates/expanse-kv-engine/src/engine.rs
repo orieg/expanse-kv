@@ -1351,9 +1351,8 @@ impl Engine {
                 let entry = self.slab.get(handle).ok_or(EngineError::NotAnInteger)?;
                 match entry.payload {
                     SlotPayload::Bytes(bytes) => {
-                        let s =
-                            core::str::from_utf8(&bytes).map_err(|_| EngineError::NotAnInteger)?;
-                        let v = s.parse::<i64>().map_err(|_| EngineError::NotAnInteger)?;
+                        let v = expanse_kv_core::int::parse_canonical_i64(&bytes)
+                            .ok_or(EngineError::NotAnInteger)?;
                         (v, entry.expiry_ms)
                     }
                     _ => return Err(EngineError::WrongType),
