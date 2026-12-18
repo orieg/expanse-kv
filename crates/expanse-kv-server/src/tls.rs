@@ -144,12 +144,24 @@ pub fn client_cert_verifier(
         .map_err(|e| format!("failed to build TLS client verifier: {e}"))
 }
 
+/// The rustls crypto provider used for every TLS listener and test client.
+///
+/// rustls 0.23.48 deprecates `rustls::crypto::ring::default_provider` because
+/// the ring provider has no post-quantum key exchange, and offers no ring
+/// replacement. This is the one place that names the provider, so moving to
+/// another provider (such as aws-lc-rs) changes only this function.
+#[must_use]
+pub fn crypto_provider() -> CryptoProvider {
+    #[allow(deprecated)]
+    rustls::crypto::ring::default_provider()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn provider() -> Arc<CryptoProvider> {
-        Arc::new(rustls::crypto::ring::default_provider())
+        Arc::new(crypto_provider())
     }
 
     #[test]
