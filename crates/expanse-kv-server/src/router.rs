@@ -1741,7 +1741,7 @@ impl ServerState {
         let cmd = uppercase_stack(args[0], &mut cmd_buf);
 
         // Commands allowed before AUTH
-        if !conn.authenticated && !matches!(cmd, b"AUTH" | b"HELLO" | b"PING" | b"QUIT") {
+        if !conn.authenticated && !matches!(cmd, b"AUTH" | b"HELLO" | b"QUIT") {
             self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
             encode_simple_error(b"NOAUTH Authentication required.", out);
             return;
@@ -2826,6 +2826,13 @@ impl ServerState {
                                 encode_simple_error(b"WRONGPASS invalid password", out);
                             }
                         }
+                        None if args.len() == 2 => {
+                            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                            encode_simple_error(
+                                b"ERR AUTH <password> called without any password configured for the default user. Are you sure your configuration is correct?",
+                                out,
+                            );
+                        }
                         None => {
                             if user_ok {
                                 conn.authenticated = true;
@@ -2862,6 +2869,13 @@ impl ServerState {
             }
             b"DBSIZE" => {
                 encode_integer(self.engine.dbsize() as i64, out);
+            }
+            b"FLUSHDB" | b"FLUSHALL"
+                if args.len() > 2
+                    || (args.len() == 2
+                        && !matches!(ascii_upper(args[1]).as_slice(), b"ASYNC" | b"SYNC")) =>
+            {
+                self.err_syntax(out);
             }
             b"FLUSHDB" | b"FLUSHALL" => {
                 self.engine.flushdb();
@@ -3180,7 +3194,7 @@ impl ServerState {
             b"INCRBY" => {
                 if args.len() != 3 {
                     self.err_arity("incrby", out);
-                } else if let Some(delta) = parse_i64(args[2]) {
+                } else if let Some(delta) = expanse_kv_core::int::parse_canonical_i64(args[2]) {
                     match self.engine.incr_by(args[1], delta) {
                         Ok(v) => {
                             mutated = true;
@@ -3207,7 +3221,7 @@ impl ServerState {
             b"DECRBY" => {
                 if args.len() != 3 {
                     self.err_arity("decrby", out);
-                } else if let Some(delta) = parse_i64(args[2]) {
+                } else if let Some(delta) = expanse_kv_core::int::parse_canonical_i64(args[2]) {
                     match delta.checked_neg() {
                         Some(neg) => match self.engine.incr_by(args[1], neg) {
                             Ok(v) => {
@@ -3774,18 +3788,26 @@ impl ServerState {
         let mut proto = if conn.resp3 { 3u8 } else { 2u8 };
         let mut i = 1usize;
         if i < args.len() {
-            match args[i] {
-                b"2" => {
+            match expanse_kv_core::int::parse_canonical_i64(args[i]) {
+                Some(2) => {
                     proto = 2;
                     i += 1;
                 }
-                b"3" => {
+                Some(3) => {
                     proto = 3;
                     i += 1;
                 }
-                _ => {
+                Some(_) => {
                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                     encode_simple_error(b"NOPROTO unsupported protocol version", out);
+                    return;
+                }
+                None => {
+                    self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                    encode_simple_error(
+                        b"ERR Protocol version is not an integer or out of range",
+                        out,
+                    );
                     return;
                 }
             }
@@ -4173,6 +4195,7 @@ impl ServerState {
         let mut with_scores = false;
         let mut offset = 0usize;
         let mut limit: Option<usize> = None;
+        let mut saw_limit = false;
 
         let mut i = 4usize;
         while i < args.len() {
@@ -4205,6 +4228,7 @@ impl ServerState {
                     };
                     offset = off as usize;
                     limit = if cnt < 0 { None } else { Some(cnt as usize) };
+                    saw_limit = true;
                     i += 3;
                 }
                 _ => {
@@ -4216,6 +4240,15 @@ impl ServerState {
 
         if by_score && by_lex {
             self.err_syntax(out);
+            return;
+        }
+
+        if saw_limit && !by_score && !by_lex {
+            self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+            encode_simple_error(
+                b"ERR syntax error, LIMIT is only supported in combination with either BYSCORE or BYLEX",
+                out,
+            );
             return;
         }
 
@@ -4619,8 +4652,9 @@ fn check_command_arity(cmd: &[u8], n: usize) -> CommandArityCheck {
         b"PING" => n == 1 || n == 2,
         b"ECHO" | b"GET" | b"INCR" | b"DECR" | b"TYPE" | b"TTL" | b"PTTL" | b"PERSIST"
         | b"KEYS" | b"HLEN" | b"HGETALL" | b"ZCARD" | b"BITCOUNT" => n == 2,
-        b"QUIT" | b"HELLO" | b"DBSIZE" | b"FLUSHDB" | b"FLUSHALL" | b"INFO" | b"SAVE"
-        | b"BGSAVE" | b"BGREWRITEAOF" | b"MEMORY" | b"COMMAND" => n >= 1,
+        b"DBSIZE" => n == 1,
+        b"QUIT" | b"HELLO" | b"FLUSHDB" | b"FLUSHALL" | b"INFO" | b"SAVE" | b"BGSAVE"
+        | b"BGREWRITEAOF" | b"MEMORY" | b"COMMAND" => n >= 1,
         b"AUTH" => n == 2 || n == 3,
         b"CLIENT" | b"MGET" | b"DEL" | b"UNLINK" | b"EXISTS" | b"SCAN" => n >= 2,
         b"SET" => n >= 3,
