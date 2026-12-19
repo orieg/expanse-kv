@@ -252,7 +252,7 @@ async fn tls_ping(
     for cert in CertificateDer::pem_file_iter(ca).unwrap() {
         roots.add(cert.unwrap()).unwrap();
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(expanse_kv::tls::crypto_provider());
     let builder = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
@@ -337,7 +337,7 @@ fn client_auth_policies_satisfy_conformance_table() {
 #[test]
 fn verifier_seam_offers_and_mandates_per_policy() {
     let pki = Pki::generate();
-    let provider = || Arc::new(rustls::crypto::ring::default_provider());
+    let provider = || Arc::new(expanse_kv::tls::crypto_provider());
     let cases = [
         (Policy::Disabled, false, false),
         (Policy::Required, true, true),

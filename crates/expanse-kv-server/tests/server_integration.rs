@@ -473,7 +473,7 @@ fn tls13_handshake_and_resp_roundtrip() {
         for cert in CertificateDer::pem_file_iter(&ca_cert).unwrap() {
             roots.add(cert.unwrap()).unwrap();
         }
-        let provider = Arc::new(rustls::crypto::ring::default_provider());
+        let provider = Arc::new(expanse_kv::tls::crypto_provider());
         let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
             .with_protocol_versions(&[&rustls::version::TLS13])
             .unwrap()
@@ -1428,7 +1428,7 @@ fn tls_large_replies_slow_reader_pipelined_and_quit_do_not_stall() {
             roots.add(cert.unwrap()).unwrap();
         }
         let client_cfg = rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
+            expanse_kv::tls::crypto_provider(),
         ))
         .with_safe_default_protocol_versions()
         .unwrap()
@@ -2638,7 +2638,7 @@ fn tls_finalize_batch_aof_survives_sigkill() {
     for cert in CertificateDer::pem_file_iter(&ca_cert).unwrap() {
         roots.add(cert.unwrap()).unwrap();
     }
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(expanse_kv::tls::crypto_provider());
     let client_cfg = rustls::ClientConfig::builder_with_provider(provider)
         .with_protocol_versions(&[&rustls::version::TLS13])
         .unwrap()
