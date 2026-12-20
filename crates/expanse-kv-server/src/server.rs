@@ -53,7 +53,7 @@ fn load_tls_acceptor(
     }
     let key = PrivateKeyDer::from_pem_file(key_path)
         .map_err(|e| format!("failed to load TLS key `{}`: {e}", key_path.display()))?;
-    let provider = Arc::new(rustls::crypto::ring::default_provider());
+    let provider = Arc::new(crate::tls::crypto_provider());
     let client_verifier = client_cert_verifier(client_auth, Arc::clone(&provider))?;
     let tls_cfg = RustlsServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
