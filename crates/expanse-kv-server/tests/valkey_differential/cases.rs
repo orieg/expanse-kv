@@ -168,28 +168,15 @@ pub const DIVERGENCES: &[Divergence] = &[
     Divergence {
         id: "glob-close-bracket-first",
         prd: "docs/PRD.md §4.2 Glob `[...]` edge cases",
-        what: "`]` immediately after `[` or `[^` is a literal class member \
-               (unverified against Valkey)",
-        exercise: Exercise::Cases,
-    },
-    Divergence {
-        id: "glob-reversed-range",
-        prd: "docs/PRD.md §4.2 Glob `[...]` edge cases",
-        what: "a reversed range `[z-a]` swaps its endpoints (unverified against Valkey)",
+        what: "`]` immediately after `[` or `[^` is a literal class member; \
+               Valkey 8.1 matches nothing",
         exercise: Exercise::Cases,
     },
     Divergence {
         id: "glob-unclosed-bracket",
         prd: "docs/PRD.md §4.2 Glob `[...]` edge cases",
-        what: "an unclosed `[` never matches (unverified against Valkey)",
-        exercise: Exercise::Cases,
-    },
-    Divergence {
-        id: "auth-non-default-username",
-        prd: "docs/PRD.md §4.2 `AUTH` (single-user `--requirepass` only)",
-        what: "`AUTH <user> <pass>` and `HELLO ... AUTH <user> <pass>` reject any \
-               user other than `default` with `-WRONGPASS invalid password`; \
-               ACL users are out of scope",
+        what: "an unclosed `[` never matches; Valkey 8.1 matches the \
+               characters after it as a class",
         exercise: Exercise::Cases,
     },
     Divergence {
@@ -444,10 +431,10 @@ pub const CASES: &[Case] = &[
     ),
     Case::new(
         "auth_non_default_username_without_requirepass",
-        "docs/PRD.md §4.2 AUTH: a user other than `default` is rejected.",
+        "docs/PRD.md §4.2 AUTH: a user other than `default` is rejected \
+         (agrees with Valkey 8.1).",
         &[k(&[b"AUTH", b"alice", b"anything"], err(WRONGPASS))],
-    )
-    .diverges("auth-non-default-username"),
+    ),
     Case::new(
         "requirepass_gates_commands",
         "docs/PRD.md §4.2 AUTH: with requirepass set, data commands are \
@@ -499,7 +486,8 @@ pub const CASES: &[Case] = &[
     Case::new(
         "requirepass_non_default_username",
         "docs/PRD.md §4.2 AUTH: a user other than `default` is rejected even \
-         with the right password, by AUTH and by HELLO ... AUTH.",
+         with the right password, by AUTH and by HELLO ... AUTH (agrees with \
+         Valkey 8.1).",
         &[
             k(
                 &[b"AUTH", b"alice", b"ekv-diff-requirepass"],
@@ -513,8 +501,7 @@ pub const CASES: &[Case] = &[
         ],
     )
     .profile(Profile::RequirePass)
-    .resp2_only()
-    .diverges("auth-non-default-username"),
+    .resp2_only(),
     Case::new(
         "info_sections",
         "docs/PRD.md §4.2 INFO: bodies are compared only for well-formedness \
@@ -953,7 +940,7 @@ pub const CASES: &[Case] = &[
     Case::new(
         "glob_classes_and_escapes",
         "docs/PRD.md §4.2 KEYS/SCAN glob: `?`, `*`, `[ae]`, `[^e]`, `[a-b]` \
-         and a backslash escape, away from the unverified edge cases.",
+         and a backslash escape, away from the bracket edge cases.",
         &[
             x(
                 &[
@@ -1041,7 +1028,7 @@ pub const CASES: &[Case] = &[
     Case::new(
         "glob_close_bracket_first_in_class",
         "docs/PRD.md §4.2: `]` immediately after `[` or `[^` is a literal \
-         class member in expanse-kv. Unverified against Valkey.",
+         class member in expanse-kv; Valkey 8.1 matches nothing.",
         &[
             x(&[b"SET", b"{ns}]", b"1"], OK),
             x(&[b"SET", b"{ns}a", b"1"], OK),
@@ -1067,8 +1054,8 @@ pub const CASES: &[Case] = &[
     .diverges("glob-close-bracket-first"),
     Case::new(
         "glob_reversed_range",
-        "docs/PRD.md §4.2: a reversed range `[z-a]` swaps its endpoints in \
-         expanse-kv. Unverified against Valkey.",
+        "docs/PRD.md §4.2: a reversed range `[z-a]` swaps its endpoints \
+         (agrees with Valkey 8.1).",
         &[
             x(&[b"SET", b"{ns}a", b"1"], OK),
             x(&[b"SET", b"{ns}m", b"1"], OK),
@@ -1089,12 +1076,12 @@ pub const CASES: &[Case] = &[
                 E::Bag(&[bulk(b"{ns}a"), bulk(b"{ns}m"), bulk(b"{ns}z")]),
             ),
         ],
-    )
-    .diverges("glob-reversed-range"),
+    ),
     Case::new(
         "glob_unclosed_bracket",
         "docs/PRD.md §4.2: an unclosed `[` never matches in expanse-kv, not \
-         even the key spelled like the pattern. Unverified against Valkey.",
+         even the key spelled like the pattern; Valkey 8.1 matches the \
+         characters after it as a class.",
         &[
             x(&[b"SET", b"{ns}bada", b"1"], OK),
             x(&[b"SET", b"{ns}bad[abc", b"1"], OK),
