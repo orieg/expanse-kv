@@ -19,6 +19,11 @@ path = "src/lib.rs"
 name = "expanse-kv"
 path = "src/main.rs"
 
+[features]
+default = []
+# Opt-in per-batch eviction/AOF diagnostic telemetry for #117 (zero-cost when off).
+diag-batch-telemetry = []
+
 [dependencies]
 expanse-kv-core = { version = "0.2.0", path = "../expanse-kv-core" }
 expanse-kv-engine = { version = "0.2.0", path = "../expanse-kv-engine" }
