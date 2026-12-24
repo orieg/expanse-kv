@@ -166,20 +166,6 @@ pub struct Divergence {
 /// document, and how this harness treats it.
 pub const DIVERGENCES: &[Divergence] = &[
     Divergence {
-        id: "glob-close-bracket-first",
-        prd: "docs/PRD.md §4.2 Glob `[...]` edge cases",
-        what: "`]` immediately after `[` or `[^` is a literal class member; \
-               Valkey 8.1 matches nothing",
-        exercise: Exercise::Cases,
-    },
-    Divergence {
-        id: "glob-unclosed-bracket",
-        prd: "docs/PRD.md §4.2 Glob `[...]` edge cases",
-        what: "an unclosed `[` never matches; Valkey 8.1 matches the \
-               characters after it as a class",
-        exercise: Exercise::Cases,
-    },
-    Divergence {
         id: "command-docs-minimal",
         prd: "docs/PRD.md §4.2 Connection / Server: `COMMAND DOCS` (minimal)",
         what: "`COMMAND DOCS` returns an empty array (RESP2) or map (RESP3)",
@@ -1027,31 +1013,25 @@ pub const CASES: &[Case] = &[
     ),
     Case::new(
         "glob_close_bracket_first_in_class",
-        "docs/PRD.md §4.2: `]` immediately after `[` or `[^` is a literal \
-         class member in expanse-kv; Valkey 8.1 matches nothing.",
+        "docs/PRD.md §4.2: `]` immediately after `[` or `[^` closes an empty \
+         class, so `[]a]` matches nothing and `[^]a]` needs `a]` after one \
+         byte (pinned against Valkey 8.1).",
         &[
             x(&[b"SET", b"{ns}]", b"1"], OK),
             x(&[b"SET", b"{ns}a", b"1"], OK),
             x(&[b"SET", b"{ns}b", b"1"], OK),
-            c(
-                &[b"KEYS", b"{ns}[]a]"],
-                Unordered,
-                E::Bag(&[bulk(b"{ns}]"), bulk(b"{ns}a")]),
-            ),
+            x(&[b"SET", b"{ns}xa]", b"1"], OK),
+            c(&[b"KEYS", b"{ns}[]a]"], Unordered, EMPTY),
             c(
                 &[b"KEYS", b"{ns}[^]a]"],
                 Unordered,
-                E::Bag(&[bulk(b"{ns}b")]),
+                E::Bag(&[bulk(b"{ns}xa]")]),
             ),
-            c(&[b"KEYS", b"{ns}[]]"], Unordered, E::Bag(&[bulk(b"{ns}]")])),
-            scan(
-                &[b"MATCH", b"{ns}[]a]"],
-                E::Bag(&[bulk(b"{ns}]"), bulk(b"{ns}a")]),
-            ),
-            scan(&[b"MATCH", b"{ns}[^]a]"], E::Bag(&[bulk(b"{ns}b")])),
+            c(&[b"KEYS", b"{ns}[]]"], Unordered, EMPTY),
+            scan(&[b"MATCH", b"{ns}[]a]"], EMPTY),
+            scan(&[b"MATCH", b"{ns}[^]a]"], E::Bag(&[bulk(b"{ns}xa]")])),
         ],
-    )
-    .diverges("glob-close-bracket-first"),
+    ),
     Case::new(
         "glob_reversed_range",
         "docs/PRD.md §4.2: a reversed range `[z-a]` swaps its endpoints \
@@ -1079,19 +1059,22 @@ pub const CASES: &[Case] = &[
     ),
     Case::new(
         "glob_unclosed_bracket",
-        "docs/PRD.md §4.2: an unclosed `[` never matches in expanse-kv, not \
-         even the key spelled like the pattern; Valkey 8.1 matches the \
-         characters after it as a class.",
+        "docs/PRD.md §4.2: an unclosed `[` takes the rest of the pattern as \
+         the class, so `bad[abc` matches `bada` but not the key spelled like \
+         the pattern, and `bad[` matches nothing (pinned against Valkey 8.1).",
         &[
             x(&[b"SET", b"{ns}bada", b"1"], OK),
             x(&[b"SET", b"{ns}bad[abc", b"1"], OK),
             x(&[b"SET", b"{ns}bad", b"1"], OK),
-            c(&[b"KEYS", b"{ns}bad[abc"], Unordered, EMPTY),
+            c(
+                &[b"KEYS", b"{ns}bad[abc"],
+                Unordered,
+                E::Bag(&[bulk(b"{ns}bada")]),
+            ),
             c(&[b"KEYS", b"{ns}bad["], Unordered, EMPTY),
-            scan(&[b"MATCH", b"{ns}bad[abc"], EMPTY),
+            scan(&[b"MATCH", b"{ns}bad[abc"], E::Bag(&[bulk(b"{ns}bada")])),
         ],
-    )
-    .diverges("glob-unclosed-bracket"),
+    ),
     // --- Hashes ---
     Case::new(
         "hash_basic",

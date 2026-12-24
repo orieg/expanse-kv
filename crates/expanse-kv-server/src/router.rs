@@ -4676,14 +4676,15 @@ fn check_command_arity(cmd: &[u8], n: usize) -> CommandArityCheck {
 
 /// Matches a Redis-style `[...]` character class starting at `pattern[start]`
 /// (where `pattern[start] == b'['`) against `byte`, returning
-/// `Some((matched, next_pattern_idx))` if a closing `]` exists, or `None` if
-/// the class is unclosed.
+/// `(matched, next_pattern_idx)`.
 ///
-/// Edge cases (see `docs/PRD.md` §4.2 — not yet verified against Valkey):
-/// - An immediate `]` after `[` or `[^` is treated as a literal `]` member.
+/// Edge cases, each matching Valkey 8.1 (`docs/PRD.md` §4.2):
+/// - The first unescaped `]` always closes the class, so `[]` and `[^]` are
+///   empty classes: `[]...` matches nothing and `[^]` matches any one byte.
 /// - Reversed ranges such as `[z-a]` swap endpoints (`lo.min(hi)..=lo.max(hi)`).
-/// - An unclosed `[` returns `None` and does not match.
-fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> Option<(bool, usize)> {
+/// - An unclosed `[` runs to the end of the pattern, so `bad[abc` matches
+///   `bada`, and `bad[` matches nothing.
+fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> (bool, usize) {
     let mut i = start + 1;
     let mut negated = false;
     if i < pattern.len() && pattern[i] == b'^' {
@@ -4691,12 +4692,10 @@ fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> Option<(bool, usi
         i += 1;
     }
     let mut matched = false;
-    let mut first = true;
     while i < pattern.len() {
-        if pattern[i] == b']' && !first {
-            return Some((if negated { !matched } else { matched }, i + 1));
+        if pattern[i] == b']' {
+            return (matched != negated, i + 1);
         }
-        first = false;
         let lo = if pattern[i] == b'\\' && i + 1 < pattern.len() {
             i += 1;
             let b = pattern[i];
@@ -4727,7 +4726,7 @@ fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> Option<(bool, usi
             matched = true;
         }
     }
-    None
+    (matched != negated, pattern.len())
 }
 
 /// Redis-compatible glob matcher supporting `*`, `?`, `[...]` character
@@ -4755,7 +4754,7 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
                 return false;
             }
         } else if p < pattern.len() && pattern[p] == b'[' {
-            if let Some((true, next_p)) = match_char_class(pattern, p, text[t]) {
+            if let (true, next_p) = match_char_class(pattern, p, text[t]) {
                 p = next_p;
                 t += 1;
             } else if let Some(sp) = star_p {
@@ -6127,13 +6126,41 @@ mod tests {
         assert!(glob_match(b"a\\[0\\]", b"a[0]"));
         assert!(glob_match(b"a\\\\b", b"a\\b"));
 
-        // Combined wildcard + class + edge cases (reversed range, immediate ], unclosed [)
+        // Combined wildcard + class
         assert!(glob_match(b"user:*:[0-9]", b"user:alice:3"));
         assert!(!glob_match(b"user:*:[0-9]", b"user:alice:x"));
+    }
+
+    /// The `[...]` edge cases, each pinned against Valkey 8.1 by the
+    /// differential harness (`glob_reversed_range`,
+    /// `glob_close_bracket_first_in_class`, `glob_unclosed_bracket`).
+    #[test]
+    fn glob_match_bracket_edge_cases_follow_valkey() {
+        // A reversed range swaps its endpoints.
         assert!(glob_match(b"[z-a]", b"m"));
-        assert!(glob_match(b"[]a]", b"]"));
-        assert!(glob_match(b"[]a]", b"a"));
-        assert!(!glob_match(b"bad[abc", b"bada"));
+        assert!(!glob_match(b"[^z-a]", b"m"));
+        assert!(glob_match(b"[^z-a]", b"-"));
+
+        // `]` straight after `[` closes an empty class, which matches nothing.
+        assert!(!glob_match(b"[]a]", b"]"));
+        assert!(!glob_match(b"[]a]", b"a"));
+        assert!(!glob_match(b"[]]", b"]"));
+        assert!(!glob_match(b"[]", b""));
+        // `[^]` is an empty negated class: any one byte, then the rest is literal.
+        assert!(glob_match(b"[^]a]", b"xa]"));
+        assert!(!glob_match(b"[^]a]", b"b"));
+        assert!(!glob_match(b"[^]a]", b"]"));
+        // An escaped `]` is still a class member.
+        assert!(glob_match(b"[\\]a]", b"]"));
+
+        // An unclosed `[` takes the rest of the pattern as the class.
+        assert!(glob_match(b"bad[abc", b"bada"));
+        assert!(glob_match(b"bad[abc", b"badc"));
+        assert!(!glob_match(b"bad[abc", b"bad[abc"));
+        assert!(!glob_match(b"bad[abc", b"bad"));
+        assert!(!glob_match(b"bad[", b"bad"));
+        assert!(!glob_match(b"bad[", b"badx"));
+        assert!(glob_match(b"bad[^", b"badx"));
     }
 
     #[test]
