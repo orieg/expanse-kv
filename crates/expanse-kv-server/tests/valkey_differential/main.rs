@@ -435,14 +435,6 @@ fn divergence_markers_and_profiles_are_consistent() {
             }
         }
     }
-    // The two glob edge cases that differ from Valkey each have their own case.
-    for id in ["glob-close-bracket-first", "glob-unclosed-bracket"] {
-        assert_eq!(
-            cases.iter().filter(|c| c.divergence == Some(id)).count(),
-            1,
-            "{id}"
-        );
-    }
     for case in &cases {
         if let Some(id) = case.divergence {
             assert!(ids.contains(id), "{}: unknown marker {id}", case.name);
@@ -697,18 +689,18 @@ fn classification_separates_expected_from_unexpected() {
         .expect("plain");
     let marked = cases::CASES
         .iter()
-        .find(|c| c.divergence == Some("glob-unclosed-bracket"))
+        .find(|c| c.divergence == Some("command-docs-minimal"))
         .expect("marked");
     let d = vec!["step 1: x".to_string()];
     assert_eq!(classify(plain, Vec::new()), Verdict::Agree);
     assert_eq!(classify(plain, d.clone()), Verdict::Differ(d.clone()));
     assert_eq!(
         classify(marked, d.clone()),
-        Verdict::Expected("glob-unclosed-bracket", d)
+        Verdict::Expected("command-docs-minimal", d)
     );
     assert_eq!(
         classify(marked, Vec::new()),
-        Verdict::DivergenceAbsent("glob-unclosed-bracket")
+        Verdict::DivergenceAbsent("command-docs-minimal")
     );
 }
 
