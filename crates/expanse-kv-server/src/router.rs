@@ -4679,9 +4679,13 @@ fn check_command_arity(cmd: &[u8], n: usize) -> CommandArityCheck {
 /// `(matched, next_pattern_idx)`.
 ///
 /// Edge cases, each matching Valkey 8.1 (`docs/PRD.md` §4.2):
-/// - The first unescaped `]` always closes the class, so `[]` and `[^]` are
-///   empty classes: `[]...` matches nothing and `[^]` matches any one byte.
+/// - The first unescaped `]` that is not a range end closes the class, so `[]`
+///   and `[^]` are empty classes: `[]...` matches nothing and `[^]` matches any
+///   one byte.
+/// - The byte after `x-` is always the range end, taken literally even when it
+///   is `]` or `\`: `[a-]` is the unclosed range `]`..=`a`.
 /// - Reversed ranges such as `[z-a]` swap endpoints (`lo.min(hi)..=lo.max(hi)`).
+/// - An escaped byte is a single member and never starts a range.
 /// - An unclosed `[` runs to the end of the pattern, so `bad[abc` matches
 ///   `bada`, and `bad[` matches nothing.
 fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> (bool, usize) {
@@ -4696,34 +4700,16 @@ fn match_char_class(pattern: &[u8], start: usize, byte: u8) -> (bool, usize) {
         if pattern[i] == b']' {
             return (matched != negated, i + 1);
         }
-        let lo = if pattern[i] == b'\\' && i + 1 < pattern.len() {
-            i += 1;
-            let b = pattern[i];
-            i += 1;
-            b
+        if pattern[i] == b'\\' && i + 1 < pattern.len() {
+            matched |= pattern[i + 1] == byte;
+            i += 2;
+        } else if i + 2 < pattern.len() && pattern[i + 1] == b'-' {
+            let (lo, hi) = (pattern[i], pattern[i + 2]);
+            matched |= (lo.min(hi)..=lo.max(hi)).contains(&byte);
+            i += 3;
         } else {
-            let b = pattern[i];
+            matched |= pattern[i] == byte;
             i += 1;
-            b
-        };
-        if i + 1 < pattern.len() && pattern[i] == b'-' && pattern[i + 1] != b']' {
-            i += 1; // skip '-'
-            let hi = if pattern[i] == b'\\' && i + 1 < pattern.len() {
-                i += 1;
-                let b = pattern[i];
-                i += 1;
-                b
-            } else {
-                let b = pattern[i];
-                i += 1;
-                b
-            };
-            let (min_b, max_b) = if lo <= hi { (lo, hi) } else { (hi, lo) };
-            if min_b <= byte && byte <= max_b {
-                matched = true;
-            }
-        } else if lo == byte {
-            matched = true;
         }
     }
     (matched != negated, pattern.len())
@@ -4743,8 +4729,10 @@ fn glob_match(pattern: &[u8], text: &[u8]) -> bool {
             p += 1;
             t += 1;
         } else if p < pattern.len() && pattern[p] == b'\\' {
-            if p + 1 < pattern.len() && pattern[p + 1] == text[t] {
-                p += 2;
+            // A lone trailing backslash matches itself, as in Valkey 8.1.
+            let literal = (p + 1).min(pattern.len() - 1);
+            if pattern[literal] == text[t] {
+                p = literal + 1;
                 t += 1;
             } else if let Some(sp) = star_p {
                 p = sp + 1;
@@ -6133,7 +6121,8 @@ mod tests {
 
     /// The `[...]` edge cases, each pinned against Valkey 8.1 by the
     /// differential harness (`glob_reversed_range`,
-    /// `glob_close_bracket_first_in_class`, `glob_unclosed_bracket`).
+    /// `glob_close_bracket_first_in_class`, `glob_unclosed_bracket`,
+    /// `glob_range_end_is_literal`, `glob_escape_edge_cases`).
     #[test]
     fn glob_match_bracket_edge_cases_follow_valkey() {
         // A reversed range swaps its endpoints.
@@ -6161,6 +6150,31 @@ mod tests {
         assert!(!glob_match(b"bad[", b"bad"));
         assert!(!glob_match(b"bad[", b"badx"));
         assert!(glob_match(b"bad[^", b"badx"));
+
+        // The byte after `x-` is the range end even when it is `]`, so the
+        // class stays open: `[a-]` is `]`..=`a`, without `-`.
+        assert!(glob_match(b"[a-]", b"a"));
+        assert!(glob_match(b"[a-]", b"]"));
+        assert!(glob_match(b"[a-]", b"_"));
+        assert!(!glob_match(b"[a-]", b"-"));
+        assert!(glob_match(b"[^a-]", b"-"));
+        assert!(!glob_match(b"[^a-]", b"]"));
+        assert!(glob_match(b"[a-]]", b"]"));
+        // A range end is not unescaped: `[a-\]` is `\`..=`a`, then closed.
+        assert!(glob_match(b"[a-\\]", b"\\"));
+        assert!(!glob_match(b"[a-\\]]", b"]"));
+        assert!(glob_match(b"[a-\\]]", b"a]"));
+        // An escaped byte is a member, never a range start.
+        assert!(glob_match(b"[\\a-c]", b"-"));
+        assert!(!glob_match(b"[\\a-c]", b"b"));
+        // A leading `-`, and one with nothing after it, are plain members.
+        assert!(glob_match(b"[-a]", b"-"));
+        assert!(glob_match(b"[a-", b"-"));
+
+        // A lone trailing backslash matches itself.
+        assert!(glob_match(b"a\\", b"a\\"));
+        assert!(!glob_match(b"a\\", b"a"));
+        assert!(glob_match(b"*\\", b"xy\\"));
     }
 
     #[test]
