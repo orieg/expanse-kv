@@ -1075,6 +1075,62 @@ pub const CASES: &[Case] = &[
             scan(&[b"MATCH", b"{ns}bad[abc"], E::Bag(&[bulk(b"{ns}bada")])),
         ],
     ),
+    Case::new(
+        "glob_range_end_is_literal",
+        "docs/PRD.md §4.2: the byte after `x-` in a class is the range end \
+         even when it is `]` or a backslash, so `[a-]` is the unclosed range \
+         `]` to `a` (pinned against Valkey 8.1).",
+        &[
+            x(&[b"SET", b"{ns}a", b"1"], OK),
+            x(&[b"SET", b"{ns}-", b"1"], OK),
+            x(&[b"SET", b"{ns}]", b"1"], OK),
+            x(&[b"SET", b"{ns}b", b"1"], OK),
+            x(&[b"SET", b"{ns}a]", b"1"], OK),
+            c(
+                &[b"KEYS", b"{ns}[a-]"],
+                Unordered,
+                E::Bag(&[bulk(b"{ns}a"), bulk(b"{ns}]")]),
+            ),
+            c(
+                &[b"KEYS", b"{ns}[^a-]"],
+                Unordered,
+                E::Bag(&[bulk(b"{ns}-"), bulk(b"{ns}b")]),
+            ),
+            c(
+                &[b"KEYS", b"{ns}[a-\\]]"],
+                Unordered,
+                E::Bag(&[bulk(b"{ns}a]")]),
+            ),
+            scan(
+                &[b"MATCH", b"{ns}[a-]"],
+                E::Bag(&[bulk(b"{ns}a"), bulk(b"{ns}]")]),
+            ),
+        ],
+    ),
+    Case::new(
+        "glob_escape_edge_cases",
+        "docs/PRD.md §4.2: an escaped byte in a class never starts a range, \
+         and a lone trailing backslash matches itself (pinned against Valkey \
+         8.1).",
+        &[
+            x(&[b"SET", b"{ns}a", b"1"], OK),
+            x(&[b"SET", b"{ns}b", b"1"], OK),
+            x(&[b"SET", b"{ns}c", b"1"], OK),
+            x(&[b"SET", b"{ns}-", b"1"], OK),
+            x(&[b"SET", b"{ns}a\\", b"1"], OK),
+            c(
+                &[b"KEYS", b"{ns}[\\a-c]"],
+                Unordered,
+                E::Bag(&[bulk(b"{ns}a"), bulk(b"{ns}-"), bulk(b"{ns}c")]),
+            ),
+            c(
+                &[b"KEYS", b"{ns}a\\"],
+                Unordered,
+                E::Bag(&[bulk(b"{ns}a\\")]),
+            ),
+            scan(&[b"MATCH", b"{ns}a\\"], E::Bag(&[bulk(b"{ns}a\\")])),
+        ],
+    ),
     // --- Hashes ---
     Case::new(
         "hash_basic",
