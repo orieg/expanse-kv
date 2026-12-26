@@ -1845,6 +1845,8 @@ impl ServerState {
         match cmd {
             b"MULTI" => {
                 if conn.in_multi {
+                    // Like any other queue-time error, this aborts the `EXEC`.
+                    conn.multi_dirty = true;
                     self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
                     encode_simple_error(b"ERR MULTI calls can not be nested", out);
                 } else {
@@ -3874,105 +3876,30 @@ impl ServerState {
             return SetOutcome::NoOp;
         }
         let mut opts = SetOptions::default();
-        let mut ttl_specified = false;
+        // Repeating one TTL flag is allowed and the last value wins, so the value
+        // is validated only once every option is parsed (`docs/PRD.md` §4.2).
+        let mut ttl: Option<(SetTtlFlag, &[u8])> = None;
         let mut i = 3usize;
         while i < args.len() {
             let flag = ascii_upper(args[i]);
-            match flag.as_slice() {
-                b"NX" => opts.nx = true,
-                b"XX" => opts.xx = true,
-                b"KEEPTTL" => {
-                    if strict_validation && ttl_specified {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    }
-                    ttl_specified = true;
-                    opts.keep_ttl = true;
-                }
-                b"GET" => opts.get_prev = true,
-                b"EX" => {
-                    if strict_validation && ttl_specified {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    }
-                    ttl_specified = true;
-                    i += 1;
-                    let Some(secs) = args.get(i).and_then(|s| parse_i64(s)) else {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    };
-                    if secs <= 0 {
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return SetOutcome::NoOp;
-                    }
-                    opts.expiry_ms = Some(
-                        self.engine
-                            .now_ms()
-                            .saturating_add((secs as u64).saturating_mul(1000)),
-                    );
-                }
-                b"PX" => {
-                    if strict_validation && ttl_specified {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    }
-                    ttl_specified = true;
-                    i += 1;
-                    let Some(ms) = args.get(i).and_then(|s| parse_i64(s)) else {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    };
-                    if ms <= 0 {
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return SetOutcome::NoOp;
-                    }
-                    opts.expiry_ms = Some(self.engine.now_ms().saturating_add(ms as u64));
-                }
-                b"EXAT" => {
-                    if strict_validation && ttl_specified {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    }
-                    ttl_specified = true;
-                    i += 1;
-                    let Some(ts) = args.get(i).and_then(|s| parse_i64(s)) else {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    };
-                    if strict_validation && ts <= 0 {
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return SetOutcome::NoOp;
-                    }
-                    opts.expiry_ms = Some(if ts <= 0 {
-                        0
-                    } else {
-                        (ts as u64).saturating_mul(1000)
-                    });
-                }
-                b"PXAT" => {
-                    if strict_validation && ttl_specified {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    }
-                    ttl_specified = true;
-                    i += 1;
-                    let Some(ts) = args.get(i).and_then(|s| parse_i64(s)) else {
-                        self.err_syntax(out);
-                        return SetOutcome::NoOp;
-                    };
-                    if strict_validation && ts <= 0 {
-                        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                        encode_simple_error(b"ERR invalid expire time in 'set' command", out);
-                        return SetOutcome::NoOp;
-                    }
-                    opts.expiry_ms = Some(if ts <= 0 { 0 } else { ts as u64 });
-                }
-                _ => {
+            if let Some(ttl_flag) = SetTtlFlag::parse(&flag) {
+                let conflicts = opts.keep_ttl || ttl.is_some_and(|(prev, _)| prev != ttl_flag);
+                i += 1;
+                let Some(&raw) = args.get(i).filter(|_| !(strict_validation && conflicts)) else {
                     self.err_syntax(out);
                     return SetOutcome::NoOp;
+                };
+                ttl = Some((ttl_flag, raw));
+            } else {
+                match flag.as_slice() {
+                    b"NX" => opts.nx = true,
+                    b"XX" => opts.xx = true,
+                    b"GET" => opts.get_prev = true,
+                    b"KEEPTTL" if !(strict_validation && ttl.is_some()) => opts.keep_ttl = true,
+                    _ => {
+                        self.err_syntax(out);
+                        return SetOutcome::NoOp;
+                    }
                 }
             }
             i += 1;
@@ -3980,6 +3907,18 @@ impl ServerState {
         if strict_validation && opts.nx && opts.xx {
             self.err_syntax(out);
             return SetOutcome::NoOp;
+        }
+        if let Some((ttl_flag, raw)) = ttl {
+            let Some(n) = parse_i64(raw) else {
+                self.err_syntax(out);
+                return SetOutcome::NoOp;
+            };
+            if n <= 0 && (strict_validation || ttl_flag.is_relative()) {
+                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                encode_simple_error(b"ERR invalid expire time in 'set' command", out);
+                return SetOutcome::NoOp;
+            }
+            opts.expiry_ms = Some(ttl_flag.deadline_ms(n, self.engine.now_ms()));
         }
 
         match self.engine.set_with_reader(reader, args[1], args[2], opts) {
@@ -4778,6 +4717,48 @@ fn parse_lex_bound(raw: &[u8]) -> Option<LexBound<'_>> {
     }
 }
 
+/// A `SET` option that carries an expiry value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SetTtlFlag {
+    Ex,
+    Px,
+    ExAt,
+    PxAt,
+}
+
+impl SetTtlFlag {
+    /// Recognizes an already upper-cased option name.
+    fn parse(upper: &[u8]) -> Option<Self> {
+        match upper {
+            b"EX" => Some(Self::Ex),
+            b"PX" => Some(Self::Px),
+            b"EXAT" => Some(Self::ExAt),
+            b"PXAT" => Some(Self::PxAt),
+            _ => None,
+        }
+    }
+
+    fn is_relative(self) -> bool {
+        matches!(self, Self::Ex | Self::Px)
+    }
+
+    /// Absolute deadline in Unix milliseconds; `0` (already expired) for a
+    /// non-positive value. Capped at `i64::MAX`, the largest value that parses
+    /// back when the AOF is replayed.
+    fn deadline_ms(self, value: i64, now_ms: u64) -> u64 {
+        let Some(n) = u64::try_from(value).ok().filter(|&n| n > 0) else {
+            return 0;
+        };
+        let deadline = match self {
+            Self::Ex => now_ms.saturating_add(n.saturating_mul(1000)),
+            Self::Px => now_ms.saturating_add(n),
+            Self::ExAt => n.saturating_mul(1000),
+            Self::PxAt => n,
+        };
+        deadline.min(i64::MAX as u64)
+    }
+}
+
 /// Rewrites relative TTL commands (`EXPIRE`, `PEXPIRE`, `SET ... EX/PX`) into
 /// absolute millisecond deadlines (`PEXPIREAT`, `SET ... PXAT`) before logging
 /// to the AOF so expired keys never resurrect after a server restart.
@@ -4815,46 +4796,25 @@ fn rewrite_relative_ttl_for_aof(args: &[&[u8]], now_ms: u64) -> Option<Vec<Vec<u
             ])
         }
         b"SET" if args.len() > 3 => {
-            let mut changed = false;
-            let mut out: Vec<Vec<u8>> = Vec::with_capacity(args.len());
-            out.push(args[0].to_vec());
-            out.push(args[1].to_vec());
-            out.push(args[2].to_vec());
+            // Only the last TTL flag took effect. Superseded ones are dropped
+            // because their values were never validated and may not replay.
+            let mut out: Vec<Vec<u8>> = args[..3].iter().map(|a| a.to_vec()).collect();
+            let mut ttl: Option<(SetTtlFlag, &[u8])> = None;
             let mut i = 3usize;
             while i < args.len() {
-                let opt = ascii_upper(args[i]);
-                if opt.as_slice() == b"EX" && i + 1 < args.len() {
-                    if let Some(secs) = parse_i64(args[i + 1]) {
-                        let abs_ms = if secs <= 0 {
-                            0
-                        } else {
-                            now_ms.saturating_add((secs as u64).saturating_mul(1000))
-                        };
-                        out.push(b"PXAT".to_vec());
-                        out.push(abs_ms.to_string().into_bytes());
-                        changed = true;
-                        i += 2;
-                        continue;
-                    }
-                } else if opt.as_slice() == b"PX"
-                    && i + 1 < args.len()
-                    && let Some(ms) = parse_i64(args[i + 1])
-                {
-                    let abs_ms = if ms <= 0 {
-                        0
-                    } else {
-                        now_ms.saturating_add(ms as u64)
-                    };
-                    out.push(b"PXAT".to_vec());
-                    out.push(abs_ms.to_string().into_bytes());
-                    changed = true;
-                    i += 2;
-                    continue;
+                if let Some(ttl_flag) = SetTtlFlag::parse(&ascii_upper(args[i])) {
+                    i += 1;
+                    ttl = Some((ttl_flag, args.get(i)?));
+                } else {
+                    out.push(args[i].to_vec());
                 }
-                out.push(args[i].to_vec());
                 i += 1;
             }
-            if changed { Some(out) } else { None }
+            let (ttl_flag, raw) = ttl?;
+            let abs_ms = ttl_flag.deadline_ms(parse_i64(raw)?, now_ms);
+            out.push(b"PXAT".to_vec());
+            out.push(abs_ms.to_string().into_bytes());
+            Some(out)
         }
         _ => None,
     }
@@ -6329,6 +6289,123 @@ mod tests {
             b"$-1\r\n"
         );
         assert_eq!(state.engine.get(b"absent").unwrap(), None);
+    }
+
+    #[test]
+    fn set_repeated_ttl_flag_last_value_wins_and_survives_replay() {
+        /// Key, options, and the expected `PTTL` range.
+        type Accepted<'a> = (&'a [u8], &'a [&'a [u8]], std::ops::RangeInclusive<i64>);
+
+        let aof_path = std::env::temp_dir().join(format!(
+            "expanse-kv-set-repeated-ttl-{}.aof",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&aof_path);
+        let cfg = ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            fsync_policy: FsyncPolicy::Always,
+            ..ServerConfig::default()
+        };
+        // Superseded values are never validated, so `abc` and `0` are accepted.
+        let accepted: &[Accepted] = &[
+            (
+                b"ex_up",
+                &[b"EX", b"100", b"ex", b"5000"],
+                4_900_000..=5_000_000,
+            ),
+            (b"ex_down", &[b"EX", b"5000", b"EX", b"100"], 1..=100_000),
+            (
+                b"px",
+                &[b"PX", b"100000", b"NX", b"PX", b"900000"],
+                800_000..=900_000,
+            ),
+            (
+                b"junk",
+                &[b"EX", b"abc", b"EX", b"5000"],
+                4_900_000..=5_000_000,
+            ),
+            (
+                b"zero",
+                &[b"EX", b"0", b"EX", b"5000"],
+                4_900_000..=5_000_000,
+            ),
+            (
+                b"exat",
+                &[b"EXAT", b"abc", b"EXAT", b"4102444800"],
+                1_000_000_000..=i64::MAX,
+            ),
+            (
+                b"huge",
+                &[b"EX", b"9223372036854775807"],
+                1_000_000_000..=i64::MAX,
+            ),
+            (b"keep", &[b"KEEPTTL", b"KEEPTTL"], -1..=-1),
+        ];
+        let rejected: &[&[&[u8]]] = &[
+            &[b"EX", b"100", b"EX", b"0"],
+            &[b"EX", b"100", b"EX", b"abc"],
+            &[b"EX", b"100", b"EX"],
+            &[b"EX", b"10", b"EX", b"10", b"PX", b"10"],
+            &[b"EX", b"10", b"EX", b"10", b"KEEPTTL"],
+            &[b"KEEPTTL", b"EX", b"10"],
+            &[b"EXAT", b"4102444800", b"EX", b"10"],
+        ];
+        let check_ttls = |state: &ServerState| {
+            for (key, _, want) in accepted {
+                let pttl = state.engine.pttl(key);
+                assert!(
+                    want.contains(&pttl),
+                    "{}: pttl {pttl} not in {want:?}",
+                    String::from_utf8_lossy(key)
+                );
+            }
+        };
+
+        let state = ServerState::from_config(&cfg).unwrap();
+        let mut conn = ConnState::new(true);
+        for (key, opts, _) in accepted {
+            let cmd = [&[b"SET".as_slice(), key, b"v"], *opts].concat();
+            assert_eq!(exec_cmd(&state, &mut conn, &cmd), b"+OK\r\n");
+        }
+        for opts in rejected {
+            let cmd = [&[b"SET".as_slice(), b"bad", b"v"], *opts].concat();
+            assert!(exec_cmd(&state, &mut conn, &cmd).starts_with(b"-ERR "));
+        }
+        assert_eq!(state.engine.get(b"bad").unwrap(), None);
+        check_ttls(&state);
+        drop(state);
+
+        let replayed = ServerState::from_config(&cfg).expect("the log must replay");
+        check_ttls(&replayed);
+        drop(replayed);
+        std::fs::remove_file(&aof_path).unwrap();
+    }
+
+    #[test]
+    fn nested_multi_aborts_the_transaction() {
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let mut conn = ConnState::new(true);
+        for finish in [b"EXEC".as_slice(), b"DISCARD"] {
+            exec_cmd(&state, &mut conn, &[b"MULTI"]);
+            exec_cmd(&state, &mut conn, &[b"SET", b"k", b"1"]);
+            assert!(exec_cmd(&state, &mut conn, &[b"MULTI"]).starts_with(b"-ERR "));
+            assert_eq!(
+                exec_cmd(&state, &mut conn, &[b"SET", b"k", b"2"]),
+                b"+QUEUED\r\n"
+            );
+            let reply = exec_cmd(&state, &mut conn, &[finish]);
+            if finish == b"EXEC" {
+                assert!(reply.starts_with(b"-EXECABORT "));
+            } else {
+                assert_eq!(reply, b"+OK\r\n");
+            }
+            assert_eq!(state.engine.get(b"k").unwrap(), None);
+        }
+        // The abort does not leak into the next transaction.
+        exec_cmd(&state, &mut conn, &[b"MULTI"]);
+        exec_cmd(&state, &mut conn, &[b"SET", b"k", b"3"]);
+        assert_eq!(exec_cmd(&state, &mut conn, &[b"EXEC"]), b"*1\r\n+OK\r\n");
+        assert_eq!(state.engine.get(b"k").unwrap(), Some(b"3".to_vec()));
     }
 
     #[test]
