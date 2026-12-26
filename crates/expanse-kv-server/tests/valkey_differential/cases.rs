@@ -593,7 +593,7 @@ pub const CASES: &[Case] = &[
     Case::new(
         "set_option_validation",
         "docs/PRD.md §4.2 SET option validation: live SET rejects NX+XX, two \
-         TTL flags, KEEPTTL with a TTL flag, and EXAT/PXAT <= 0; a rejected \
+         different TTL flags, KEEPTTL with a TTL flag, and EXAT/PXAT <= 0; a rejected \
          SET writes nothing.",
         &[
             k(&[b"SET", b"{ns}k", b"v", b"NX", b"XX"], err(SYNTAX)),
@@ -619,9 +619,20 @@ pub const CASES: &[Case] = &[
                 err(SYNTAX),
             ),
             k(
-                &[b"SET", b"{ns}k", b"v", b"EX", b"10", b"EX", b"10"],
+                &[
+                    b"SET", b"{ns}k", b"v", b"EX", b"10", b"EX", b"10", b"PX", b"10",
+                ],
                 err(SYNTAX),
             ),
+            k(
+                &[b"SET", b"{ns}k", b"v", b"EX", b"100", b"EX", b"0"],
+                err(INVALID_EXPIRE),
+            ),
+            k(
+                &[b"SET", b"{ns}k", b"v", b"EX", b"100", b"EX", b"ten"],
+                err(ERR),
+            ),
+            k(&[b"SET", b"{ns}k", b"v", b"EX", b"100", b"EX"], err(SYNTAX)),
             k(
                 &[b"SET", b"{ns}k", b"v", b"EX", b"10", b"KEEPTTL"],
                 err(SYNTAX),
@@ -647,17 +658,45 @@ pub const CASES: &[Case] = &[
         ],
     ),
     Case::new(
-        "set_repeated_condition_flags",
-        "SET with NX twice or GET twice. docs/PRD.md lists only NX+XX and \
-         repeated TTL flags.",
+        "set_repeated_option_flags",
+        "docs/PRD.md §4.2 SET option validation: a repeated option is accepted; \
+         for a TTL flag the last value wins and earlier ones are not validated.",
         &[
-            k(
-                &[b"SET", b"{ns}k", b"v", b"NX", b"NX"],
-                E::Unpinned("docs/PRD.md does not say whether a repeated NX is rejected"),
+            x(&[b"SET", b"{ns}k", b"v", b"NX", b"NX"], OK),
+            x(&[b"SET", b"{ns}k", b"w", b"GET", b"GET"], bulk(b"v")),
+            x(&[b"SET", b"{ns}k", b"v", b"XX", b"XX"], OK),
+            x(&[b"SET", b"{ns}k", b"v", b"KEEPTTL", b"KEEPTTL"], OK),
+            x(&[b"TTL", b"{ns}k"], int(-1)),
+            x(&[b"SET", b"{ns}up", b"v", b"EX", b"10", b"EX", b"5000"], OK),
+            c(&[b"TTL", b"{ns}up"], Cmp::Within(2), E::IntIn(4998, 5000)),
+            x(
+                &[
+                    b"SET",
+                    b"{ns}junk",
+                    b"v",
+                    b"EX",
+                    b"ten",
+                    b"NX",
+                    b"EX",
+                    b"5000",
+                ],
+                OK,
             ),
-            k(
-                &[b"SET", b"{ns}k", b"v", b"GET", b"GET"],
-                E::Unpinned("docs/PRD.md does not say whether a repeated GET is rejected"),
+            x(
+                &[
+                    b"SET",
+                    b"{ns}zero",
+                    b"v",
+                    b"EXAT",
+                    b"0",
+                    b"EXAT",
+                    b"4102444800",
+                ],
+                OK,
+            ),
+            x(
+                &[b"MGET", b"{ns}up", b"{ns}junk", b"{ns}zero"],
+                E::Arr(&[bulk(b"v"), bulk(b"v"), bulk(b"v")]),
             ),
         ],
     ),
@@ -1551,8 +1590,8 @@ pub const CASES: &[Case] = &[
     Case::new(
         "multi_discard_and_misuse",
         "docs/PRD.md §4.2 DISCARD: drops the queue; EXEC and DISCARD outside \
-         MULTI and a nested MULTI are errors; a nested MULTI does not abort \
-         the transaction.",
+         MULTI and a nested MULTI are errors; a nested MULTI makes EXEC \
+         return EXECABORT.",
         &[
             x(&[b"MULTI"], OK),
             x(&[b"SET", b"{ns}a", b"1"], QUEUED),
@@ -1563,7 +1602,8 @@ pub const CASES: &[Case] = &[
             x(&[b"MULTI"], OK),
             k(&[b"MULTI"], err(b"ERR MULTI calls can not be nested")),
             x(&[b"SET", b"{ns}b", b"1"], QUEUED),
-            x(&[b"EXEC"], E::Arr(&[OK])),
+            k(&[b"EXEC"], err(EXECABORT)),
+            x(&[b"GET", b"{ns}b"], NIL),
         ],
     ),
     Case::new(
