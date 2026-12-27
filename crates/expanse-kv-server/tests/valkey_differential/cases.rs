@@ -253,9 +253,15 @@ const BIT_OFFSET: &[u8] = b"ERR bit offset is not an integer or out of range";
 const BIT_VALUE: &[u8] = b"ERR bit is not an integer or out of range";
 const UNKNOWN: &[u8] = b"ERR unknown command";
 const EXECABORT: &[u8] = b"EXECABORT Transaction discarded because of previous errors.";
+const EXECABORT_ARITY: &[u8] =
+    b"EXECABORT Transaction discarded because of: wrong number of arguments for 'exec' command";
 const WRONGPASS: &[u8] = b"WRONGPASS invalid password";
 const NOAUTH: &[u8] = b"NOAUTH";
 const INVALID_EXPIRE: &[u8] = b"ERR invalid expire time in 'set' command";
+/// The command name that follows varies.
+const INVALID_EXPIRE_ANY: &[u8] = b"ERR invalid expire time in '";
+const I64_MAX: &[u8] = b"9223372036854775807";
+const I64_MIN: &[u8] = b"-9223372036854775808";
 const INVALID_CURSOR: &[u8] = b"ERR invalid cursor";
 const NOPROTO: &[u8] = b"NOPROTO";
 const HELLO_NOT_INT: &[u8] = b"ERR Protocol version is not an integer or out of range";
@@ -850,6 +856,49 @@ pub const CASES: &[Case] = &[
             k(&[b"PEXPIRE", b"{ns}k", b"1.5"], err(NOT_INT)),
             k(&[b"TTL"], err(ARITY)),
             k(&[b"EXPIRE", b"{ns}k"], err(ARITY)),
+        ],
+    ),
+    Case::new(
+        "expire_deadline_overflow",
+        "docs/PRD.md §4.2 Expiry range: a deadline that does not fit a signed \
+         64-bit millisecond timestamp is an error and changes nothing.",
+        &[
+            x(&[b"SET", b"{ns}k", b"v"], OK),
+            k(&[b"EXPIRE", b"{ns}k", I64_MAX], err(INVALID_EXPIRE_ANY)),
+            k(
+                &[b"EXPIRE", b"{ns}k", b"9223372036854775"],
+                err(INVALID_EXPIRE_ANY),
+            ),
+            k(&[b"EXPIRE", b"{ns}k", I64_MIN], err(INVALID_EXPIRE_ANY)),
+            k(&[b"PEXPIRE", b"{ns}k", I64_MAX], err(INVALID_EXPIRE_ANY)),
+            k(&[b"EXPIREAT", b"{ns}k", I64_MAX], err(INVALID_EXPIRE_ANY)),
+            k(
+                &[b"EXPIREAT", b"{ns}k", b"9223372036854776"],
+                err(INVALID_EXPIRE_ANY),
+            ),
+            k(
+                &[b"EXPIRE", b"{ns}missing", I64_MAX],
+                err(INVALID_EXPIRE_ANY),
+            ),
+            k(
+                &[b"SET", b"{ns}k", b"w", b"EX", I64_MAX],
+                err(INVALID_EXPIRE),
+            ),
+            k(
+                &[b"SET", b"{ns}k", b"w", b"PX", I64_MAX],
+                err(INVALID_EXPIRE),
+            ),
+            k(
+                &[b"SET", b"{ns}k", b"w", b"EXAT", I64_MAX],
+                err(INVALID_EXPIRE),
+            ),
+            x(&[b"GET", b"{ns}k"], bulk(b"v")),
+            x(&[b"TTL", b"{ns}k"], int(-1)),
+            x(&[b"EXPIREAT", b"{ns}k", b"9223372036854775"], int(1)),
+            x(&[b"PEXPIREAT", b"{ns}k", I64_MAX], int(1)),
+            x(&[b"SET", b"{ns}k", b"w", b"PXAT", I64_MAX], OK),
+            x(&[b"PEXPIRE", b"{ns}k", I64_MIN], int(1)),
+            x(&[b"EXISTS", b"{ns}k"], int(0)),
         ],
     ),
     Case::new(
@@ -1604,6 +1653,31 @@ pub const CASES: &[Case] = &[
             x(&[b"SET", b"{ns}b", b"1"], QUEUED),
             k(&[b"EXEC"], err(EXECABORT)),
             x(&[b"GET", b"{ns}b"], NIL),
+        ],
+    ),
+    Case::new(
+        "multi_control_arity",
+        "docs/PRD.md §4.2 MULTI queue-time errors: MULTI, DISCARD and EXEC take \
+         no arguments. MULTI and DISCARD with one abort the open transaction \
+         without ending it; EXEC with one ends it.",
+        &[
+            k(&[b"MULTI", b"x"], err(ARITY)),
+            k(&[b"DISCARD", b"x"], err(ARITY)),
+            k(&[b"EXEC", b"x"], err(EXECABORT_ARITY)),
+            x(&[b"SET", b"{ns}a", b"0"], OK),
+            x(&[b"MULTI"], OK),
+            x(&[b"SET", b"{ns}a", b"1"], QUEUED),
+            k(&[b"DISCARD", b"x"], err(ARITY)),
+            x(&[b"SET", b"{ns}a", b"2"], QUEUED),
+            k(&[b"EXEC"], err(EXECABORT)),
+            x(&[b"MULTI"], OK),
+            k(&[b"MULTI", b"x"], err(ARITY)),
+            k(&[b"EXEC"], err(EXECABORT)),
+            x(&[b"MULTI"], OK),
+            x(&[b"SET", b"{ns}a", b"3"], QUEUED),
+            k(&[b"EXEC", b"x"], err(EXECABORT_ARITY)),
+            k(&[b"EXEC"], err(b"ERR EXEC without MULTI")),
+            x(&[b"GET", b"{ns}a"], bulk(b"0")),
         ],
     ),
     Case::new(
