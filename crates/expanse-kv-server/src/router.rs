@@ -1842,6 +1842,25 @@ impl ServerState {
         }
 
         // Transaction control
+        if args.len() != 1 && matches!(cmd, b"MULTI" | b"DISCARD" | b"EXEC") {
+            if cmd == b"EXEC" {
+                // A malformed `EXEC` still ends the transaction.
+                conn.in_multi = false;
+                conn.multi_dirty = false;
+                conn.queued.clear();
+                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+                encode_simple_error(
+                    b"EXECABORT Transaction discarded because of: \
+                      wrong number of arguments for 'exec' command",
+                    out,
+                );
+            } else {
+                conn.multi_dirty = conn.in_multi;
+                let lower = String::from_utf8_lossy(cmd).to_ascii_lowercase();
+                self.err_arity(&lower, out);
+            }
+            return;
+        }
         match cmd {
             b"MULTI" => {
                 if conn.in_multi {
@@ -3288,72 +3307,25 @@ impl ServerState {
                     encode_simple_string(name, out);
                 }
             }
-            b"EXPIRE" => {
+            b"EXPIRE" | b"PEXPIRE" | b"EXPIREAT" | b"PEXPIREAT" => {
+                let (name, unit) = match cmd {
+                    b"EXPIRE" => ("expire", TtlUnit::Ex),
+                    b"PEXPIRE" => ("pexpire", TtlUnit::Px),
+                    b"EXPIREAT" => ("expireat", TtlUnit::ExAt),
+                    _ => ("pexpireat", TtlUnit::PxAt),
+                };
                 if args.len() != 3 {
-                    self.err_arity("expire", out);
-                } else if let Some(secs) = parse_i64(args[2]) {
-                    let target = if secs <= 0 {
-                        0
+                    self.err_arity(name, out);
+                } else if let Some(n) = parse_i64(args[2]) {
+                    if let Some(target) = unit.deadline_ms(n, self.engine.now_ms(), log_aof) {
+                        let ok = self.engine.pexpire_at(args[1], target);
+                        if ok {
+                            mutated = true;
+                        }
+                        encode_integer(i64::from(ok), out);
                     } else {
-                        self.engine
-                            .now_ms()
-                            .saturating_add((secs as u64).saturating_mul(1000))
-                    };
-                    let ok = self.engine.pexpire_at(args[1], target);
-                    if ok {
-                        mutated = true;
+                        self.err_invalid_expire(name, out);
                     }
-                    encode_integer(i64::from(ok), out);
-                } else {
-                    self.err_engine(EngineError::NotAnInteger, out);
-                }
-            }
-            b"PEXPIRE" => {
-                if args.len() != 3 {
-                    self.err_arity("pexpire", out);
-                } else if let Some(ms) = parse_i64(args[2]) {
-                    let target = if ms <= 0 {
-                        0
-                    } else {
-                        self.engine.now_ms().saturating_add(ms as u64)
-                    };
-                    let ok = self.engine.pexpire_at(args[1], target);
-                    if ok {
-                        mutated = true;
-                    }
-                    encode_integer(i64::from(ok), out);
-                } else {
-                    self.err_engine(EngineError::NotAnInteger, out);
-                }
-            }
-            b"EXPIREAT" => {
-                if args.len() != 3 {
-                    self.err_arity("expireat", out);
-                } else if let Some(ts) = parse_i64(args[2]) {
-                    let target = if ts <= 0 {
-                        0
-                    } else {
-                        (ts as u64).saturating_mul(1000)
-                    };
-                    let ok = self.engine.pexpire_at(args[1], target);
-                    if ok {
-                        mutated = true;
-                    }
-                    encode_integer(i64::from(ok), out);
-                } else {
-                    self.err_engine(EngineError::NotAnInteger, out);
-                }
-            }
-            b"PEXPIREAT" => {
-                if args.len() != 3 {
-                    self.err_arity("pexpireat", out);
-                } else if let Some(ts) = parse_i64(args[2]) {
-                    let target = if ts <= 0 { 0 } else { ts as u64 };
-                    let ok = self.engine.pexpire_at(args[1], target);
-                    if ok {
-                        mutated = true;
-                    }
-                    encode_integer(i64::from(ok), out);
                 } else {
                     self.err_engine(EngineError::NotAnInteger, out);
                 }
@@ -3878,11 +3850,11 @@ impl ServerState {
         let mut opts = SetOptions::default();
         // Repeating one TTL flag is allowed and the last value wins, so the value
         // is validated only once every option is parsed (`docs/PRD.md` §4.2).
-        let mut ttl: Option<(SetTtlFlag, &[u8])> = None;
+        let mut ttl: Option<(TtlUnit, &[u8])> = None;
         let mut i = 3usize;
         while i < args.len() {
             let flag = ascii_upper(args[i]);
-            if let Some(ttl_flag) = SetTtlFlag::parse(&flag) {
+            if let Some(ttl_flag) = TtlUnit::parse(&flag) {
                 let conflicts = opts.keep_ttl || ttl.is_some_and(|(prev, _)| prev != ttl_flag);
                 i += 1;
                 let Some(&raw) = args.get(i).filter(|_| !(strict_validation && conflicts)) else {
@@ -3913,12 +3885,12 @@ impl ServerState {
                 self.err_syntax(out);
                 return SetOutcome::NoOp;
             };
-            if n <= 0 && (strict_validation || ttl_flag.is_relative()) {
-                self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
-                encode_simple_error(b"ERR invalid expire time in 'set' command", out);
+            let deadline = ttl_flag.deadline_ms(n, self.engine.now_ms(), strict_validation);
+            if deadline.is_none() || n <= 0 && (strict_validation || ttl_flag.is_relative()) {
+                self.err_invalid_expire("set", out);
                 return SetOutcome::NoOp;
             }
-            opts.expiry_ms = Some(ttl_flag.deadline_ms(n, self.engine.now_ms()));
+            opts.expiry_ms = deadline;
         }
 
         match self.engine.set_with_reader(reader, args[1], args[2], opts) {
@@ -4313,6 +4285,12 @@ impl ServerState {
     fn err_arity(&self, cmd: &str, out: &mut Vec<u8>) {
         self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
         let msg = format!("ERR wrong number of arguments for '{cmd}' command");
+        encode_simple_error(msg.as_bytes(), out);
+    }
+
+    fn err_invalid_expire(&self, cmd: &str, out: &mut Vec<u8>) {
+        self.metrics.errors_total.fetch_add(1, Ordering::Relaxed);
+        let msg = format!("ERR invalid expire time in '{cmd}' command");
         encode_simple_error(msg.as_bytes(), out);
     }
 
@@ -4717,17 +4695,18 @@ fn parse_lex_bound(raw: &[u8]) -> Option<LexBound<'_>> {
     }
 }
 
-/// A `SET` option that carries an expiry value.
+/// Unit and base of an expiry value, named after the `SET` options. The
+/// `EXPIRE` command family uses the same four.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum SetTtlFlag {
+enum TtlUnit {
     Ex,
     Px,
     ExAt,
     PxAt,
 }
 
-impl SetTtlFlag {
-    /// Recognizes an already upper-cased option name.
+impl TtlUnit {
+    /// Recognizes an already upper-cased `SET` option name.
     fn parse(upper: &[u8]) -> Option<Self> {
         match upper {
             b"EX" => Some(Self::Ex),
@@ -4743,19 +4722,26 @@ impl SetTtlFlag {
     }
 
     /// Absolute deadline in Unix milliseconds; `0` (already expired) for a
-    /// non-positive value. Capped at `i64::MAX`, the largest value that parses
-    /// back when the AOF is replayed.
-    fn deadline_ms(self, value: i64, now_ms: u64) -> u64 {
-        let Some(n) = u64::try_from(value).ok().filter(|&n| n > 0) else {
-            return 0;
+    /// non-positive value.
+    ///
+    /// A deadline outside the `i64` range is `None` when `strict` (a live
+    /// command, which is rejected). Otherwise it is clamped, so that a log
+    /// written before such values were rejected still replays.
+    fn deadline_ms(self, value: i64, now_ms: u64, strict: bool) -> Option<u64> {
+        let now = i64::try_from(now_ms).unwrap_or(i64::MAX);
+        let exact = match self {
+            Self::Ex => value.checked_mul(1000).and_then(|ms| ms.checked_add(now)),
+            Self::Px => value.checked_add(now),
+            Self::ExAt => value.checked_mul(1000),
+            Self::PxAt => Some(value),
         };
-        let deadline = match self {
-            Self::Ex => now_ms.saturating_add(n.saturating_mul(1000)),
-            Self::Px => now_ms.saturating_add(n),
-            Self::ExAt => n.saturating_mul(1000),
-            Self::PxAt => n,
-        };
-        deadline.min(i64::MAX as u64)
+        if strict && exact.is_none() {
+            return None;
+        }
+        if value <= 0 {
+            return Some(0);
+        }
+        Some(exact.map_or(i64::MAX as u64, |ms| ms.unsigned_abs()))
     }
 }
 
@@ -4769,26 +4755,13 @@ fn rewrite_relative_ttl_for_aof(args: &[&[u8]], now_ms: u64) -> Option<Vec<Vec<u
     let mut cmd_buf = [0u8; 24];
     let cmd = uppercase_stack(args[0], &mut cmd_buf);
     match cmd {
-        b"EXPIRE" if args.len() == 3 => {
-            let secs = parse_i64(args[2])?;
-            let abs_ms = if secs <= 0 {
-                0
+        b"EXPIRE" | b"PEXPIRE" if args.len() == 3 => {
+            let unit = if cmd == b"EXPIRE" {
+                TtlUnit::Ex
             } else {
-                now_ms.saturating_add((secs as u64).saturating_mul(1000))
+                TtlUnit::Px
             };
-            Some(vec![
-                b"PEXPIREAT".to_vec(),
-                args[1].to_vec(),
-                abs_ms.to_string().into_bytes(),
-            ])
-        }
-        b"PEXPIRE" if args.len() == 3 => {
-            let ms = parse_i64(args[2])?;
-            let abs_ms = if ms <= 0 {
-                0
-            } else {
-                now_ms.saturating_add(ms as u64)
-            };
+            let abs_ms = unit.deadline_ms(parse_i64(args[2])?, now_ms, false)?;
             Some(vec![
                 b"PEXPIREAT".to_vec(),
                 args[1].to_vec(),
@@ -4799,10 +4772,10 @@ fn rewrite_relative_ttl_for_aof(args: &[&[u8]], now_ms: u64) -> Option<Vec<Vec<u
             // Only the last TTL flag took effect. Superseded ones are dropped
             // because their values were never validated and may not replay.
             let mut out: Vec<Vec<u8>> = args[..3].iter().map(|a| a.to_vec()).collect();
-            let mut ttl: Option<(SetTtlFlag, &[u8])> = None;
+            let mut ttl: Option<(TtlUnit, &[u8])> = None;
             let mut i = 3usize;
             while i < args.len() {
-                if let Some(ttl_flag) = SetTtlFlag::parse(&ascii_upper(args[i])) {
+                if let Some(ttl_flag) = TtlUnit::parse(&ascii_upper(args[i])) {
                     i += 1;
                     ttl = Some((ttl_flag, args.get(i)?));
                 } else {
@@ -4811,7 +4784,7 @@ fn rewrite_relative_ttl_for_aof(args: &[&[u8]], now_ms: u64) -> Option<Vec<Vec<u
                 i += 1;
             }
             let (ttl_flag, raw) = ttl?;
-            let abs_ms = ttl_flag.deadline_ms(parse_i64(raw)?, now_ms);
+            let abs_ms = ttl_flag.deadline_ms(parse_i64(raw)?, now_ms, false)?;
             out.push(b"PXAT".to_vec());
             out.push(abs_ms.to_string().into_bytes());
             Some(out)
@@ -6335,8 +6308,8 @@ mod tests {
                 1_000_000_000..=i64::MAX,
             ),
             (
-                b"huge",
-                &[b"EX", b"9223372036854775807"],
+                b"max",
+                &[b"PXAT", b"9223372036854775807"],
                 1_000_000_000..=i64::MAX,
             ),
             (b"keep", &[b"KEEPTTL", b"KEEPTTL"], -1..=-1),
@@ -6344,6 +6317,9 @@ mod tests {
         let rejected: &[&[&[u8]]] = &[
             &[b"EX", b"100", b"EX", b"0"],
             &[b"EX", b"100", b"EX", b"abc"],
+            &[b"EX", b"9223372036854775807"],
+            &[b"PX", b"9223372036854775807"],
+            &[b"EXAT", b"9223372036854775807"],
             &[b"EX", b"100", b"EX"],
             &[b"EX", b"10", b"EX", b"10", b"PX", b"10"],
             &[b"EX", b"10", b"EX", b"10", b"KEEPTTL"],
@@ -6379,6 +6355,105 @@ mod tests {
         check_ttls(&replayed);
         drop(replayed);
         std::fs::remove_file(&aof_path).unwrap();
+    }
+
+    #[test]
+    fn expire_deadline_overflow_is_rejected_and_keeps_the_key() {
+        const MAX: &[u8] = b"9223372036854775807";
+        const MIN: &[u8] = b"-9223372036854775808";
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let mut conn = ConnState::new(true);
+        for (cmd, value) in [
+            (b"EXPIRE".as_slice(), MAX),
+            (b"EXPIRE", b"9223372036854775"), // fits only without the current time
+            (b"EXPIRE", MIN),
+            (b"PEXPIRE", MAX),
+            (b"EXPIREAT", MAX),
+            (b"EXPIREAT", b"9223372036854776"),
+            (b"EXPIREAT", MIN),
+        ] {
+            exec_cmd(&state, &mut conn, &[b"SET", b"k", b"v"]);
+            let reply = exec_cmd(&state, &mut conn, &[cmd, b"k", value]);
+            let name = String::from_utf8_lossy(cmd).to_ascii_lowercase();
+            assert_eq!(
+                String::from_utf8(reply).unwrap(),
+                format!("-ERR invalid expire time in '{name}' command\r\n")
+            );
+            assert_eq!(
+                state.engine.pttl(b"k"),
+                -1,
+                "{name} must not change the key"
+            );
+        }
+        for (cmd, value) in [
+            (b"EXPIRE".as_slice(), b"9000000000000000".as_slice()),
+            (b"PEXPIRE", b"9000000000000000000"),
+            (b"EXPIREAT", b"9223372036854775"),
+            (b"PEXPIREAT", MAX),
+        ] {
+            assert_eq!(exec_cmd(&state, &mut conn, &[cmd, b"k", value]), b":1\r\n");
+            assert!(state.engine.pttl(b"k") > 1_000_000_000_000_000);
+        }
+        // Negative milliseconds never overflow, so the key is deleted.
+        assert_eq!(
+            exec_cmd(&state, &mut conn, &[b"PEXPIRE", b"k", MIN]),
+            b":1\r\n"
+        );
+        assert_eq!(state.engine.get(b"k").unwrap(), None);
+    }
+
+    #[test]
+    fn legacy_aof_with_overflowing_deadlines_replays() {
+        const MAX: &[u8] = b"9223372036854775807";
+        let aof_path = std::env::temp_dir().join(format!(
+            "expanse-kv-legacy-huge-ttl-{}.aof",
+            std::process::id()
+        ));
+        let mut raw = Vec::new();
+        encode_aof_command(&[b"SET", b"a", b"v"], &mut raw);
+        encode_aof_command(&[b"EXPIREAT", b"a", MAX], &mut raw);
+        encode_aof_command(&[b"SET", b"b", b"v", b"EXAT", MAX], &mut raw);
+        std::fs::write(&aof_path, &raw).unwrap();
+        let state = ServerState::from_config(&ServerConfig {
+            aof_path: Some(aof_path.clone()),
+            ..ServerConfig::default()
+        })
+        .expect("deadlines accepted by earlier versions must still replay");
+        for key in [b"a", b"b"] {
+            assert!(state.engine.pttl(key) > 1_000_000_000_000_000);
+        }
+        drop(state);
+        std::fs::remove_file(&aof_path).unwrap();
+    }
+
+    #[test]
+    fn transaction_commands_reject_extra_arguments() {
+        const EXEC_ARITY: &[u8] = b"-EXECABORT Transaction discarded because of: \
+                                    wrong number of arguments for 'exec' command\r\n";
+        let state = ServerState::from_config(&ServerConfig::default()).unwrap();
+        let mut conn = ConnState::new(true);
+        let mut run = |args: &[&[u8]]| exec_cmd(&state, &mut conn, args);
+
+        // Outside a transaction, nothing is started.
+        assert!(run(&[b"MULTI", b"x"]).starts_with(b"-ERR wrong number of arguments"));
+        assert!(run(&[b"DISCARD", b"x"]).starts_with(b"-ERR wrong number of arguments"));
+        assert_eq!(run(&[b"EXEC", b"x"]), EXEC_ARITY);
+        assert_eq!(run(&[b"SET", b"k", b"0"]), b"+OK\r\n");
+
+        // `MULTI x` and `DISCARD x` leave it open and abort its `EXEC`.
+        for cmd in [b"MULTI".as_slice(), b"DISCARD"] {
+            run(&[b"MULTI"]);
+            run(&[b"SET", b"k", b"1"]);
+            assert!(run(&[cmd, b"x"]).starts_with(b"-ERR wrong number of arguments"));
+            assert_eq!(run(&[b"PING"]), b"+QUEUED\r\n");
+            assert!(run(&[b"EXEC"]).starts_with(b"-EXECABORT "));
+        }
+        // `EXEC x` ends it.
+        run(&[b"MULTI"]);
+        run(&[b"SET", b"k", b"1"]);
+        assert_eq!(run(&[b"EXEC", b"x"]), EXEC_ARITY);
+        assert!(run(&[b"EXEC"]).starts_with(b"-ERR EXEC without MULTI"));
+        assert_eq!(run(&[b"GET", b"k"]), b"$1\r\n0\r\n");
     }
 
     #[test]
