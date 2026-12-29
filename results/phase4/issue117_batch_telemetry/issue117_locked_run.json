@@ -1,0 +1,1046 @@
+{
+  "status": "COMPLETE",
+  "errors": [],
+  "host_snapshots": {
+    "ok": true,
+    "count": 75,
+    "dirty_count": 0,
+    "phases_seen": [
+      "mid",
+      "post",
+      "pre"
+    ],
+    "missing_phases": [],
+    "max_loadavg_1m": 6.97,
+    "violations": []
+  },
+  "timed_reanchor": {
+    "cells": {
+      "evict_nopressure_p16_everysec": {
+        "status": "OK",
+        "main_null_over_main": {
+          "blocks": 4,
+          "df": 3,
+          "point": 0.9913826935782872,
+          "sd": 0.017747402987801485,
+          "ci95": [
+            0.9631426150448273,
+            1.019622772111747
+          ],
+          "block_ratios": [
+            1.0068086401222762,
+            0.9825963947280231,
+            0.9706314383010786,
+            1.005494301161771
+          ]
+        },
+        "main_over_parent": {
+          "blocks": 4,
+          "df": 3,
+          "point": 0.8935220366485188,
+          "sd": 0.009272562396729524,
+          "ci95": [
+            0.878767320678524,
+            0.9082767526185136
+          ],
+          "block_ratios": [
+            0.884900593403306,
+            0.9029374971995587,
+            0.8862458628048234,
+            0.9000041931863876
+          ]
+        },
+        "main_client_p99_us_mean": 1287.1924999999999,
+        "parent_client_p99_us_mean": 1152.0575
+      },
+      "evict_p16_no": {
+        "status": "OK",
+        "main_null_over_main": {
+          "blocks": 4,
+          "df": 3,
+          "point": 1.009222218821894,
+          "sd": 0.00862871784507249,
+          "ci95": [
+            0.9954920032091983,
+            1.0229524344345897
+          ],
+          "block_ratios": [
+            1.016240676363445,
+            1.0021617972677197,
+            1.0171253051054667,
+            1.0013610965509445
+          ]
+        },
+        "main_over_parent": {
+          "blocks": 4,
+          "df": 3,
+          "point": 0.7011973017622878,
+          "sd": 0.004065107491371011,
+          "ci95": [
+            0.6947288086040393,
+            0.7076657949205363
+          ],
+          "block_ratios": [
+            0.6954331351306292,
+            0.7012551103093586,
+            0.7038700969516584,
+            0.7042308646575051
+          ]
+        },
+        "main_client_p99_us_mean": 8754.8625,
+        "parent_client_p99_us_mean": 3432.6575000000003
+      },
+      "evict_p16_everysec": {
+        "status": "OK",
+        "main_null_over_main": {
+          "blocks": 4,
+          "df": 3,
+          "point": 0.998978723979204,
+          "sd": 0.007775621830747886,
+          "ci95": [
+            0.9866059744959284,
+            1.0113514734624796
+          ],
+          "block_ratios": [
+            1.0029707417772917,
+            1.0025190069703973,
+            0.9873213348599928,
+            1.003103812309134
+          ]
+        },
+        "main_over_parent": {
+          "blocks": 4,
+          "df": 3,
+          "point": 0.7117715062969051,
+          "sd": 0.0046885744382162186,
+          "ci95": [
+            0.7043109380979294,
+            0.7192320744958808
+          ],
+          "block_ratios": [
+            0.7056867028010764,
+            0.7150716948427748,
+            0.7158241777091287,
+            0.7105034498346406
+          ]
+        },
+        "main_client_p99_us_mean": 8871.42,
+        "parent_client_p99_us_mean": 3466.3575
+      },
+      "evict_p1_no": {
+        "status": "OK",
+        "main_null_over_main": {
+          "blocks": 4,
+          "df": 3,
+          "point": 0.9997285535646994,
+          "sd": 0.00808135348313989,
+          "ci95": [
+            0.986869316797642,
+            1.0125877903317566
+          ],
+          "block_ratios": [
+            0.9904246570300798,
+            1.0099074870108762,
+            0.9976526211301788,
+            1.0009294490876628
+          ]
+        },
+        "main_over_parent": {
+          "blocks": 4,
+          "df": 3,
+          "point": 0.734081426600674,
+          "sd": 0.0041902499455872405,
+          "ci95": [
+            0.7274138038718981,
+            0.7407490493294498
+          ],
+          "block_ratios": [
+            0.7394217748772901,
+            0.7308938372234345,
+            0.7354213824574581,
+            0.730588711844513
+          ]
+        },
+        "main_client_p99_us_mean": 5311.1175,
+        "parent_client_p99_us_mean": 322.27250000000004
+      },
+      "evict_p1_everysec": {
+        "status": "OK",
+        "main_null_over_main": {
+          "blocks": 4,
+          "df": 3,
+          "point": 1.0052264011187977,
+          "sd": 0.0010650925910599348,
+          "ci95": [
+            1.0035316011281956,
+            1.0069212011093998
+          ],
+          "block_ratios": [
+            1.0042559456483953,
+            1.0043870773623815,
+            1.0058869875705811,
+            1.0063755938938332
+          ]
+        },
+        "main_over_parent": {
+          "blocks": 4,
+          "df": 3,
+          "point": 0.7400886629336713,
+          "sd": 0.0062982015467500894,
+          "ci95": [
+            0.730066818812476,
+            0.7501105070548665
+          ],
+          "block_ratios": [
+            0.747074168071976,
+            0.7417972577378961,
+            0.731901576307451,
+            0.739581649617362
+          ]
+        },
+        "main_client_p99_us_mean": 5338.1375,
+        "parent_client_p99_us_mean": 326.1675
+      }
+    },
+    "invalid_null_cells": []
+  },
+  "observer_effect": {
+    "cell": "evict_nopressure_p16_everysec",
+    "main_qps_mean": 467959.8267684756,
+    "main_diag_qps_mean": 446355.22343378456,
+    "qps_ratio_diag_over_main": 0.9538323546192353,
+    "observer_overhead_disclosure_required": false,
+    "main_p99_us_mean": 1289.99,
+    "main_diag_p99_us_mean": 1320.71,
+    "p99_ratio_diag_over_main": 1.0238141380940937,
+    "note": "descriptive observer-effect check (identical RUSTFLAGS); non-gating observer_overhead_disclosure_required flags qps_ratio < 0.95"
+  },
+  "cells": {
+    "evict_nopressure_p16_everysec": {
+      "n_batches": 1124928,
+      "n_p99_target": 11250,
+      "n_p99": 11251,
+      "p50_duration_ns": 263781,
+      "p99_threshold_ns": 403632,
+      "reconciliation": {
+        "server_p99_us": 403.632,
+        "sibling_worker_batch_p99_us": 403.632,
+        "client_batch_p99_us": 1287.1924999999999,
+        "client_minus_server_p99_us": 883.5604999999998
+      },
+      "p99_slow_path_share": {
+        "k": 0,
+        "n": 11251,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          0.00034131612024472193
+        ]
+      },
+      "all_slow_path_share": {
+        "k": 0,
+        "n": 1124928,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          3.4148369519992344e-06
+        ]
+      },
+      "p99_slow_path_overlap_share": {
+        "k": 0,
+        "n": 11251,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          0.00034131612024472193
+        ]
+      },
+      "all_slow_path_overlap_share": {
+        "k": 0,
+        "n": 1124928,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          3.4148369519992344e-06
+        ]
+      },
+      "p99_slow_path_overlap_with_wait_share": {
+        "k": 0,
+        "n": 11251,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          0.00034131612024472193
+        ]
+      },
+      "all_slow_path_overlap_with_wait_share": {
+        "k": 0,
+        "n": 1124928,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          3.4148369519992344e-06
+        ]
+      },
+      "p99_concurrent_evict_share": {
+        "k": 0,
+        "n": 11251,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          0.00034131612024472193
+        ]
+      },
+      "all_concurrent_evict_share": {
+        "k": 0,
+        "n": 1124928,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          3.4148369519992344e-06
+        ]
+      },
+      "p99_skipped_ticket_share": {
+        "k": 0,
+        "n": 11251,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          0.00034131612024472193
+        ]
+      },
+      "all_skipped_ticket_share": {
+        "k": 0,
+        "n": 1124928,
+        "point": 0.0,
+        "ci95": [
+          0.0,
+          3.4148369519992344e-06
+        ]
+      },
+      "p99_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.0,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.0011043710602368709,
+          "median_share": 0.0011110822177201065
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.09421042217558788,
+          "median_share": 0.06660963813739453
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.14671115764939505,
+          "median_share": 0.14260927203961477
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.4941998583690277,
+          "median_share": 0.547327908666223
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.03166400884658096,
+          "median_share": 0.00016760003926629492
+        }
+      },
+      "all_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.0,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.001892054127253355,
+          "median_share": 0.0018428862670418988
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.06146179515144876,
+          "median_share": 0.05016421832370695
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.19898640024620579,
+          "median_share": 0.19362964190577314
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.4333743966078019,
+          "median_share": 0.43412156509214694
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.004921377831803373,
+          "median_share": 0.00027584209419317913
+        }
+      },
+      "h2a_verdict": null,
+      "h2b_verdict": null,
+      "load_stats": {
+        "written_records": 1125713,
+        "dropped_records": 0,
+        "filtered_zero_cmd_batches": 0,
+        "filtered_outside_window_batches": 785
+      }
+    },
+    "evict_p16_no": {
+      "n_batches": 168672,
+      "n_p99_target": 1687,
+      "n_p99": 1687,
+      "p50_duration_ns": 774193,
+      "p99_threshold_ns": 5966541,
+      "reconciliation": {
+        "server_p99_us": 5966.541,
+        "sibling_worker_batch_p99_us": 5966.541,
+        "client_batch_p99_us": 8754.8625,
+        "client_minus_server_p99_us": 2788.321499999999
+      },
+      "p99_slow_path_share": {
+        "k": 656,
+        "n": 1687,
+        "point": 0.3888559573206876,
+        "ci95": [
+          0.3658710183247331,
+          0.41234591736505655
+        ]
+      },
+      "all_slow_path_share": {
+        "k": 3495,
+        "n": 168672,
+        "point": 0.020720688673875925,
+        "ci95": [
+          0.020051722719440473,
+          0.02141148504246134
+        ]
+      },
+      "p99_slow_path_overlap_share": {
+        "k": 1687,
+        "n": 1687,
+        "point": 1.0,
+        "ci95": [
+          0.9977280786435333,
+          1.0
+        ]
+      },
+      "all_slow_path_overlap_share": {
+        "k": 49545,
+        "n": 168672,
+        "point": 0.29373577120091066,
+        "ci95": [
+          0.29156684337327865,
+          0.29591409403774216
+        ]
+      },
+      "p99_slow_path_overlap_with_wait_share": {
+        "k": 1157,
+        "n": 1687,
+        "point": 0.6858328393598103,
+        "ci95": [
+          0.6632814661843988,
+          0.707539817342273
+        ]
+      },
+      "all_slow_path_overlap_with_wait_share": {
+        "k": 19299,
+        "n": 168672,
+        "point": 0.11441733067729083,
+        "ci95": [
+          0.11290700152050513,
+          0.11594522251446236
+        ]
+      },
+      "p99_concurrent_evict_share": {
+        "k": 1687,
+        "n": 1687,
+        "point": 1.0,
+        "ci95": [
+          0.9977280786435333,
+          1.0
+        ]
+      },
+      "all_concurrent_evict_share": {
+        "k": 130346,
+        "n": 168672,
+        "point": 0.7727779358755454,
+        "ci95": [
+          0.7707719706006417,
+          0.7747714765471534
+        ]
+      },
+      "p99_skipped_ticket_share": {
+        "k": 1687,
+        "n": 1687,
+        "point": 1.0,
+        "ci95": [
+          0.9977280786435333,
+          1.0
+        ]
+      },
+      "all_skipped_ticket_share": {
+        "k": 130404,
+        "n": 168672,
+        "point": 0.7731217985202049,
+        "ci95": [
+          0.7711168945700413,
+          0.7751142622046734
+        ]
+      },
+      "p99_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.024417868329862678,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.5584876487734486,
+          "median_share": 0.8376249691596885
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.005486536336959892,
+          "median_share": 0.0047650067454523114
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.007896057611035378,
+          "median_share": 0.007533002801408817
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.041106357095745234,
+          "median_share": 0.040924747190340484
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.0004410838534119192,
+          "median_share": 1.1647969733915444e-05
+        }
+      },
+      "all_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.0014948551327140592,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.06411083394403079,
+          "median_share": 0.0019128224217146664
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.03530140233714484,
+          "median_share": 0.025551291873502812
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.05545775480579016,
+          "median_share": 0.051896120768243015
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.25783997027278416,
+          "median_share": 0.2714901761457984
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.0016394044777983602,
+          "median_share": 9.886945136434888e-05
+        }
+      },
+      "h2a_verdict": "CONSISTENT_WITH_H2A",
+      "h2b_verdict": "CONSISTENT_WITH_H2B",
+      "load_stats": {
+        "written_records": 169457,
+        "dropped_records": 0,
+        "filtered_zero_cmd_batches": 0,
+        "filtered_outside_window_batches": 785
+      }
+    },
+    "evict_p16_everysec": {
+      "n_batches": 168672,
+      "n_p99_target": 1687,
+      "n_p99": 1687,
+      "p50_duration_ns": 782232,
+      "p99_threshold_ns": 6075351,
+      "reconciliation": {
+        "server_p99_us": 6075.351,
+        "sibling_worker_batch_p99_us": 6075.351,
+        "client_batch_p99_us": 8871.42,
+        "client_minus_server_p99_us": 2796.0690000000004
+      },
+      "p99_slow_path_share": {
+        "k": 604,
+        "n": 1687,
+        "point": 0.35803200948429165,
+        "ci95": [
+          0.33550079716632014,
+          0.3812083020214379
+        ]
+      },
+      "all_slow_path_share": {
+        "k": 3559,
+        "n": 168672,
+        "point": 0.021100123316258775,
+        "ci95": [
+          0.02042508663233388,
+          0.021796973131686145
+        ]
+      },
+      "p99_slow_path_overlap_share": {
+        "k": 1581,
+        "n": 1687,
+        "point": 0.9371665678719621,
+        "ci95": [
+          0.924564335657494,
+          0.9477823839626671
+        ]
+      },
+      "all_slow_path_overlap_share": {
+        "k": 50309,
+        "n": 168672,
+        "point": 0.2982652722443559,
+        "ci95": [
+          0.2960865815485316,
+          0.3004531516377753
+        ]
+      },
+      "p99_slow_path_overlap_with_wait_share": {
+        "k": 1096,
+        "n": 1687,
+        "point": 0.6496739774748074,
+        "ci95": [
+          0.6265919048022437,
+          0.6720759551355064
+        ]
+      },
+      "all_slow_path_overlap_with_wait_share": {
+        "k": 19749,
+        "n": 168672,
+        "point": 0.11708523050654525,
+        "ci95": [
+          0.11555954924603365,
+          0.11862835292882754
+        ]
+      },
+      "p99_concurrent_evict_share": {
+        "k": 1664,
+        "n": 1687,
+        "point": 0.9863663307646711,
+        "ci95": [
+          0.9796245618783354,
+          0.9908981275431455
+        ]
+      },
+      "all_concurrent_evict_share": {
+        "k": 129705,
+        "n": 168672,
+        "point": 0.7689776607854297,
+        "ci95": [
+          0.7669600930394813,
+          0.7709829770245986
+        ]
+      },
+      "p99_skipped_ticket_share": {
+        "k": 1664,
+        "n": 1687,
+        "point": 0.9863663307646711,
+        "ci95": [
+          0.9796245618783354,
+          0.9908981275431455
+        ]
+      },
+      "all_skipped_ticket_share": {
+        "k": 129772,
+        "n": 168672,
+        "point": 0.7693748814266742,
+        "ci95": [
+          0.7673585155815826,
+          0.7713789776722145
+        ]
+      },
+      "p99_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.025096563631535142,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.5052185553941269,
+          "median_share": 0.8256628103677186
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.005305150095106412,
+          "median_share": 0.0044025027185942735
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.008134856643374362,
+          "median_share": 0.007830505253436985
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.039662734596993286,
+          "median_share": 0.04057433086943797
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.0902293581829562,
+          "median_share": 1.1510579373502185e-05
+        }
+      },
+      "all_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.0016604102620564134,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.06472260967111877,
+          "median_share": 0.0018688994324011147
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.035388374830773235,
+          "median_share": 0.02574687721916777
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.05945645463037337,
+          "median_share": 0.05591005289654046
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.26089233750934543,
+          "median_share": 0.2742915376379339
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.002520313594413002,
+          "median_share": 9.681836693428941e-05
+        }
+      },
+      "h2a_verdict": "CONSISTENT_WITH_H2A",
+      "h2b_verdict": "CONSISTENT_WITH_H2B",
+      "load_stats": {
+        "written_records": 169457,
+        "dropped_records": 0,
+        "filtered_zero_cmd_batches": 0,
+        "filtered_outside_window_batches": 785
+      }
+    },
+    "evict_p1_no": {
+      "n_batches": 2249952,
+      "n_p99_target": 22500,
+      "n_p99": 22500,
+      "p50_duration_ns": 25790,
+      "p99_threshold_ns": 213030,
+      "reconciliation": {
+        "server_p99_us": 213.03,
+        "sibling_worker_batch_p99_us": 213.03,
+        "client_batch_p99_us": 5311.1175,
+        "client_minus_server_p99_us": 5098.087500000001
+      },
+      "p99_slow_path_share": {
+        "k": 2462,
+        "n": 22500,
+        "point": 0.10942222222222223,
+        "ci95": [
+          0.10540977485115559,
+          0.11356801468926785
+        ]
+      },
+      "all_slow_path_share": {
+        "k": 2625,
+        "n": 2249952,
+        "point": 0.0011666915560865298,
+        "ci95": [
+          0.0011229298940211784,
+          0.001212156582793505
+        ]
+      },
+      "p99_slow_path_overlap_share": {
+        "k": 13634,
+        "n": 22500,
+        "point": 0.6059555555555556,
+        "ci95": [
+          0.5995531509365182,
+          0.6123217864480552
+        ]
+      },
+      "all_slow_path_overlap_share": {
+        "k": 94941,
+        "n": 2249952,
+        "point": 0.04219690020053761,
+        "ci95": [
+          0.041934993118812776,
+          0.04246037054117042
+        ]
+      },
+      "p99_slow_path_overlap_with_wait_share": {
+        "k": 11668,
+        "n": 22500,
+        "point": 0.5185777777777778,
+        "ci95": [
+          0.5120464609347355,
+          0.5251027520798417
+        ]
+      },
+      "all_slow_path_overlap_with_wait_share": {
+        "k": 18839,
+        "n": 2249952,
+        "point": 0.008373067514329195,
+        "ci95": [
+          0.0082548407351249,
+          0.008492973050584175
+        ]
+      },
+      "p99_concurrent_evict_share": {
+        "k": 16061,
+        "n": 22500,
+        "point": 0.7138222222222222,
+        "ci95": [
+          0.7078804348120891,
+          0.7196910097169305
+        ]
+      },
+      "all_concurrent_evict_share": {
+        "k": 873071,
+        "n": 2249952,
+        "point": 0.3880398337386753,
+        "ci95": [
+          0.3874032867819381,
+          0.3886767630054652
+        ]
+      },
+      "p99_skipped_ticket_share": {
+        "k": 16125,
+        "n": 22500,
+        "point": 0.7166666666666667,
+        "ci95": [
+          0.710742115424025,
+          0.7225172468871306
+        ]
+      },
+      "all_skipped_ticket_share": {
+        "k": 1031863,
+        "n": 2249952,
+        "point": 0.45861556157642475,
+        "ci95": [
+          0.4579645462087706,
+          0.4592667182593999
+        ]
+      },
+      "p99_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.010956705180385285,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.45330590370571,
+          "median_share": 0.0027369447988351957
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.018198401362051968,
+          "median_share": 0.0013923185383952303
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.019199668019000048,
+          "median_share": 0.0021216949299466817
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.14040854406016323,
+          "median_share": 0.013094415073156375
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.00868761276659599,
+          "median_share": 0.0013188494099991975
+        }
+      },
+      "all_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.00012420916087548724,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.009025704747544171,
+          "median_share": 0.002702128891548127
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.016767289873214537,
+          "median_share": 0.0025380710659898475
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.04139300272991458,
+          "median_share": 0.009644187627503081
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.15114776900502333,
+          "median_share": 0.0
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.08189810001507292,
+          "median_share": 0.0050933786078098476
+        }
+      },
+      "h2a_verdict": "CONSISTENT_WITH_H2A",
+      "h2b_verdict": "CONSISTENT_WITH_H2B",
+      "load_stats": {
+        "written_records": 2250737,
+        "dropped_records": 0,
+        "filtered_zero_cmd_batches": 0,
+        "filtered_outside_window_batches": 785
+      }
+    },
+    "evict_p1_everysec": {
+      "n_batches": 2249952,
+      "n_p99_target": 22500,
+      "n_p99": 22500,
+      "p50_duration_ns": 24870,
+      "p99_threshold_ns": 216731,
+      "reconciliation": {
+        "server_p99_us": 216.731,
+        "sibling_worker_batch_p99_us": 216.731,
+        "client_batch_p99_us": 5338.1375,
+        "client_minus_server_p99_us": 5121.4065
+      },
+      "p99_slow_path_share": {
+        "k": 2512,
+        "n": 22500,
+        "point": 0.11164444444444445,
+        "ci95": [
+          0.10759556471266936,
+          0.115825910595048
+        ]
+      },
+      "all_slow_path_share": {
+        "k": 2717,
+        "n": 2249952,
+        "point": 0.0012075813172903243,
+        "ci95": [
+          0.001163045732294744,
+          0.0012538201273013805
+        ]
+      },
+      "p99_slow_path_overlap_share": {
+        "k": 14194,
+        "n": 22500,
+        "point": 0.6308444444444444,
+        "ci95": [
+          0.62451706193548,
+          0.637127156042785
+        ]
+      },
+      "all_slow_path_overlap_share": {
+        "k": 98185,
+        "n": 2249952,
+        "point": 0.0436387087368975,
+        "ci95": [
+          0.043372550222965045,
+          0.04390642558639854
+        ]
+      },
+      "p99_slow_path_overlap_with_wait_share": {
+        "k": 12173,
+        "n": 22500,
+        "point": 0.5410222222222222,
+        "ci95": [
+          0.5345045839529448,
+          0.5475258553113007
+        ]
+      },
+      "all_slow_path_overlap_with_wait_share": {
+        "k": 19425,
+        "n": 2249952,
+        "point": 0.008633517515040321,
+        "ci95": [
+          0.008513468626387502,
+          0.008755244271385966
+        ]
+      },
+      "p99_concurrent_evict_share": {
+        "k": 15675,
+        "n": 22500,
+        "point": 0.6966666666666667,
+        "ci95": [
+          0.6906269043251257,
+          0.7026392860803846
+        ]
+      },
+      "all_concurrent_evict_share": {
+        "k": 841147,
+        "n": 2249952,
+        "point": 0.3738510866009586,
+        "ci95": [
+          0.3732191095991569,
+          0.37448349436308653
+        ]
+      },
+      "p99_skipped_ticket_share": {
+        "k": 15745,
+        "n": 22500,
+        "point": 0.6997777777777778,
+        "ci95": [
+          0.6937550340367665,
+          0.7057323164429555
+        ]
+      },
+      "all_skipped_ticket_share": {
+        "k": 994435,
+        "n": 2249952,
+        "point": 0.44198054002929843,
+        "ci95": [
+          0.44133172478811655,
+          0.44262955338936083
+        ]
+      },
+      "p99_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.0100420240189463,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.4756887373215428,
+          "median_share": 0.053506275157962115
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.016654705638236334,
+          "median_share": 0.0011587171759499513
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.01853346644622733,
+          "median_share": 0.0016764915530784181
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.13220593612161227,
+          "median_share": 0.009352899183819301
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.015312696646118479,
+          "median_share": 0.0018846635880819477
+        }
+      },
+      "all_wait_shares": {
+        "tx_gate_write_wait_ns": {
+          "mean_share": 0.00011792917847301499,
+          "median_share": 0.0
+        },
+        "tx_gate_read_wait_ns": {
+          "mean_share": 0.009233796951960844,
+          "median_share": 0.0027420375448217677
+        },
+        "aof_key_gate_wait_ns": {
+          "mean_share": 0.016694455041611846,
+          "median_share": 0.0025321797847647183
+        },
+        "buf_mutex_wait_ns": {
+          "mean_share": 0.04129704827672991,
+          "median_share": 0.009725400457665904
+        },
+        "aof_cond_wait_ns": {
+          "mean_share": 0.14744071140770415,
+          "median_share": 0.0
+        },
+        "io_mutex_wait_ns": {
+          "mean_share": 0.08580803901562126,
+          "median_share": 0.005261442855155294
+        }
+      },
+      "h2a_verdict": "CONSISTENT_WITH_H2A",
+      "h2b_verdict": "CONSISTENT_WITH_H2B",
+      "load_stats": {
+        "written_records": 2250737,
+        "dropped_records": 0,
+        "filtered_zero_cmd_batches": 0,
+        "filtered_outside_window_batches": 785
+      }
+    }
+  },
+  "h3_new": {
+    "verdict": "CONSISTENT_WITH_H3_NEW",
+    "timed_main_over_parent_point": 0.8935220366485188,
+    "timed_main_over_parent_ci95": [
+      0.878767320678524,
+      0.9082767526185136
+    ],
+    "combined_aof_wait_share": 0.637282174685811,
+    "threshold_25pct_of_slowdown": 0.02979164446544197,
+    "note": "19321a0 lacks diag-batch-telemetry; H3-new compares absolute main_diag (buf_mutex+aof_cond+io_mutex) wait share against 25% of observed slowdown"
+  }
+}

@@ -2764,3 +2764,144 @@ fn tls_finalize_batch_aof_survives_sigkill() {
 
     std::fs::remove_dir_all(&tmp_dir).unwrap();
 }
+
+/// End-to-end test of `server.rs` `begin_batch`/`end_batch`, worker-thread
+/// flush, and `EXPANSE_BATCH_TELEMETRY_PATH` NDJSON dump on clean `SIGTERM`
+/// End-to-end TCP server test verifying `EXPANSE_BATCH_TELEMETRY_PATH` dumps
+/// valid per-batch NDJSON records plus `_meta` (with `epoch_unix_ns`) on clean
+/// `SIGTERM` shutdown (`#117`, active only under `--features diag-batch-telemetry`).
+/// Note: covers TCP connections only (not TLS).
+#[cfg(all(unix, feature = "diag-batch-telemetry"))]
+#[test]
+fn diag_batch_telemetry_server_e2e_dumps_ndjson_on_shutdown() {
+    use std::time::{Duration, Instant};
+
+    let tmp_dir = std::env::temp_dir().join(format!(
+        "expanse-kv-diag-e2e-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&tmp_dir).unwrap();
+    let aof_path = tmp_dir.join("e2e.aof");
+    let telemetry_path = tmp_dir.join("e2e.ndjson");
+
+    let bin = env!("CARGO_BIN_EXE_expanse-kv");
+    let mut child = std::process::Command::new(bin)
+        .args([
+            "serve",
+            "--bind",
+            "127.0.0.1",
+            "--port",
+            "0",
+            "--aof",
+            aof_path.to_str().unwrap(),
+            "--fsync",
+            "everysec",
+        ])
+        .env("EXPANSE_BATCH_TELEMETRY_PATH", &telemetry_path)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("spawn expanse-kv with diag-batch-telemetry");
+
+    let stderr = child.stderr.take().expect("piped stderr");
+    let (port_tx, port_rx) = std::sync::mpsc::channel::<u16>();
+    let drain_handle = std::thread::spawn(move || {
+        use std::io::BufRead;
+        let mut reader = std::io::BufReader::new(stderr);
+        let mut line = String::new();
+        let mut sent = false;
+        while reader.read_line(&mut line).unwrap_or(0) > 0 {
+            if !sent && let Some(p) = parse_listening_port_from_stderr(line.as_bytes()) {
+                let _ = port_tx.send(p);
+                sent = true;
+            }
+            line.clear();
+        }
+    });
+    let port = port_rx
+        .recv_timeout(Duration::from_secs(10))
+        .expect("server did not report listening port within 10 s");
+
+    let rt = build_rt();
+    rt.block_on(async {
+        let mut client = TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        assert_eq!(
+            send_and_recv(&mut client, &[b"SET", b"e2e:k", b"v1"]).await,
+            b"+OK\r\n"
+        );
+        assert_eq!(
+            send_and_recv(&mut client, &[b"GET", b"e2e:k"]).await,
+            b"$2\r\nv1\r\n"
+        );
+    });
+
+    // Clean SIGTERM shutdown triggers worker join -> dump_to_env_path().
+    let pid_str = child.id().to_string();
+    let kill_status = std::process::Command::new("kill")
+        .args(["-TERM", &pid_str])
+        .status()
+        .expect("send SIGTERM");
+    assert!(kill_status.success(), "kill -TERM failed");
+    let shutdown_deadline = Instant::now() + Duration::from_secs(10);
+    let exit_status = loop {
+        if let Some(status) = child.try_wait().expect("poll child exit status") {
+            break status;
+        }
+        if Instant::now() >= shutdown_deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            panic!("expanse-kv did not exit within 10 s after SIGTERM");
+        }
+        std::thread::yield_now();
+    };
+    let _ = drain_handle.join();
+    assert!(
+        exit_status.success(),
+        "expected clean exit after SIGTERM, got {exit_status}"
+    );
+
+    let raw = std::fs::read_to_string(&telemetry_path)
+        .expect("telemetry NDJSON file must exist after clean SIGTERM shutdown");
+    let lines: Vec<&str> = raw.lines().collect();
+    assert!(
+        lines.len() >= 3,
+        "expected >= 2 batch lines + 1 _meta line, got {}",
+        lines.len()
+    );
+    let parse_u64 = |line: &str, field: &str| -> u64 {
+        let needle = format!("\"{field}\":");
+        let start = line
+            .find(&needle)
+            .unwrap_or_else(|| panic!("missing {field} in {line}"))
+            + needle.len();
+        let rest = &line[start..];
+        let end = rest.find([',', '}']).unwrap_or(rest.len());
+        rest[..end].parse::<u64>().unwrap()
+    };
+    let meta = lines.last().unwrap();
+    assert!(
+        meta.contains("\"_meta\":true"),
+        "missing _meta line: {meta}"
+    );
+    assert_eq!(parse_u64(meta, "dropped_records"), 0);
+    assert_eq!(parse_u64(meta, "written_records"), (lines.len() - 1) as u64);
+    assert!(
+        parse_u64(meta, "epoch_unix_ns") > 0,
+        "expected non-zero epoch_unix_ns in _meta: {meta}"
+    );
+    let mut total_cmds = 0u64;
+    for rec in &lines[..lines.len() - 1] {
+        let dur = parse_u64(rec, "duration_ns");
+        let start = parse_u64(rec, "start_ns");
+        let end = parse_u64(rec, "end_ns");
+        assert_eq!(dur, end - start);
+        total_cmds += parse_u64(rec, "cmds");
+    }
+    assert_eq!(total_cmds, 2, "expected SET + GET = 2 recorded cmds");
+
+    std::fs::remove_dir_all(&tmp_dir).unwrap();
+}
