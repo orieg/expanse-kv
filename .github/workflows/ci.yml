@@ -47,7 +47,7 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
       - name: Diff gates (orieg/discipline)
-        uses: orieg/discipline@f3d6d4a0bc4f1f60f63fa101aa27e1a17d0d5276 # v0.32.0
+        uses: orieg/discipline@866e6dead5de76b4532308cdb6926ca42713f932 # v0.34.0
         with:
           fail_on_warnings: true
           # Judge the change with main's discipline.toml, so a pull request
